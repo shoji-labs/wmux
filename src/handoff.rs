@@ -86,9 +86,10 @@ pub(crate) const HANDOFF_SIZE: (u16, u16) = (120, 30);
 /// How long a COM-launched server waits for the call it was started for.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// After relaying a handoff the process exits, but not before COM has sent
-/// the reply: the call returns on an RPC thread after it hands us the news.
-const RELAY_REPLY_GRACE: Duration = Duration::from_secs(1);
+/// After relaying a handoff, or passing it to the server, the process exits,
+/// but not before COM has sent the reply: the call returns on an RPC thread
+/// after it hands us the news.
+const REPLY_GRACE: Duration = Duration::from_secs(1);
 
 /// The prefix `wmux ls` shows in the command column of a handed-off session.
 pub const COMMAND_PREFIX: &str = "[default-host]";
@@ -626,7 +627,7 @@ pub fn com_server_main() -> Result<()> {
     match received {
         Ok(Received::Session(handoff)) => host(handoff),
         Ok(Received::Relayed) => {
-            std::thread::sleep(RELAY_REPLY_GRACE);
+            std::thread::sleep(REPLY_GRACE);
             Ok(())
         }
         Err(_) => bail!("no handoff arrived within {HANDOFF_TIMEOUT:?}"),
@@ -645,6 +646,7 @@ fn host(handoff: Handoff) -> Result<()> {
             if default_host::is_visible() {
                 open_viewer(&name);
             }
+            std::thread::sleep(REPLY_GRACE);
             Ok(())
         }
         Err(e) => {
