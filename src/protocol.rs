@@ -35,6 +35,7 @@ mod tag {
     pub const CLIENTS: u8 = 0x0b;
     pub const NEW_SESSION: u8 = 0x0c;
     pub const KILL_SERVER: u8 = 0x0d;
+    pub const ADOPT_SESSION: u8 = 0x0e;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -53,6 +54,7 @@ mod tag {
     pub const DONE: u8 = 0x8b;
     /// V2 plus the ids of the session, its window and its pane.
     pub const INFO_REPLY_V3: u8 = 0x8c;
+    pub const ADOPTED: u8 = 0x8d;
 }
 
 /// A message sent from an attaching client to the session server.
@@ -98,6 +100,64 @@ pub enum ClientMsg {
     /// Asks the server to end every session it holds, and with them itself.
     /// Sent on the server's own pipe.
     KillServer,
+    /// Asks the server to host a console that Windows handed to the sender.
+    /// Sent on the server's own pipe; answered with `Adopted` or `Error`.
+    AdoptSession(Adoption),
+}
+
+/// A console handed over by Windows, passed on to the server. Each handle is
+/// a value in the server's process: the sender duplicates its own into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adoption {
+    /// The program's path, which names the session.
+    pub image: String,
+    /// The title the program was started with, if any.
+    pub title: String,
+    /// Written to: the program's input.
+    pub input: u64,
+    /// Read from: the program's output.
+    pub output: u64,
+    /// Written to: the console's resize requests.
+    pub signal: u64,
+    /// Held for as long as the console is wanted.
+    pub reference: u64,
+    /// The console host's process.
+    pub server: u64,
+    /// The program's process.
+    pub client: u64,
+}
+
+impl Adoption {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for handle in [
+            self.input,
+            self.output,
+            self.signal,
+            self.reference,
+            self.server,
+            self.client,
+        ] {
+            out.extend_from_slice(&handle.to_le_bytes());
+        }
+        put_text(&mut out, &self.image);
+        put_text(&mut out, &self.title);
+        out
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Adoption> {
+        let mut fields = Fields(payload);
+        Ok(Adoption {
+            input: fields.u64()?,
+            output: fields.u64()?,
+            signal: fields.u64()?,
+            reference: fields.u64()?,
+            server: fields.u64()?,
+            client: fields.u64()?,
+            image: fields.text()?,
+            title: fields.text()?,
+        })
+    }
 }
 
 /// What a server needs to start a session.
@@ -191,6 +251,8 @@ pub enum ServerMsg {
     ClientsReply(Vec<u32>),
     /// The request was carried out and has nothing to say.
     Done,
+    /// Reply to [`ClientMsg::AdoptSession`]: the name the session was given.
+    Adopted(String),
 }
 
 fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
@@ -258,6 +320,13 @@ impl Fields<'_> {
     fn u32(&mut self) -> io::Result<u32> {
         let b = self.bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        let b = self.bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     fn text(&mut self) -> io::Result<String> {
@@ -337,6 +406,9 @@ impl ClientMsg {
             ClientMsg::Clients => write_frame(w, tag::CLIENTS, &[]),
             ClientMsg::NewSession(request) => write_frame(w, tag::NEW_SESSION, &request.encode()),
             ClientMsg::KillServer => write_frame(w, tag::KILL_SERVER, &[]),
+            ClientMsg::AdoptSession(adoption) => {
+                write_frame(w, tag::ADOPT_SESSION, &adoption.encode())
+            }
         }
     }
 
@@ -380,6 +452,7 @@ impl ClientMsg {
             tag::CLIENTS => Ok(ClientMsg::Clients),
             tag::NEW_SESSION => NewSession::decode(&payload).map(ClientMsg::NewSession),
             tag::KILL_SERVER => Ok(ClientMsg::KillServer),
+            tag::ADOPT_SESSION => Adoption::decode(&payload).map(ClientMsg::AdoptSession),
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -408,6 +481,7 @@ impl ServerMsg {
                 write_frame(w, tag::INFO_REPLY_V3, &payload)
             }
             ServerMsg::Done => write_frame(w, tag::DONE, &[]),
+            ServerMsg::Adopted(name) => write_frame(w, tag::ADOPTED, name.as_bytes()),
             ServerMsg::CaptureReply(text) => write_frame(w, tag::CAPTURE_REPLY, text.as_bytes()),
             ServerMsg::Detached => write_frame(w, tag::DETACHED, &[]),
             ServerMsg::Snapshot(snap) => write_frame(w, tag::SNAPSHOT_REPLY, &snap.encode()),
@@ -469,6 +543,9 @@ impl ServerMsg {
                 })
             }
             tag::DONE => Ok(ServerMsg::Done),
+            tag::ADOPTED => Ok(ServerMsg::Adopted(
+                String::from_utf8_lossy(&payload).into_owned(),
+            )),
             tag::CAPTURE_REPLY => Ok(ServerMsg::CaptureReply(
                 String::from_utf8_lossy(&payload).into_owned(),
             )),
@@ -542,6 +619,16 @@ mod tests {
             command: vec!["pwsh.exe".into(), "-NoLogo".into(), String::new()],
         }));
         roundtrip_client(ClientMsg::KillServer);
+        roundtrip_client(ClientMsg::AdoptSession(Adoption {
+            image: r"C:\Windows\System32\cmd.exe".into(),
+            title: "Command Prompt".into(),
+            input: 0x1a4,
+            output: 0x1a8,
+            signal: 0x1ac,
+            reference: 0x1b0,
+            server: 0x1b4,
+            client: u64::MAX,
+        }));
     }
 
     #[test]
@@ -586,6 +673,7 @@ mod tests {
             },
         });
         roundtrip_server(ServerMsg::Done);
+        roundtrip_server(ServerMsg::Adopted("cmd-4120".into()));
         roundtrip_server(ServerMsg::InfoReply {
             cols: 80,
             rows: 25,

@@ -15,13 +15,17 @@ Where it stands: one server process (`wmux server`, the `Hub` in
 and pane its id; a session is still one window with one pane. tmux's command
 names, targets and formats work against that (`src/tmux.rs`, `src/target.rs`,
 `src/format.rs`), and `new-window` still asks the hosting terminal for a tab
-(`src/terminal_host.rs`). Two kinds of session are not in the server yet and
-run `wmux server --name` or `com-server` processes of their own, with ids of
-zero: `--legacy` (a console host inherits its process's desktop and
-environment) and the default-terminal handoff (Windows starts that process).
+(`src/terminal_host.rs`). A default-terminal handoff reaches the server too:
+the `com-server` process Windows starts duplicates the console's handles into
+the server, asks it to adopt them and exits; it hosts the program itself only
+when the server cannot be reached. `--legacy` sessions are not in the server
+yet and run a `wmux server --name` process each, with ids of zero: that
+process attaches to the hidden console, and a process can be attached to one
+console only.
 
-Where it is going, in order: the handoff and `--legacy` sessions inside the
-server; `split-window` and tmux's `new-window`, the panes drawn by ShojiTty
+Where it is going, in order: `--legacy` sessions inside the server, their
+console read and driven by the `console-host` process that is already inside
+it; `split-window` and tmux's `new-window`, the panes drawn by ShojiTty
 (a NativeAOT library the server loads); the status line, options and
 `.tmux.conf`; copy mode.
 
@@ -40,7 +44,7 @@ Differences from tmux that are deliberate:
 cargo fmt --all -- --check              # CI enforces this
 cargo clippy --all-targets -- -D warnings
 cargo test --lib --bins                 # fast, no processes spawned
-cargo test --test e2e -- --test-threads=2   # spawns real servers + pwsh
+cargo test --test e2e --test adopt -- --test-threads=2   # spawns real servers + pwsh
 cargo build --release
 ```
 
@@ -77,6 +81,11 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 
 The crate is deliberately split into a lib and a thin bin so integration tests
 can drive the protocol without a console.
+
+A client can connect, write and close before the server reaches
+`ConnectNamedPipe`, which then fails with `ERROR_NO_DATA`. The listener
+serves that connection: what was written is still readable, and discarding
+it lost a `kill` sent the moment a session appeared.
 
 A session that ends inside the server must leave nothing behind
 (`Session::leave`): its listener closed, its pseudoconsole released, its

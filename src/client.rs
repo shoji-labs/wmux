@@ -209,6 +209,7 @@ fn pump_output(conn: &Arc<PipeConn>, detached: &Arc<AtomicBool>) -> Result<Outco
             | Ok(ServerMsg::CaptureReply(_))
             | Ok(ServerMsg::ClientsReply(_))
             | Ok(ServerMsg::Done)
+            | Ok(ServerMsg::Adopted(_))
             | Ok(ServerMsg::Snapshot(_)) => {}
             // The session refused the attach, e.g. a legacy console session.
             Ok(ServerMsg::Error(msg)) => anyhow::bail!("{msg}"),

@@ -160,8 +160,9 @@ it ends with its last session. It gives each session, window and pane an id
 (`$1`, `@1`, `%1`) that no other has for as long as the server runs, and
 `TMUX_PANE` is the pane's. A program gets the server's environment, which is
 that of the shell that started the first session, and starts in the directory
-of the command that asked for it. `--legacy` sessions and programs hosted as
-the default terminal still run in a process of their own, with ids of `0`.
+of the command that asked for it. Programs hosted as the default terminal
+are sessions of the same server. `--legacy` sessions still run in a process
+of their own, with ids of `0`.
 
 **Targets** (`-t`) are tmux's: `build`, `=build` for exactly that name, the
 start of a name or a pattern (`bu*`) when only one session fits, and

@@ -23,10 +23,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
+use crate::handoff::{self, Handoff};
 use crate::keys::Key;
 use crate::legacy::Legacy;
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
-use crate::protocol::{ClientMsg, Ids, NewSession, ServerMsg};
+use crate::protocol::{Adoption, ClientMsg, Ids, NewSession, ServerMsg};
 use crate::session;
 use crate::snapshot::Snapshot;
 
@@ -454,6 +455,41 @@ impl Hub {
         }
         // Claim the name first, as `run` does.
         let listener = bind(&request.name)?;
+        let name = request.name.clone();
+        self.host(name, listener, |ids, home| start_pty(&request, ids, home))
+    }
+
+    /// Takes over a console Windows handed to another wmux process, and
+    /// returns the name its session was given.
+    fn adopt(self: &Arc<Self>, adoption: Adoption) -> Result<String> {
+        // SAFETY: the sender duplicated these handles into this process for
+        // it to own; nothing else here knows their values.
+        let handoff = unsafe { Handoff::adopted(adoption) };
+        let (name, listener) = handoff::claim_name(&handoff.session_base())?;
+        let (pty, command) = handoff.into_pty()?;
+        let (cols, rows) = handoff::HANDOFF_SIZE;
+        self.host(name.clone(), listener, |ids, home| {
+            Ok(start_foreign(
+                pty,
+                cols,
+                rows,
+                command,
+                handoff::HANDOFF_POLICY,
+                ids,
+                home,
+            ))
+        })?;
+        Ok(name)
+    }
+
+    /// Gives a session its ids and its place in the server, starts it with
+    /// `start`, lists it and serves it on its own pipe.
+    fn host(
+        self: &Arc<Self>,
+        name: String,
+        listener: PipeListener,
+        start: impl FnOnce(Ids, Home) -> Result<Arc<Session>>,
+    ) -> Result<()> {
         // Held until the session is listed: a program that ends at once must
         // find its session there to remove it.
         let mut sessions = self.sessions.lock().unwrap();
@@ -465,15 +501,15 @@ impl Hub {
         };
         let home = Home::Server {
             hub: self.clone(),
-            name: request.name.clone(),
+            name: name.clone(),
             door: listener.closer(),
         };
-        let sess = start_pty(&request, ids, home)?;
+        let sess = start(ids, home)?;
         log(&format!(
-            "session {} is ${} with pane %{}",
-            request.name, ids.session, ids.pane
+            "session {name} is ${} with pane %{}",
+            ids.session, ids.pane
         ));
-        sessions.push((request.name, sess.clone()));
+        sessions.push((name, sess.clone()));
         drop(sessions);
         std::thread::spawn(move || {
             if let Err(e) = serve(listener, sess) {
@@ -523,10 +559,18 @@ impl Hub {
                 Ok(()) => ServerMsg::Done,
                 Err(e) => ServerMsg::Error(format!("{e:#}")),
             },
+            ClientMsg::AdoptSession(adoption) => match self.adopt(adoption) {
+                Ok(name) => ServerMsg::Adopted(name),
+                Err(e) => ServerMsg::Error(format!("{e:#}")),
+            },
             ClientMsg::KillServer => {
                 log("kill-server");
+                // Answered first: the last session to go takes the server,
+                // and this thread, with it.
+                let _ = ServerMsg::Done.write_to(&mut &conn);
                 self.kill_sessions();
-                ServerMsg::Done
+                self.exit_if_empty();
+                return;
             }
             _ => ServerMsg::Error("that is asked of a session, not of the server".into()),
         };
@@ -633,6 +677,28 @@ pub(crate) fn run_foreign(
     command: String,
     policy: ExitPolicy,
 ) -> Result<()> {
+    let sess = start_foreign(
+        pty,
+        cols,
+        rows,
+        command,
+        policy,
+        Ids::of_this_process(),
+        Home::Process,
+    );
+    serve(listener, sess)
+}
+
+/// Makes a session of a pseudoconsole that was created elsewhere.
+fn start_foreign(
+    pty: ForeignPty,
+    cols: u16,
+    rows: u16,
+    command: String,
+    policy: ExitPolicy,
+    ids: Ids,
+    home: Home,
+) -> Arc<Session> {
     let cols = cols.max(1);
     let rows = rows.max(1);
     let mut control = pty.control;
@@ -650,8 +716,8 @@ pub(crate) fn run_foreign(
         })),
         command,
         policy,
-        Ids::of_this_process(),
-        Home::Process,
+        ids,
+        home,
     );
     let pump = spawn_pty_pump(sess.clone(), pty.reader);
     let reaper = sess.clone();
@@ -668,7 +734,7 @@ pub(crate) fn run_foreign(
         }
         reaper.finish(code);
     });
-    serve(listener, sess)
+    sess
 }
 
 /// Claims a session name by creating its pipe.
@@ -941,7 +1007,7 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     }
                     .write_to(&mut &*conn)?;
                 }
-                ClientMsg::NewSession(_) | ClientMsg::KillServer => {
+                ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
                         .write_to(&mut &*conn)?;
                 }

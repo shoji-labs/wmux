@@ -128,6 +128,7 @@ fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duratio
             | Ok(ServerMsg::Snapshot(_))
             | Ok(ServerMsg::ClientsReply(_))
             | Ok(ServerMsg::Done)
+            | Ok(ServerMsg::Adopted(_))
             | Ok(ServerMsg::Detached) => {}
             Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
             Err(RecvTimeoutError::Timeout) => {}

@@ -27,8 +27,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -39,8 +39,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW,
-    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
@@ -196,6 +196,15 @@ impl PipeConn {
         let mut pid = 0u32;
         // SAFETY: `handle` is a live pipe handle owned by `self`.
         let ok = unsafe { GetNamedPipeClientProcessId(self.handle, &mut pid) };
+        (ok != 0).then_some(pid)
+    }
+
+    /// The process serving the pipe, asked of a connection a client opened.
+    /// `None` when Windows cannot say.
+    pub fn server_process_id(&self) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `handle` is a live pipe handle owned by `self`.
+        let ok = unsafe { GetNamedPipeServerProcessId(self.handle, &mut pid) };
         (ok != 0).then_some(pid)
     }
 
@@ -489,6 +498,10 @@ fn wait_for_connection(handle: HANDLE, closing: HANDLE) -> Result<bool> {
         match unsafe { GetLastError() } {
             // A client raced in between CreateNamedPipe and ConnectNamedPipe.
             ERROR_PIPE_CONNECTED => Ok(true),
+            // One raced in, wrote and left again. What it wrote is still
+            // there to be read: `wmux kill` sent the moment a session
+            // appears must not be lost.
+            ERROR_NO_DATA => Ok(true),
             ERROR_IO_PENDING => {
                 let either = [event, closing];
                 let signalled = unsafe { WaitForMultipleObjects(2, either.as_ptr(), 0, INFINITE) };
@@ -564,6 +577,22 @@ mod tests {
         assert_eq!(reply, ServerMsg::Repaint(b"hello".to_vec()));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_that_wrote_and_left_before_accept_is_still_heard() {
+        use crate::protocol::ClientMsg;
+
+        let sid = crate::session::current_user_sid().unwrap();
+        let path = format!(r"\\.\pipe\wmux-test-early.{}.{}", sid, std::process::id());
+        let mut listener = PipeListener::bind(&path, &sid).unwrap();
+
+        let client = PipeConn::connect(&path).unwrap();
+        ClientMsg::Kill.write_to(&mut &client).unwrap();
+        drop(client);
+
+        let conn = listener.accept().unwrap().expect("the listener is open");
+        assert_eq!(ClientMsg::read_from(&mut &conn).unwrap(), ClientMsg::Kill);
     }
 
     #[test]
