@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/shoji-labs/wmux/compare/v0.7.0...v0.7.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* name Shoji Labs as the copyright holder ([#27](https://github.com/shoji-labs/wmux/issues/27)) ([3c36505](https://github.com/shoji-labs/wmux/commit/3c36505c64a6ded6035142b24f9182de2d980ee7))
+
 ## [0.7.0](https://github.com/shoji-labs/wmux/compare/v0.6.1...v0.7.0) (2026-12-12)
 
 
