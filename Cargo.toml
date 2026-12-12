@@ -48,6 +48,9 @@ features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    # `new-window` finds the terminal showing a session among the ancestors of
+    # the client attached to it.
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemServices",
     # Legacy console sessions: a kill-on-close job for the program tree, and
     # virtual-key lookup for injected keypresses.

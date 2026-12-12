@@ -68,6 +68,9 @@ pub enum Mode {
 struct Client {
     id: u64,
     outbound: std::sync::mpsc::SyncSender<ServerMsg>,
+    /// The attaching `wmux` process, which runs in the terminal showing the
+    /// session.
+    pid: Option<u32>,
 }
 
 /// What a session does to its pseudoconsole besides reading and writing it.
@@ -317,6 +320,7 @@ impl Session {
 
     fn attach(&self, conn: Arc<PipeConn>) -> u64 {
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let pid = conn.client_process_id();
         let (outbound, inbox) = std::sync::mpsc::sync_channel::<ServerMsg>(OUTBOUND_QUEUE);
 
         // One writer thread per client. Blocking here only ever affects the
@@ -329,12 +333,20 @@ impl Session {
             }
         });
 
-        self.clients.lock().unwrap().push(Client { id, outbound });
+        self.clients
+            .lock()
+            .unwrap()
+            .push(Client { id, outbound, pid });
         id
     }
 
     fn detach(&self, id: u64) {
         self.clients.lock().unwrap().retain(|c| c.id != id);
+    }
+
+    fn client_pids(&self) -> Vec<u32> {
+        let clients = self.clients.lock().unwrap();
+        clients.iter().filter_map(|c| c.pid).collect()
     }
 
     fn client_count(&self) -> u32 {
@@ -480,6 +492,9 @@ fn start_pty(
     // them a terminal type that implies VT support.
     builder.env(session::SESSION_ENV, name);
     builder.env("TERM", "xterm-256color");
+    for (variable, value) in crate::tmux::session_environment(name) {
+        builder.env(variable, value);
+    }
 
     let child = pair
         .slave
@@ -528,6 +543,9 @@ fn start_legacy(
 ) -> Result<Arc<Session>> {
     // The console host and the program inherit this process's environment.
     std::env::set_var(session::SESSION_ENV, name);
+    for (variable, value) in crate::tmux::session_environment(name) {
+        std::env::set_var(variable, value);
+    }
     let legacy = Legacy::spawn(command, cols, rows, history)?;
     let sess = Session::new(
         Backend::Legacy(legacy),
@@ -658,6 +676,9 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                         Err(e) => ServerMsg::Error(format!("{e:#}")),
                     };
                     reply.write_to(&mut &*conn)?;
+                }
+                ClientMsg::Clients => {
+                    ServerMsg::ClientsReply(sess.client_pids()).write_to(&mut &*conn)?;
                 }
                 ClientMsg::Info => {
                     let (cols, rows) = sess.size();

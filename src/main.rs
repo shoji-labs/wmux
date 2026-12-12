@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use wmux::{client, console, default_host, protocol, run, server, session};
+use wmux::{client, console, default_host, protocol, run, server, session, terminal_host, tmux};
 
 /// Creation flags for the detached server process.
 ///
@@ -39,7 +39,10 @@ const SERVER_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
     long_about = "Detach a console session, close the window, reattach later.\n\n\
                   Inside a session, press the tmux prefix Ctrl-B then d to detach.\n\
                   Press Ctrl-B twice to send a literal Ctrl-B.\n\
-                  Set WMUX_PREFIX (for example ^A) to rebind the prefix."
+                  Set WMUX_PREFIX (for example ^A) to rebind the prefix.\n\n\
+                  tmux's names for these commands work too (new-session, send-keys,\n\
+                  capture-pane, new-window, ...), so a program written for tmux can\n\
+                  call wmux through an alias."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -49,6 +52,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create a session and attach to it.
+    #[command(alias = "new-session")]
     New {
         /// Session name. Defaults to the next free wmux-N.
         #[arg(short = 's', long = "session")]
@@ -80,20 +84,70 @@ enum Command {
         #[arg(long, default_value_t = 0, requires = "legacy")]
         history: u16,
 
+        /// Directory the program starts in. Defaults to the current one.
+        #[arg(short = 'c', long = "start-directory")]
+        start_directory: Option<std::path::PathBuf>,
+
+        /// tmux's window name. Accepted and ignored: a session is one window.
+        #[arg(short = 'n', hide = true)]
+        _window_name: Option<String>,
+
+        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe. One
+        /// argument holding a whole command line, as tmux takes it, is split.
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+
+    /// Create a session and open it in a new view of the current terminal.
+    ///
+    /// tmux's new-window. wmux draws no windows of its own, so the session
+    /// opens in a new tab of the Windows Terminal showing the current
+    /// session, or else in a new console window.
+    #[command(name = "new-window")]
+    NewWindow {
+        /// Name for the new session. Defaults to the next free wmux-N.
+        #[arg(short = 'n', long = "name")]
+        name: Option<String>,
+
+        /// Create the session without opening it.
+        #[arg(short = 'd', long = "detached")]
+        detached: bool,
+
+        /// Directory the program starts in. Defaults to the current one.
+        #[arg(short = 'c', long = "start-directory")]
+        start_directory: Option<std::path::PathBuf>,
+
+        /// The session whose terminal to open in. Defaults to the session
+        /// this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
         /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
 
     /// List running sessions.
-    #[command(alias = "list")]
+    #[command(aliases = ["list", "list-sessions"])]
     Ls,
 
+    /// Succeed when the session is running. Prints nothing.
+    #[command(name = "has-session")]
+    HasSession {
+        /// Session name.
+        #[arg(short = 't', long = "target")]
+        target: String,
+    },
+
     /// Attach to an existing session.
-    #[command(alias = "a")]
+    #[command(aliases = ["a", "attach-session"])]
     Attach {
         /// Session name. Defaults to the only running session, if there is one.
         name: Option<String>,
+
+        /// Session name, the way tmux gives it.
+        #[arg(short = 't', long = "target", conflicts_with = "name")]
+        target: Option<String>,
     },
 
     /// Send input to a session without attaching to it.
@@ -112,6 +166,65 @@ enum Command {
         /// Text to type into the session.
         #[arg(trailing_var_arg = true, required = true)]
         keys: Vec<String>,
+    },
+
+    /// Type text and press keys in a session, the way tmux's send-keys does.
+    ///
+    /// An argument that names a key (Enter, C-c, Up, F5) is pressed; anything
+    /// else is typed. Nothing is added: end with Enter to submit a line.
+    #[command(name = "send-keys")]
+    SendKeys {
+        /// Session name. Defaults to the session this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Type every argument as text, key names included.
+        #[arg(short = 'l')]
+        literal: bool,
+
+        /// Text and key names, in order.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        keys: Vec<String>,
+    },
+
+    /// Print a session's screen, the way tmux's capture-pane -p does.
+    #[command(name = "capture-pane")]
+    CapturePane {
+        /// Session name. Defaults to the session this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Print to stdout. wmux always does; accepted for tmux's sake.
+        #[arg(short = 'p')]
+        _print: bool,
+
+        /// Keep colours, as escape sequences.
+        #[arg(short = 'e')]
+        escapes: bool,
+
+        /// Accepted for tmux's sake: wmux never wraps a captured line.
+        #[arg(short = 'J', hide = true)]
+        _join: bool,
+
+        /// First line to print: a negative number reaches that many rows
+        /// into the scrollback, and - is the start of it.
+        #[arg(short = 'S', allow_hyphen_values = true)]
+        start: Option<String>,
+    },
+
+    /// Print a message, with #S replaced by the session's name.
+    #[command(name = "display-message")]
+    DisplayMessage {
+        /// Session name. Defaults to the session this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Print to stdout. wmux always does; accepted for tmux's sake.
+        #[arg(short = 'p')]
+        _print: bool,
+
+        /// The message. Defaults to the session's name.
+        message: Option<String>,
     },
 
     /// Press named keys in a session: F1, Alt-F10, C-x, Down, PgUp, Enter, ...
@@ -201,9 +314,15 @@ enum Command {
     },
 
     /// Terminate a session and its child process.
+    #[command(alias = "kill-session")]
     Kill {
         /// Session name.
-        name: String,
+        #[arg(required_unless_present = "target")]
+        name: Option<String>,
+
+        /// Session name, the way tmux gives it.
+        #[arg(short = 't', long = "target", conflicts_with = "name")]
+        target: Option<String>,
     },
 
     /// Detach the terminal viewing a session, leaving the session running.
@@ -212,9 +331,14 @@ enum Command {
     /// so `wmux detach` typed at a session's own prompt does the same thing as
     /// the prefix key. Naming a session detaches it from another terminal,
     /// which is the way out when the prefix key is not usable.
+    #[command(alias = "detach-client")]
     Detach {
         /// Session name. Defaults to the session this command runs inside.
         name: Option<String>,
+
+        /// Session name, the way tmux gives it.
+        #[arg(short = 's', long = "session", conflicts_with = "name")]
+        session: Option<String>,
     },
 
     /// Diagnostic: show the raw bytes the console delivers for each keypress.
@@ -329,6 +453,8 @@ fn run() -> Result<()> {
             rows,
             legacy,
             history,
+            start_directory,
+            _window_name,
             command,
         } => {
             let mode = if legacy {
@@ -336,12 +462,61 @@ fn run() -> Result<()> {
             } else {
                 server::Mode::Pty
             };
-            cmd_new(name, detached, cols, rows, mode, command)
+            enter_start_directory(start_directory)?;
+            let name = create_session(name, detached, cols, rows, mode, command)?;
+            if detached {
+                println!("{name}");
+                return Ok(());
+            }
+            finish_attach(&name, client::attach(&name)?)
+        }
+        Command::NewWindow {
+            name,
+            detached,
+            start_directory,
+            target,
+            command,
+        } => cmd_new_window(name, detached, start_directory, target, command),
+        Command::HasSession { target } => cmd_has_session(&target),
+        Command::SendKeys {
+            target,
+            literal,
+            keys,
+        } => client::send_key_events(
+            &target_session(target)?,
+            &tmux::keys_from_arguments(&keys, literal),
+        ),
+        Command::CapturePane {
+            target,
+            escapes,
+            start,
+            ..
+        } => {
+            let scrollback = match start {
+                Some(line) => tmux::scrollback_rows(&line).map_err(anyhow::Error::msg)?,
+                None => 0,
+            };
+            let format = if escapes {
+                CaptureFormat::Ansi
+            } else {
+                CaptureFormat::Text
+            };
+            cmd_capture(&target_session(target)?, None, 0, format, scrollback)
+        }
+        Command::DisplayMessage {
+            target, message, ..
+        } => {
+            let session_name = target_session(target)?;
+            let format = message.unwrap_or_else(|| "#S".to_string());
+            println!("{}", tmux::expand_format(&format, &session_name));
+            Ok(())
         }
         Command::Key { name, keys } => cmd_key(&name, &keys),
         Command::Resize { name, cols, rows } => cmd_resize(&name, cols, rows),
         Command::Ls => cmd_ls(),
-        Command::Attach { name } => cmd_attach(name),
+        Command::Attach { name, target } => {
+            cmd_attach(name.or(target.map(|t| tmux::session_of_target(&t).to_string())))
+        }
         Command::Send {
             name,
             no_enter,
@@ -361,8 +536,8 @@ fn run() -> Result<()> {
             format,
             scrollback,
         } => cmd_capture(&name, wait_for.as_deref(), timeout, format, scrollback),
-        Command::Kill { name } => cmd_kill(&name),
-        Command::Detach { name } => cmd_detach(name),
+        Command::Kill { name, target } => cmd_kill(&target_session(name.or(target))?),
+        Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
@@ -405,14 +580,15 @@ fn run() -> Result<()> {
     }
 }
 
-fn cmd_new(
+/// Starts a session's server and returns the session's name once it answers.
+fn create_session(
     name: Option<String>,
     detached: bool,
     cols: Option<u16>,
     rows: Option<u16>,
     mode: server::Mode,
     command: Vec<String>,
-) -> Result<()> {
+) -> Result<String> {
     let name = match name {
         Some(n) => {
             session::validate_name(&n)?;
@@ -425,10 +601,13 @@ fn cmd_new(
         bail!("a session named {name:?} is already running; use `wmux attach {name}`");
     }
 
-    let command = if command.is_empty() {
-        vec![default_shell()]
-    } else {
-        command
+    let command = match command.as_slice() {
+        [] => vec![default_shell()],
+        // tmux takes the whole command line as one argument.
+        [line] if line.contains(char::is_whitespace) && !std::path::Path::new(line).is_file() => {
+            tmux::split_command(line)
+        }
+        _ => command,
     };
 
     // An attached session takes the size of the terminal it opens in. A
@@ -445,12 +624,79 @@ fn cmd_new(
     let rows = rows.unwrap_or(size.rows).max(1);
     spawn_detached_server(&name, &command, cols, rows, mode)?;
     wait_for_session(&name)?;
+    Ok(name)
+}
 
+/// The server, and through it the session's program, starts in the directory
+/// this process is in.
+fn enter_start_directory(directory: Option<std::path::PathBuf>) -> Result<()> {
+    let Some(directory) = directory else {
+        return Ok(());
+    };
+    std::env::set_current_dir(&directory)
+        .with_context(|| format!("cannot start in {}", directory.display()))
+}
+
+/// The session a command acts on: the one named, else the one it runs inside,
+/// else the only one running.
+fn target_session(target: Option<String>) -> Result<String> {
+    if let Some(target) = target {
+        let name = tmux::session_of_target(&target).to_string();
+        session::validate_name(&name)?;
+        return Ok(name);
+    }
+    if let Ok(name) = std::env::var(session::SESSION_ENV) {
+        if !name.trim().is_empty() {
+            return Ok(name.trim().to_string());
+        }
+    }
+    let mut names = session::list_sessions()?;
+    match names.len() {
+        0 => bail!("no sessions are running; start one with `wmux new`"),
+        1 => Ok(names.remove(0)),
+        n => bail!(
+            "{n} sessions are running; name one with -t: {}",
+            names.join(", ")
+        ),
+    }
+}
+
+fn cmd_has_session(target: &str) -> Result<()> {
+    let name = tmux::session_of_target(target);
+    if session::session_exists(name).unwrap_or(false) {
+        return Ok(());
+    }
+    bail!("can't find session: {name}")
+}
+
+fn cmd_new_window(
+    name: Option<String>,
+    detached: bool,
+    start_directory: Option<std::path::PathBuf>,
+    target: Option<String>,
+    command: Vec<String>,
+) -> Result<()> {
+    // Found before the new session exists, so "the only one running" can
+    // still mean the session the user is looking at.
+    let beside = target_session(target).ok();
+    enter_start_directory(start_directory)?;
+    let name = create_session(name, true, None, None, server::Mode::Pty, command)?;
     if detached {
         println!("{name}");
         return Ok(());
     }
-    finish_attach(&name, client::attach(&name)?)
+
+    // A process that runs in the terminal to open in: the client attached to
+    // the session beside, else this one, for a command run outside a session.
+    let from_pid = beside
+        .and_then(|session_name| client::attached_pids(&session_name).ok())
+        .and_then(|pids| pids.first().copied())
+        .unwrap_or_else(std::process::id);
+    match terminal_host::open_session(&name, from_pid)? {
+        terminal_host::Host::WindowsTerminal(_) => println!("{name}\ttab"),
+        terminal_host::Host::Console => println!("{name}\twindow"),
+    }
+    Ok(())
 }
 
 fn cmd_ls() -> Result<()> {
