@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/shoji-labs/wmux/compare/v0.9.1...v0.10.0) (2026-12-12)
+
+
+### Features
+
+* host default-terminal programs in the one server ([#35](https://github.com/shoji-labs/wmux/issues/35)) ([8a588da](https://github.com/shoji-labs/wmux/commit/8a588da580aca93cbb9607dbbbcab253d7c1493e))
+
 ## [0.9.1](https://github.com/shoji-labs/wmux/compare/v0.9.0...v0.9.1) (2026-12-12)
 
 
