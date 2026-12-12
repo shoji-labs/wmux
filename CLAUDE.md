@@ -18,14 +18,13 @@ names, targets and formats work against that (`src/tmux.rs`, `src/target.rs`,
 (`src/terminal_host.rs`). A default-terminal handoff reaches the server too:
 the `com-server` process Windows starts duplicates the console's handles into
 the server, asks it to adopt them and exits; it hosts the program itself only
-when the server cannot be reached. `--legacy` sessions are not in the server
-yet and run a `wmux server --name` process each, with ids of zero: that
-process attaches to the hidden console, and a process can be attached to one
-console only.
+when the server cannot be reached. `--legacy` sessions are in the server as
+well: a process can be attached to one console only, so the `console-host`
+process inside each hidden console reads and drives it for the server, over a
+pipe (`src/legacy.rs`).
 
-Where it is going, in order: `--legacy` sessions inside the server, their
-console read and driven by the `console-host` process that is already inside
-it; `split-window` and tmux's `new-window`, the panes drawn by ShojiTty
+Where it is going, in order: `split-window` and tmux's `new-window`, the
+panes drawn by ShojiTty
 (a NativeAOT library the server loads); the status line, options and
 `.tmux.conf`; copy mode.
 
@@ -68,7 +67,7 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY + vt100 model) or `Backend::Legacy`, client fanout. |
 | `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
 | `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
-| `src/legacy.rs` | `--legacy` backend: hidden real conhost, `console-host` trampoline, `ReadConsoleOutput` / `WriteConsoleInput`. |
+| `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
 | `src/keys.rs` | Key names (`F1`, `Alt-F10`, `C-x`) to xterm VT bytes or console key records. |
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
 | `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
@@ -203,7 +202,7 @@ read the size once at startup (`ZTW /AUTO`). The server cannot size a console
 it does not have yet, so it launches `wmux console-host` (hidden `SW_HIDE`,
 `CREATE_NEW_CONSOLE`), which sizes its own console and only then runs the
 program. A `CREATE_SUSPENDED` child does not work: its console is attached
-during the child's own startup, so `AttachConsole` on it fails.
+during the child's own startup, so nothing can size it before then.
 
 **Clamp to `GetLargestConsoleWindowSize`.** The window cannot exceed what the
 monitor and font allow: 200x60 became 200x49 on a 1080p screen.
@@ -218,9 +217,9 @@ pointing at the old one.
 sets only the window's *initial* state. A legacy program can show its own
 console window at any time (ZTreeWin's eXecute does), and once it appears on
 the user's desktop it steals focus and their keystrokes. The server creates a
-desktop `wmux-legacy-<server pid>` in `WinSta0` and starts the console host
-there (`STARTUPINFO.lpDesktop`). Nobody switches to it, so nothing can ever
-show on the user's screen. Console I/O is not tied to desktops, so attach,
+desktop `wmux-legacy-<server pid>-<serial>` in `WinSta0` and starts the
+console host there (`STARTUPINFO.lpDesktop`). Nobody switches to it, so nothing
+can ever show on the user's screen. Console I/O is not tied to desktops, so
 capture and `WriteConsoleInput` work unchanged. Verified by enumerating the
 console window: absent from `Default`, present on the private desktop, before
 and after eXecute.
@@ -231,7 +230,7 @@ keys loses everything after the one that opened it.
 
 **The host's Ctrl-C handler must be a routine, not `SetConsoleCtrlHandler(NULL,
 TRUE)`.** The NULL form is inherited, and would stop Ctrl-C reaching the
-program. The server, which spawns nothing into that console, uses the NULL form.
+program.
 
 ## Default-terminal handoff gotchas
 

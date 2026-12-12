@@ -173,6 +173,9 @@ pub struct NewSession {
     pub directory: String,
     /// The program and its arguments.
     pub command: Vec<String>,
+    /// Host the program in a hidden real console, with this many rows of
+    /// scrollback, instead of a pseudoconsole.
+    pub legacy: Option<u16>,
 }
 
 /// The server that holds a session and the ids it gave the session, its
@@ -345,6 +348,8 @@ impl NewSession {
         for word in &self.command {
             put_text(&mut out, word);
         }
+        out.push(u8::from(self.legacy.is_some()));
+        out.extend_from_slice(&self.legacy.unwrap_or(0).to_le_bytes());
         out
     }
 
@@ -360,6 +365,15 @@ impl NewSession {
         for _ in 0..words {
             command.push(fields.text()?);
         }
+        // A client from before legacy sessions lived in the server sends
+        // nothing more.
+        let legacy = if fields.0.is_empty() {
+            None
+        } else {
+            let asked = fields.bytes(1)?[0] != 0;
+            let history = fields.u16()?;
+            asked.then_some(history)
+        };
         Ok(NewSession {
             name,
             cols,
@@ -367,6 +381,7 @@ impl NewSession {
             keep_failed,
             directory,
             command,
+            legacy,
         })
     }
 }
@@ -617,6 +632,7 @@ mod tests {
             keep_failed: true,
             directory: r"X:\source\naïve".into(),
             command: vec!["pwsh.exe".into(), "-NoLogo".into(), String::new()],
+            legacy: Some(500),
         }));
         roundtrip_client(ClientMsg::KillServer);
         roundtrip_client(ClientMsg::AdoptSession(Adoption {
@@ -641,6 +657,7 @@ mod tests {
             keep_failed: false,
             directory: "X:\\".into(),
             command: vec!["cmd.exe".into()],
+            legacy: None,
         })
         .write_to(&mut whole)
         .unwrap();
