@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/shoji-labs/wmux/compare/v0.10.0...v0.11.0) (2026-12-12)
+
+
+### Features
+
+* hold --legacy sessions in the one server ([#37](https://github.com/shoji-labs/wmux/issues/37)) ([88d9e3a](https://github.com/shoji-labs/wmux/commit/88d9e3a9e391682c4b39b87a669371d20b7548d8))
+
 ## [0.10.0](https://github.com/shoji-labs/wmux/compare/v0.9.1...v0.10.0) (2026-12-12)
 
 
