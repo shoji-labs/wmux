@@ -23,6 +23,7 @@
 pub mod client;
 pub mod console;
 pub mod default_host;
+pub mod format;
 pub mod handoff;
 pub mod input;
 pub mod keys;
@@ -33,5 +34,6 @@ pub mod run;
 pub mod server;
 pub mod session;
 pub mod snapshot;
+pub mod target;
 pub mod terminal_host;
 pub mod tmux;

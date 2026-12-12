@@ -138,19 +138,37 @@ tmux kill-session -t build
 | tmux | wmux |
 |---|---|
 | `new-session` | `new` (also takes `-c <directory>`) |
-| `list-sessions` | `ls` |
+| `list-sessions [-F]` | `ls` |
+| `list-windows [-t] [-a] [-F]` | the session's window |
+| `list-panes [-t] [-a] [-s] [-F]` | the window's pane |
 | `attach-session -t` | `attach` |
 | `kill-session -t` | `kill` |
 | `detach-client -s` | `detach` |
 | `has-session -t` | exit code 0 when the session is running |
 | `send-keys -t [-l]` | key names are pressed, anything else is typed |
 | `capture-pane -p -t [-e] [-S]` | `capture` |
-| `display-message -p '#S'` | prints the session's name |
+| `display-message -p [-t] <format>` | prints the format, expanded |
 | `new-window [-n] [-d]` | a new session, opened beside the current one |
 
 A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
-tools decide they are inside tmux. A target such as `build:0.1` means the
-session `build`: a session is one window with one pane.
+tools decide they are inside tmux.
+
+**Targets** (`-t`) are tmux's: `build`, `=build` for exactly that name, the
+start of a name or a pattern (`bu*`) when only one session fits, and
+`session:window.pane`. A session is one window (`0`, `@0`) with one pane
+(`0`, `%0`) today, so `build:0.0` is the session `build`, and `build:1` is
+refused with tmux's own message, `can't find window: 1`.
+
+**Formats** are tmux's too: variables (`#{session_name}`, `#{window_name}`,
+`#{pane_id}`, `#{pane_width}`, `#{pane_dead}` and their short forms `#S`,
+`#W`, `#D`), conditionals (`#{?pane_dead,dead,alive}`), comparisons
+(`#{==:#{pane_id},%0}`), patterns (`#{m:bu*,#S}`) and the string modifiers
+`=N`, `b`, `d`, `l`, `n`, `pN`, `E` and `s/from/to/`.
+
+```powershell
+tmux display-message -p -t build '#{pane_id} #{pane_width}x#{pane_height}'
+tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} #{pane_id}'
+```
 
 `new-window` creates a session and opens it in a new tab of the Windows
 Terminal showing the current session, or in a new console window when there

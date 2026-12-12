@@ -5,19 +5,102 @@
 //! Windows unchanged. This module holds the translation that is more than a
 //! rename; it adds no terminal UI of its own.
 
+use crate::format::Variables;
 use crate::keys::Key;
-use crate::session;
+use crate::{session, target};
 
 /// Rows of history `capture-pane -S -` asks for: all a ConPTY session keeps.
 pub const FULL_HISTORY_ROWS: u32 = 10_000;
 
-/// The session a tmux target names. A target may go on to a window and a
-/// pane (`build:0.1`); wmux has one of each, so only the session matters.
-pub fn session_of_target(target: &str) -> &str {
-    let session = target
-        .split_once(':')
-        .map_or(target, |(session, _)| session);
-    session.trim_start_matches(['=', '$'])
+/// tmux's default line for each window `list-windows` prints, less the
+/// layout, which wmux does not have.
+pub const LIST_WINDOWS_FORMAT: &str = "#{window_index}: #{window_name}#{window_raw_flags} \
+     (#{window_panes} panes) [#{window_width}x#{window_height}] \
+     #{window_id}#{?window_active, (active),}";
+
+/// tmux's default line for each pane `list-panes` prints, less the history
+/// counts, which wmux does not keep.
+pub const LIST_PANES_FORMAT: &str = "#{pane_index}: [#{pane_width}x#{pane_height}] \
+     #{pane_id}#{?pane_active, (active),}#{?pane_dead, (dead),}";
+
+/// What a format can say about a session, its window and its pane.
+pub struct SessionFacts<'a> {
+    pub name: &'a str,
+    pub cols: u16,
+    pub rows: u16,
+    pub clients: u32,
+    /// The exit code of a program that ended in a session that was kept.
+    pub exited: Option<i32>,
+    pub command: &'a str,
+}
+
+/// The format variables of a session: one window, one pane.
+pub fn variables(facts: &SessionFacts) -> Variables {
+    let flag = |b: bool| if b { "1" } else { "0" }.to_string();
+    let window_name = window_name(facts.command);
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let host_short = host.split('.').next().unwrap_or_default().to_string();
+    let values: [(&str, String); 27] = [
+        ("session_name", facts.name.to_string()),
+        ("session_id", target::SESSION_ID.to_string()),
+        ("session_windows", "1".to_string()),
+        ("session_attached", facts.clients.to_string()),
+        ("session_many_attached", flag(facts.clients > 1)),
+        ("window_index", target::ONLY_INDEX.to_string()),
+        ("window_id", target::WINDOW_ID.to_string()),
+        ("window_name", window_name.clone()),
+        ("window_active", flag(true)),
+        ("window_panes", "1".to_string()),
+        ("window_flags", "*".to_string()),
+        ("window_raw_flags", "*".to_string()),
+        ("window_width", facts.cols.to_string()),
+        ("window_height", facts.rows.to_string()),
+        ("pane_index", target::ONLY_INDEX.to_string()),
+        ("pane_id", target::PANE_ID.to_string()),
+        ("pane_active", flag(true)),
+        ("pane_width", facts.cols.to_string()),
+        ("pane_height", facts.rows.to_string()),
+        ("pane_dead", flag(facts.exited.is_some())),
+        (
+            "pane_dead_status",
+            facts
+                .exited
+                .map(|code| code.to_string())
+                .unwrap_or_default(),
+        ),
+        ("pane_current_command", window_name),
+        ("pane_start_command", facts.command.to_string()),
+        ("pane_title", host.clone()),
+        ("history_limit", FULL_HISTORY_ROWS.to_string()),
+        ("host", host),
+        ("host_short", host_short),
+    ];
+    values
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
+}
+
+/// A window is named after the program it runs, as in tmux: the program's
+/// file name without its directory or `.exe`. `command` is the session's
+/// command line, after any `[legacy]` or `[default-host]` mark.
+pub fn window_name(command: &str) -> String {
+    const EXECUTABLE: &str = ".exe";
+    let command = match command.split_once("] ") {
+        Some((mark, rest)) if mark.starts_with('[') => rest,
+        _ => command,
+    };
+    // A path may hold spaces; the program ends at its extension when it has one.
+    let program = match command.to_ascii_lowercase().find(EXECUTABLE) {
+        Some(at) => &command[..at],
+        None => command.split_whitespace().next().unwrap_or(""),
+    };
+    program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_string()
 }
 
 /// Splits the single command string tmux takes into a program and its
@@ -99,15 +182,6 @@ pub fn scrollback_rows(start: &str) -> Result<u32, String> {
     Ok(u32::try_from(-line.min(0)).unwrap_or(FULL_HISTORY_ROWS))
 }
 
-/// Expands the session name in a `display-message` format: `#S` and
-/// `#{session_name}`. Other formats describe windows and panes wmux does not
-/// have, and are left as they are.
-pub fn expand_format(format: &str, session_name: &str) -> String {
-    format
-        .replace("#{session_name}", session_name)
-        .replace("#S", session_name)
-}
-
 /// What a program inside a session reads to learn it runs under tmux:
 /// `TMUX` is `socket,server pid,session id`, `TMUX_PANE` the pane id. The
 /// socket is the session's pipe, and there is one pane.
@@ -131,10 +205,43 @@ mod tests {
     }
 
     #[test]
-    fn a_target_names_its_session_whatever_follows_the_colon() {
-        assert_eq!(session_of_target("build"), "build");
-        assert_eq!(session_of_target("build:0.1"), "build");
-        assert_eq!(session_of_target("=build:"), "build");
+    fn a_window_is_named_after_its_program() {
+        assert_eq!(window_name("pwsh.exe -NoLogo"), "pwsh");
+        assert_eq!(
+            window_name(r"C:\Program Files\PowerShell\7\pwsh.exe -NoLogo"),
+            "pwsh"
+        );
+        assert_eq!(window_name(r"[legacy] C:\ZTree\ZTW.EXE /AUTO"), "ZTW");
+        assert_eq!(window_name("cmd /c build"), "cmd");
+    }
+
+    #[test]
+    fn a_sessions_variables_describe_its_one_window_and_pane() {
+        let exit_code = 3;
+        let facts = SessionFacts {
+            name: "build",
+            cols: 120,
+            rows: 30,
+            clients: 2,
+            exited: Some(exit_code),
+            command: "pwsh.exe -NoLogo",
+        };
+        let variables = variables(&facts);
+        let expanded = |format: &str| crate::format::expand(format, &variables);
+
+        assert_eq!(expanded("#S:#I.#P #D"), "build:0.0 %0");
+        assert_eq!(
+            expanded(LIST_WINDOWS_FORMAT),
+            "0: pwsh* (1 panes) [120x30] @0 (active)"
+        );
+        assert_eq!(
+            expanded(LIST_PANES_FORMAT),
+            "0: [120x30] %0 (active) (dead)"
+        );
+        assert_eq!(
+            expanded("#{session_attached} #{session_many_attached} #{pane_dead_status}"),
+            format!("2 1 {exit_code}")
+        );
     }
 
     #[test]
@@ -185,11 +292,5 @@ mod tests {
         assert_eq!(scrollback_rows("5"), Ok(0));
         assert_eq!(scrollback_rows("-"), Ok(FULL_HISTORY_ROWS));
         assert!(scrollback_rows("top").is_err());
-    }
-
-    #[test]
-    fn a_format_expands_the_session_name_only() {
-        assert_eq!(expand_format("#S", "build"), "build");
-        assert_eq!(expand_format("[#{session_name}] #W", "build"), "[build] #W");
     }
 }

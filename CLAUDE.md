@@ -3,20 +3,22 @@
 Terminal session persistence for Windows, written in Rust. A detached server
 process owns a ConPTY; clients attach and detach over a named pipe.
 
-## Scope discipline
+## Scope
 
-**wmux is `dtach`, not `tmux`.** It does session persistence and nothing else.
+**wmux is to be tmux for Windows** (decided 2026-12-12; it started as
+`dtach`, session persistence only). It ships with a `tmux` alias, so a
+command, target, format or key binding behaves as tmux's does wherever
+Windows allows; a difference from tmux is a bug unless this file says why.
 
-Do **not** add panes, splits, status bars, copy mode, layouts, or a config
-language. Windows Terminal already provides tabs, splits, and search, and the
-whole design bet is that duplicating them is wasted work that turns a small
-maintainable tool into a large one. If a feature request implies a second
-terminal UI inside wmux, the answer is "use a Windows Terminal pane per
-session".
+Where it stands: one server process per session, one window and one pane per
+session. tmux's command names, targets and formats work against that
+(`src/tmux.rs`, `src/target.rs`, `src/format.rs`), and `new-window` still asks
+the hosting terminal for a tab (`src/terminal_host.rs`).
 
-tmux's **command names** are in scope (`src/tmux.rs`): they let programs
-written for tmux drive wmux through an alias. `new-window` asks the hosting
-terminal for a tab (`src/terminal_host.rs`); it does not draw one.
+Where it is going, in order: one server owning every session, window and
+pane, with ids of its own; `split-window` and tmux's `new-window`, the panes
+drawn by ShojiTty (a NativeAOT library the server loads); the status line,
+options and `.tmux.conf`; copy mode.
 
 ## Commands
 
@@ -51,6 +53,9 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/legacy.rs` | `--legacy` backend: hidden real conhost, `console-host` trampoline, `ReadConsoleOutput` / `WriteConsoleInput`. |
 | `src/keys.rs` | Key names (`F1`, `Alt-F10`, `C-x`) to xterm VT bytes or console key records. |
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
+| `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
+| `src/target.rs` | tmux's targets (`session:window.pane`, `=name`, patterns, ids), resolved against the running sessions. |
+| `src/tmux.rs` | The rest of tmux's vocabulary: command strings, `send-keys` arguments, the format variables of a session. |
 | `src/client.rs` | Attach loop, detach key state machine, resize polling. |
 | `src/run.rs` | PowerShell command execution with structured results. |
 | `src/console.rs` | Raw-mode guard and console size. |
