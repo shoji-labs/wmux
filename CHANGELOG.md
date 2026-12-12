@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/shoji-labs/wmux/compare/v0.9.0...v0.9.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* stop losing a command sent the moment a session appears ([#33](https://github.com/shoji-labs/wmux/issues/33)) ([70e8b45](https://github.com/shoji-labs/wmux/commit/70e8b457dcd39e4e068b6597a7285b807230add6))
+
 ## [0.9.0](https://github.com/shoji-labs/wmux/compare/v0.8.0...v0.9.0) (2026-12-12)
 
 
