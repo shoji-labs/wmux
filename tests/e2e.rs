@@ -331,6 +331,64 @@ fn a_session_names_the_process_attached_to_it() {
     assert_eq!(pids, vec![std::process::id()]);
 }
 
+/// Runs a wmux command as a program outside any session would, and returns
+/// whether it succeeded with what it printed to stdout and to stderr.
+fn wmux_command(arguments: &[&str]) -> (bool, String, String) {
+    let output = Command::new(wmux_exe())
+        .args(arguments)
+        .env_remove(session::SESSION_ENV)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run wmux");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    )
+}
+
+#[test]
+fn tmux_targets_and_formats_describe_a_session_its_window_and_its_pane() {
+    let session = start_session("formats");
+    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    let name = session.name.as_str();
+    let pane = format!("{name}:0.0");
+    let size = format!("{COLS}x{ROWS}");
+
+    let (_, described, _) = wmux_command(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{session_name} #{window_index}.#{pane_index} #{pane_id} #{pane_width}x#{pane_height} #{?pane_dead,dead,alive}",
+    ]);
+    assert_eq!(described, format!("{name} 0.0 %0 {size} alive"));
+
+    let (_, windows, _) = wmux_command(&["list-windows", "-t", name]);
+    assert_eq!(windows, format!("0: pwsh* (1 panes) [{size}] @0 (active)"));
+
+    let (_, panes, _) =
+        wmux_command(&["list-panes", "-t", name, "-F", "#{pane_id} #{pane_active}"]);
+    assert_eq!(panes, "%0 1");
+
+    let (_, listed, _) = wmux_command(&["list-sessions", "-F", "#{session_name}"]);
+    assert!(
+        listed.lines().any(|line| line == name),
+        "not listed: {listed}"
+    );
+
+    let exact = format!("={name}");
+    assert!(wmux_command(&["has-session", "-t", &exact]).0);
+
+    let missing_window = format!("{name}:7");
+    let (found, _, error) = wmux_command(&["display-message", "-p", "-t", &missing_window, "#S"]);
+    assert!(!found);
+    assert!(
+        error.contains("can't find window: 7"),
+        "unexpected error: {error}"
+    );
+}
+
 #[test]
 fn a_session_tells_its_program_it_runs_under_tmux() {
     let session = start_session("tmuxenv");

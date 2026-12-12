@@ -7,7 +7,9 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use wmux::{client, console, default_host, protocol, run, server, session, terminal_host, tmux};
+use wmux::{
+    client, console, default_host, protocol, run, server, session, target, terminal_host, tmux,
+};
 
 /// Creation flags for the detached server process.
 ///
@@ -129,12 +131,58 @@ enum Command {
 
     /// List running sessions.
     #[command(aliases = ["list", "list-sessions"])]
-    Ls,
+    Ls {
+        /// What to print for each session, in tmux's format language
+        /// (#{session_name}: #{session_attached} attached).
+        #[arg(short = 'F')]
+        format: Option<String>,
+    },
+
+    /// List a session's windows, the way tmux's list-windows does.
+    ///
+    /// A session has one window.
+    #[command(name = "list-windows", alias = "lsw")]
+    ListWindows {
+        /// Session. Defaults to the session this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Every session's windows.
+        #[arg(short = 'a')]
+        all: bool,
+
+        /// What to print for each window, in tmux's format language.
+        #[arg(short = 'F')]
+        format: Option<String>,
+    },
+
+    /// List a window's panes, the way tmux's list-panes does.
+    ///
+    /// A window has one pane.
+    #[command(name = "list-panes", alias = "lsp")]
+    ListPanes {
+        /// Window. Defaults to the session this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Every session's panes.
+        #[arg(short = 'a')]
+        all: bool,
+
+        /// Every pane of the session, not only the window's.
+        #[arg(short = 's')]
+        session: bool,
+
+        /// What to print for each pane, in tmux's format language.
+        #[arg(short = 'F')]
+        format: Option<String>,
+    },
 
     /// Succeed when the session is running. Prints nothing.
     #[command(name = "has-session")]
     HasSession {
-        /// Session name.
+        /// Session: its name, =name for exactly that name, the start of a
+        /// name, or a pattern.
         #[arg(short = 't', long = "target")]
         target: String,
     },
@@ -212,8 +260,9 @@ enum Command {
         start: Option<String>,
     },
 
-    /// Print a message, with #S replaced by the session's name.
-    #[command(name = "display-message")]
+    /// Print a message in tmux's format language: #{session_name},
+    /// #{pane_id}, #{?pane_dead,dead,alive} and the rest.
+    #[command(name = "display-message", alias = "display")]
     DisplayMessage {
         /// Session name. Defaults to the session this command runs inside.
         #[arg(short = 't', long = "target")]
@@ -508,14 +557,50 @@ fn run() -> Result<()> {
         } => {
             let session_name = target_session(target)?;
             let format = message.unwrap_or_else(|| "#S".to_string());
-            println!("{}", tmux::expand_format(&format, &session_name));
-            Ok(())
+            print_formatted(&[session_name], &format)
         }
         Command::Key { name, keys } => cmd_key(&name, &keys),
         Command::Resize { name, cols, rows } => cmd_resize(&name, cols, rows),
-        Command::Ls => cmd_ls(),
+        Command::Ls { format: None } => cmd_ls(),
+        Command::Ls {
+            format: Some(format),
+        } => print_formatted(&session::list_sessions()?, &format),
+        Command::ListWindows {
+            target,
+            all,
+            format,
+        } => {
+            let default = if all {
+                format!("#{{session_name}}:{}", tmux::LIST_WINDOWS_FORMAT)
+            } else {
+                tmux::LIST_WINDOWS_FORMAT.to_string()
+            };
+            print_formatted(&listed_sessions(target, all)?, &format.unwrap_or(default))
+        }
+        Command::ListPanes {
+            target,
+            all,
+            session,
+            format,
+        } => {
+            let default = if all {
+                format!(
+                    "#{{session_name}}:#{{window_index}}.{}",
+                    tmux::LIST_PANES_FORMAT
+                )
+            } else if session {
+                format!("#{{window_index}}.{}", tmux::LIST_PANES_FORMAT)
+            } else {
+                tmux::LIST_PANES_FORMAT.to_string()
+            };
+            print_formatted(&listed_sessions(target, all)?, &format.unwrap_or(default))
+        }
         Command::Attach { name, target } => {
-            cmd_attach(name.or(target.map(|t| tmux::session_of_target(&t).to_string())))
+            let named = match target {
+                Some(target) => Some(resolve_target(&target, target::Kind::Session)?),
+                None => name,
+            };
+            cmd_attach(named)
         }
         Command::Send {
             name,
@@ -641,9 +726,7 @@ fn enter_start_directory(directory: Option<std::path::PathBuf>) -> Result<()> {
 /// else the only one running.
 fn target_session(target: Option<String>) -> Result<String> {
     if let Some(target) = target {
-        let name = tmux::session_of_target(&target).to_string();
-        session::validate_name(&name)?;
-        return Ok(name);
+        return resolve_target(&target, target::Kind::Pane);
     }
     if let Ok(name) = std::env::var(session::SESSION_ENV) {
         if !name.trim().is_empty() {
@@ -661,12 +744,70 @@ fn target_session(target: Option<String>) -> Result<String> {
     }
 }
 
-fn cmd_has_session(target: &str) -> Result<()> {
-    let name = tmux::session_of_target(target);
-    if session::session_exists(name).unwrap_or(false) {
-        return Ok(());
+/// The running sessions, as a tmux target is resolved against them.
+struct RunningSessions;
+
+impl target::Sessions for RunningSessions {
+    fn names(&self) -> Vec<String> {
+        session::list_sessions().unwrap_or_default()
     }
-    bail!("can't find session: {name}")
+
+    fn current(&self) -> Option<String> {
+        let name = std::env::var(session::SESSION_ENV).ok()?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    fn window_name(&self, session: &str) -> Option<String> {
+        match client::query_info(session) {
+            Ok(protocol::ServerMsg::InfoReply { command, .. }) => Some(tmux::window_name(&command)),
+            _ => None,
+        }
+    }
+}
+
+/// The session a tmux target names.
+fn resolve_target(target: &str, kind: target::Kind) -> Result<String> {
+    target::resolve(target, kind, &RunningSessions).map_err(anyhow::Error::msg)
+}
+
+fn cmd_has_session(target: &str) -> Result<()> {
+    resolve_target(target, target::Kind::Session).map(|_| ())
+}
+
+/// The sessions a listing command covers: all of them, or the target's.
+fn listed_sessions(target: Option<String>, all: bool) -> Result<Vec<String>> {
+    if all {
+        return session::list_sessions();
+    }
+    Ok(vec![target_session(target)?])
+}
+
+/// Prints `format` once for each session, expanded with what that session,
+/// its window and its pane are now.
+fn print_formatted(sessions: &[String], format: &str) -> Result<()> {
+    for name in sessions {
+        let protocol::ServerMsg::InfoReply {
+            cols,
+            rows,
+            clients,
+            exited,
+            command,
+        } = client::query_info(name)?
+        else {
+            bail!("session {name:?} did not say what it is");
+        };
+        let facts = tmux::SessionFacts {
+            name,
+            cols,
+            rows,
+            clients,
+            exited,
+            command: &command,
+        };
+        println!("{}", wmux::format::expand(format, &tmux::variables(&facts)));
+    }
+    Ok(())
 }
 
 fn cmd_new_window(
