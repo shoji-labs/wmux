@@ -27,10 +27,10 @@ fn main() {
         "FileDescription",
         "Terminal session persistence for Windows",
     );
-    resource.set("CompanyName", "HomeOps");
+    resource.set("CompanyName", "Shoji Labs");
     resource.set(
         "LegalCopyright",
-        "Copyright (c) 2026 HomeOps. MIT licensed.",
+        "Copyright (c) 2026 Shoji Labs. MIT licensed.",
     );
     resource.set("OriginalFilename", "wmux.exe");
     resource.set("InternalName", "wmux");
