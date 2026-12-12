@@ -18,15 +18,15 @@
 
 use anyhow::{Context, Result};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::keys::Key;
 use crate::legacy::Legacy;
-use crate::pipe::{PipeConn, PipeListener};
-use crate::protocol::{ClientMsg, ServerMsg};
+use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
+use crate::protocol::{ClientMsg, Ids, NewSession, ServerMsg};
 use crate::session;
 use crate::snapshot::Snapshot;
 
@@ -47,6 +47,11 @@ const OUTBOUND_QUEUE: usize = 1024;
 /// How long a handed-off session waits, after its program exits, for the
 /// console host to deliver the last of its output.
 const FINAL_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a server started for a session waits for the request to start
+/// it. The client that started the server sends it at once; one that died
+/// in between must not leave a server with nothing to do.
+const FIRST_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What `attach` says about a legacy session. Interactive attach needs a
 /// renderer that turns the console buffer into VT and key records back into
@@ -82,20 +87,24 @@ pub(crate) trait PtyControl: Send {
     /// `(cols, rows)`, the wire order.
     fn resize(&mut self, cols: u16, rows: u16) -> Result<()>;
     fn kill(&mut self);
-    /// Closes the pseudoconsole once its program has ended. Runs only for a
-    /// session that is kept after a failure.
+    /// Closes the pseudoconsole once its program has ended: for a session
+    /// kept after a failure, and for one that ends in a server that goes on.
     fn release(&mut self) {}
 }
 
 struct OwnedPty {
-    master: Box<dyn portable_pty::MasterPty + Send>,
+    /// `None` once the pseudoconsole has been closed.
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
 }
 
 impl PtyControl for OwnedPty {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let Some(master) = &self.master else {
+            return Ok(());
+        };
         // PtySize is a struct, so the order cannot be transposed here.
-        self.master.resize(PtySize {
+        master.resize(PtySize {
             rows,
             cols,
             pixel_width: 0,
@@ -105,6 +114,12 @@ impl PtyControl for OwnedPty {
 
     fn kill(&mut self) {
         let _ = self.killer.kill();
+    }
+
+    /// Dropping the master closes the pseudoconsole, which ends the output
+    /// pump: in a server that outlives the session, nothing else would.
+    fn release(&mut self) {
+        self.master = None;
     }
 }
 
@@ -141,10 +156,45 @@ struct Session {
     exited: Mutex<Option<i32>>,
     /// `wmux kill` ended the program, so its exit code is ours, not a failure.
     killed: AtomicBool,
+    ids: Ids,
+    home: Home,
+    /// Every connection being served, attached or not.
+    conns: Mutex<Vec<Weak<PipeConn>>>,
+}
+
+/// Where a session lives, which decides what its end takes with it.
+enum Home {
+    /// A process of its own, which ends when the session does: a legacy
+    /// console, or a console handed over by Windows.
+    Process,
+    /// The server, which goes on for its other sessions.
+    Server {
+        hub: Arc<Hub>,
+        name: String,
+        /// Closes the session's pipe listener.
+        door: ListenerCloser,
+    },
+}
+
+impl Home {
+    /// What `TMUX` names as the socket: the pipe of whatever holds the
+    /// session.
+    fn socket(&self, session_name: &str) -> Result<String> {
+        match self {
+            Home::Process => session::pipe_path(session_name),
+            Home::Server { .. } => session::server_pipe_path(),
+        }
+    }
 }
 
 impl Session {
-    fn new(backend: Backend, command: String, policy: ExitPolicy) -> Arc<Session> {
+    fn new(
+        backend: Backend,
+        command: String,
+        policy: ExitPolicy,
+        ids: Ids,
+        home: Home,
+    ) -> Arc<Session> {
         Arc::new(Session {
             backend,
             clients: Mutex::new(Vec::new()),
@@ -153,7 +203,37 @@ impl Session {
             policy,
             exited: Mutex::new(None),
             killed: AtomicBool::new(false),
+            ids,
+            home,
+            conns: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The session is over: there is nothing left to run, show or keep.
+    fn leave(&self, code: i32) {
+        let Home::Server { hub, name, door } = &self.home else {
+            std::process::exit(code);
+        };
+        log(&format!("session {name} ended with code {code}"));
+        door.close();
+        self.clients.lock().unwrap().clear();
+        if let Backend::Pty(pty) = &self.backend {
+            pty.control.lock().unwrap().release();
+        }
+        // The session's name stays listed while a connection to it is open.
+        for conn in self.conns.lock().unwrap().drain(..) {
+            if let Some(conn) = conn.upgrade() {
+                conn.hang_up();
+            }
+        }
+        hub.forget(name);
+    }
+
+    /// Notes a connection so the session's end can close it.
+    fn remember(&self, conn: &Arc<PipeConn>) {
+        let mut conns = self.conns.lock().unwrap();
+        conns.retain(|known| known.strong_count() > 0);
+        conns.push(Arc::downgrade(conn));
     }
 
     fn exit_code(&self) -> Option<i32> {
@@ -165,9 +245,9 @@ impl Session {
         code != 0 && self.policy.keep_failed && !self.killed.load(Ordering::SeqCst)
     }
 
-    /// The program has ended. Either the server exits with it, or, for a
-    /// failure in a session that keeps failures, it stays up holding the
-    /// final screen.
+    /// The program has ended. The session ends with it, unless it failed in
+    /// a session that keeps failures: that one stays, holding the final
+    /// screen.
     fn finish(&self, code: i32) {
         self.broadcast(&ServerMsg::Exited(code));
         if self.keeps(code) {
@@ -184,7 +264,7 @@ impl Session {
         }
         // Let the per-client writer threads drain before the pipe disappears.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        std::process::exit(code);
+        self.leave(code);
     }
 
     /// Queues a message for every attached client.
@@ -309,7 +389,8 @@ impl Session {
         // A kept session has no program left; killing it removes the session.
         if let Some(code) = self.exit_code() {
             log("kept session killed");
-            std::process::exit(code);
+            self.leave(code);
+            return;
         }
         self.killed.store(true, Ordering::SeqCst);
         match &self.backend {
@@ -354,6 +435,151 @@ impl Session {
     }
 }
 
+/// The server: one process that holds every session started through it, as
+/// tmux's server does. It starts with the first session and ends with the
+/// last.
+#[derive(Default)]
+pub struct Hub {
+    sessions: Mutex<Vec<(String, Arc<Session>)>>,
+    next_session: AtomicU32,
+    next_window: AtomicU32,
+    next_pane: AtomicU32,
+}
+
+impl Hub {
+    /// Starts a session and serves it on its own pipe.
+    fn open(self: &Arc<Self>, request: NewSession) -> Result<()> {
+        if request.command.is_empty() {
+            anyhow::bail!("no program was named for session {:?}", request.name);
+        }
+        // Claim the name first, as `run` does.
+        let listener = bind(&request.name)?;
+        // Held until the session is listed: a program that ends at once must
+        // find its session there to remove it.
+        let mut sessions = self.sessions.lock().unwrap();
+        let ids = Ids {
+            server_pid: std::process::id(),
+            session: self.next_session.fetch_add(1, Ordering::SeqCst),
+            window: self.next_window.fetch_add(1, Ordering::SeqCst),
+            pane: self.next_pane.fetch_add(1, Ordering::SeqCst),
+        };
+        let home = Home::Server {
+            hub: self.clone(),
+            name: request.name.clone(),
+            door: listener.closer(),
+        };
+        let sess = start_pty(&request, ids, home)?;
+        log(&format!(
+            "session {} is ${} with pane %{}",
+            request.name, ids.session, ids.pane
+        ));
+        sessions.push((request.name, sess.clone()));
+        drop(sessions);
+        std::thread::spawn(move || {
+            if let Err(e) = serve(listener, sess) {
+                log(&format!("session listener ended: {e:#}"));
+            }
+        });
+        Ok(())
+    }
+
+    /// A session has ended. The server ends with its last one, as tmux's
+    /// does (`exit-empty`).
+    fn forget(&self, name: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|(listed, _)| listed != name);
+        if sessions.is_empty() {
+            log("the last session ended; the server ends with it");
+            std::process::exit(0);
+        }
+    }
+
+    fn exit_if_empty(&self) {
+        if self.sessions.lock().unwrap().is_empty() {
+            log("no sessions; the server ends");
+            std::process::exit(0);
+        }
+    }
+
+    /// Ends every session. Each one's removal is what ends the server.
+    fn kill_sessions(&self) {
+        // Not under the lock: a kept session removes itself as it is killed.
+        let sessions: Vec<Arc<Session>> = {
+            let listed = self.sessions.lock().unwrap();
+            listed.iter().map(|(_, sess)| sess.clone()).collect()
+        };
+        for sess in sessions {
+            sess.kill();
+        }
+    }
+
+    /// Answers one request made of the server itself.
+    fn answer(self: &Arc<Self>, conn: PipeConn) {
+        let Ok(request) = ClientMsg::read_from(&mut &conn) else {
+            return;
+        };
+        let reply = match request {
+            ClientMsg::NewSession(request) => match self.open(request) {
+                Ok(()) => ServerMsg::Done,
+                Err(e) => ServerMsg::Error(format!("{e:#}")),
+            },
+            ClientMsg::KillServer => {
+                log("kill-server");
+                self.kill_sessions();
+                ServerMsg::Done
+            }
+            _ => ServerMsg::Error("that is asked of a session, not of the server".into()),
+        };
+        let _ = reply.write_to(&mut &conn);
+        // A server that failed to start its first session has nothing to
+        // wait for.
+        self.exit_if_empty();
+    }
+}
+
+/// Runs the server in the current process. Never returns normally: the
+/// process exits when its last session ends.
+pub fn run_hub() -> Result<()> {
+    let sid = session::current_user_sid()?;
+    let path = session::server_pipe_path_for(&sid);
+    let mut listener =
+        PipeListener::bind(&path, &sid).context("a wmux server is already running")?;
+    log(&format!("server listening on {path}"));
+    leave_the_callers_directory();
+
+    let hub = Arc::new(Hub::default());
+    let unused = hub.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(FIRST_SESSION_WAIT);
+        unused.exit_if_empty();
+    });
+    loop {
+        match listener.accept() {
+            Ok(Some(conn)) => {
+                let hub = hub.clone();
+                std::thread::spawn(move || hub.answer(conn));
+            }
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                log(&format!("accept failed: {e:#}"));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// The server starts in the directory of whoever asked for the first session
+/// and would keep that directory from being removed or renamed for as long
+/// as it runs. Each program is started in the directory its client names.
+fn leave_the_callers_directory() {
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    if let Err(e) = std::env::set_current_dir(&home) {
+        log(&format!("could not move to {}: {e}", home.display()));
+    }
+}
+
 /// Runs a session server in the current process. Never returns normally: it
 /// exits the process when the child terminates or a client asks it to.
 pub fn run(
@@ -372,7 +598,17 @@ pub fn run(
     let rows = rows.max(1);
 
     let sess = match mode {
-        Mode::Pty => start_pty(name, command, cols, rows, policy)?,
+        Mode::Pty => {
+            let request = NewSession {
+                name: name.to_string(),
+                cols,
+                rows,
+                keep_failed: policy.keep_failed,
+                directory: String::new(),
+                command: command.to_vec(),
+            };
+            start_pty(&request, Ids::of_this_process(), Home::Process)?
+        }
         Mode::Legacy { history } => start_legacy(name, command, cols, rows, history, policy)?,
     };
     serve(listener, sess)
@@ -414,6 +650,8 @@ pub(crate) fn run_foreign(
         })),
         command,
         policy,
+        Ids::of_this_process(),
+        Home::Process,
     );
     let pump = spawn_pty_pump(sess.clone(), pty.reader);
     let reaper = sess.clone();
@@ -448,7 +686,7 @@ fn serve(mut listener: PipeListener, sess: Arc<Session>) -> Result<()> {
     // Accept loop. Each client gets a thread; there are never many.
     loop {
         match listener.accept() {
-            Ok(conn) => {
+            Ok(Some(conn)) => {
                 let sess = sess.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = serve_client(sess, conn) {
@@ -456,6 +694,8 @@ fn serve(mut listener: PipeListener, sess: Arc<Session>) -> Result<()> {
                     }
                 });
             }
+            // The session ended in a server that goes on.
+            Ok(None) => return Ok(()),
             Err(e) => {
                 log(&format!("accept failed: {e:#}"));
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -464,13 +704,14 @@ fn serve(mut listener: PipeListener, sess: Arc<Session>) -> Result<()> {
     }
 }
 
-fn start_pty(
-    name: &str,
-    command: &[String],
-    cols: u16,
-    rows: u16,
-    policy: ExitPolicy,
-) -> Result<Arc<Session>> {
+/// Starts `request`'s program in a pseudoconsole of its own.
+fn start_pty(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>> {
+    let name = request.name.as_str();
+    let command = request.command.as_slice();
+    let (cols, rows) = (request.cols.max(1), request.rows.max(1));
+    let policy = ExitPolicy {
+        keep_failed: request.keep_failed,
+    };
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -485,14 +726,16 @@ fn start_pty(
     for arg in &command[1..] {
         builder.arg(arg);
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if !request.directory.is_empty() {
+        builder.cwd(&request.directory);
+    } else if let Ok(cwd) = std::env::current_dir() {
         builder.cwd(cwd);
     }
     // Let programs inside the session know they are hosted by wmux, and give
     // them a terminal type that implies VT support.
     builder.env(session::SESSION_ENV, name);
     builder.env("TERM", "xterm-256color");
-    for (variable, value) in crate::tmux::session_environment(name) {
+    for (variable, value) in crate::tmux::session_environment(&home.socket(name)?, ids) {
         builder.env(variable, value);
     }
 
@@ -519,13 +762,15 @@ fn start_pty(
             parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
             writer: Mutex::new(writer),
             control: Mutex::new(Box::new(OwnedPty {
-                master: pair.master,
+                master: Some(pair.master),
                 killer,
             })),
             size: Mutex::new((cols, rows)),
         })),
         command.join(" "),
         policy,
+        ids,
+        home,
     );
 
     spawn_pty_pump(sess.clone(), reader);
@@ -543,7 +788,8 @@ fn start_legacy(
 ) -> Result<Arc<Session>> {
     // The console host and the program inherit this process's environment.
     std::env::set_var(session::SESSION_ENV, name);
-    for (variable, value) in crate::tmux::session_environment(name) {
+    let ids = Ids::of_this_process();
+    for (variable, value) in crate::tmux::session_environment(&Home::Process.socket(name)?, ids) {
         std::env::set_var(variable, value);
     }
     let legacy = Legacy::spawn(command, cols, rows, history)?;
@@ -551,6 +797,8 @@ fn start_legacy(
         Backend::Legacy(legacy),
         format!("[legacy] {}", command.join(" ")),
         policy,
+        ids,
+        Home::Process,
     );
 
     let reaper = sess.clone();
@@ -616,6 +864,7 @@ fn spawn_child_reaper(sess: Arc<Session>, mut child: Box<dyn portable_pty::Child
 
 fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
     let conn = Arc::new(conn);
+    sess.remember(&conn);
     let mut attached: Option<u64> = None;
 
     let result = (|| -> Result<()> {
@@ -688,8 +937,13 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                         clients: sess.client_count(),
                         exited: sess.exit_code(),
                         command: sess.command.clone(),
+                        ids: sess.ids,
                     }
                     .write_to(&mut &*conn)?;
+                }
+                ClientMsg::NewSession(_) | ClientMsg::KillServer => {
+                    ServerMsg::Error("that is asked of the server, not of a session".into())
+                        .write_to(&mut &*conn)?;
                 }
             }
         }

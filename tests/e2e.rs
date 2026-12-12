@@ -127,6 +127,7 @@ fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duratio
             | Ok(ServerMsg::CaptureReply(_))
             | Ok(ServerMsg::Snapshot(_))
             | Ok(ServerMsg::ClientsReply(_))
+            | Ok(ServerMsg::Done)
             | Ok(ServerMsg::Detached) => {}
             Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
             Err(RecvTimeoutError::Timeout) => {}
@@ -222,6 +223,7 @@ fn a_new_session_is_discoverable_and_reports_its_geometry() {
             clients,
             exited,
             command,
+            ..
         } => {
             assert_eq!((cols, rows), (COLS, ROWS));
             assert_eq!(clients, 0, "an info query should not count as an attach");
@@ -337,6 +339,7 @@ fn wmux_command(arguments: &[&str]) -> (bool, String, String) {
     let output = Command::new(wmux_exe())
         .args(arguments)
         .env_remove(session::SESSION_ENV)
+        .env_remove(session::SOCKET_ENV)
         .stdin(Stdio::null())
         .output()
         .expect("failed to run wmux");
@@ -1005,4 +1008,194 @@ fn killing_a_running_program_is_not_kept_as_a_failure() {
         wait_until_gone(&session.name, Duration::from_secs(10)),
         "a killed session should disappear even when it keeps failures"
     );
+}
+
+// --- one server for every session ------------------------------------------
+
+/// A server of its own for one test, ended with the test. tmux's `-L` keeps
+/// it apart from the default server and from the other tests'.
+struct TestServer {
+    socket: String,
+}
+
+impl TestServer {
+    fn named(tag: &str) -> TestServer {
+        TestServer {
+            socket: format!("e2e-{tag}-{}", std::process::id()),
+        }
+    }
+
+    /// Runs a wmux command against this server.
+    fn wmux(&self, arguments: &[&str]) -> (bool, String, String) {
+        let mut all = vec!["-L", self.socket.as_str()];
+        all.extend_from_slice(arguments);
+        wmux_command(&all)
+    }
+
+    /// Starts a detached session running `command` and returns its name.
+    fn start(&self, tag: &str, command: &[&str]) -> String {
+        let name = format!("{tag}-{}", std::process::id());
+        let mut arguments = vec!["new-session", "-d", "-s", name.as_str()];
+        arguments.extend_from_slice(command);
+        let (started, _, error) = self.wmux(&arguments);
+        assert!(started, "could not start {name}: {error}");
+        name
+    }
+
+    fn has_session(&self, name: &str) -> bool {
+        self.wmux(&["has-session", "-t", &format!("={name}")]).0
+    }
+
+    /// What `format` expands to for the session.
+    fn describe(&self, name: &str, format: &str) -> String {
+        let (found, described, error) = self.wmux(&["display-message", "-p", "-t", name, format]);
+        assert!(found, "could not describe {name}: {error}");
+        described
+    }
+
+    fn wait_until_gone(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.has_session(name) {
+            assert!(Instant::now() < deadline, "session {name} never went away");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.wmux(&["kill-server"]);
+    }
+}
+
+const IDLE_PROGRAM: [&str; 1] = ["cmd.exe"];
+const SERVER_AND_IDS: &str = "#{pid} #{session_id} #{window_id} #{pane_id}";
+
+#[test]
+fn sessions_share_one_server_that_ends_with_the_last_of_them() {
+    let server = TestServer::named("shared");
+    let first = server.start("first", &IDLE_PROGRAM);
+    let second = server.start("second", &IDLE_PROGRAM);
+
+    let first_ids = server.describe(&first, SERVER_AND_IDS);
+    let second_ids = server.describe(&second, SERVER_AND_IDS);
+    let (server_pid, first_numbers) = first_ids.split_once(' ').expect("pid, then ids");
+    assert_ne!(server_pid, "0");
+    assert_eq!(first_numbers, "$0 @0 %0");
+    assert_eq!(second_ids, format!("{server_pid} $1 @1 %1"));
+
+    // An id names its session wherever the command runs.
+    assert_eq!(server.describe("%1", "#{session_name}"), second);
+    assert_eq!(server.describe("$0", "#{session_name}"), first);
+
+    // Another server does not see these sessions.
+    let (_, elsewhere, _) = wmux_command(&["list-sessions", "-F", "#{session_name}"]);
+    assert!(
+        !elsewhere.lines().any(|line| line == first),
+        "the default server lists {first}"
+    );
+
+    // Ending one session leaves the server to the other.
+    assert!(server.wmux(&["kill-session", "-t", &first]).0);
+    server.wait_until_gone(&first);
+    assert_eq!(server.describe(&second, SERVER_AND_IDS), second_ids);
+
+    // Ending the last ends the server: the next session is the first of a
+    // new one.
+    assert!(server.wmux(&["kill-session", "-t", &second]).0);
+    server.wait_until_gone(&second);
+    let third = server.start("third", &IDLE_PROGRAM);
+    let third_ids = server.describe(&third, SERVER_AND_IDS);
+    let (new_server_pid, third_numbers) = third_ids.split_once(' ').expect("pid, then ids");
+    assert_eq!(third_numbers, "$0 @0 %0");
+    assert_ne!(new_server_pid, server_pid);
+}
+
+#[test]
+fn a_program_starts_in_its_clients_directory_and_is_told_its_pane() {
+    let server = TestServer::named("where");
+    let directory = std::env::temp_dir().join(format!("wmux-e2e-where-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("create the start directory");
+    let directory_name = directory
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // So that the session under test is not the server's first.
+    server.start("filler", &IDLE_PROGRAM);
+    let name = server.start(
+        "where",
+        &[
+            "-c",
+            &directory.to_string_lossy(),
+            "cmd.exe",
+            "/k",
+            "echo PANE=%TMUX_PANE% TMUX=%TMUX% & cd",
+        ],
+    );
+
+    let ids = server.describe(&name, "#{pid} #{session_id} #{pane_id}");
+    let mut ids = ids.split(' ');
+    let (server_pid, session_id, pane_id) = (
+        ids.next().unwrap(),
+        ids.next().unwrap().trim_start_matches('$'),
+        ids.next().unwrap(),
+    );
+    let told = format!("PANE={pane_id} TMUX=");
+    let (appeared, screen, error) = server.wmux(&[
+        "capture",
+        "-t",
+        &name,
+        "--wait-for",
+        &directory_name,
+        "--timeout",
+        "60",
+    ]);
+    assert!(appeared, "the directory never showed: {error}\n{screen}");
+    let unwrapped = screen.replace('\n', "");
+    assert!(
+        unwrapped.contains(&told),
+        "TMUX_PANE was not {pane_id}:\n{screen}"
+    );
+    assert!(
+        unwrapped.contains(&format!(",{server_pid},{session_id}")),
+        "TMUX does not name server {server_pid} and session {session_id}:\n{screen}"
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir(&directory);
+}
+
+#[test]
+fn kill_server_ends_every_session() {
+    let server = TestServer::named("killall");
+    let first = server.start("ka-first", &IDLE_PROGRAM);
+    let second = server.start("ka-second", &IDLE_PROGRAM);
+
+    assert!(server.wmux(&["kill-server"]).0);
+
+    server.wait_until_gone(&first);
+    server.wait_until_gone(&second);
+}
+
+#[test]
+fn a_program_that_cannot_start_is_reported_by_the_command_that_asked() {
+    let server = TestServer::named("refused");
+    let name = format!("refused-{}", std::process::id());
+
+    let (started, _, error) = server.wmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        &name,
+        "wmux-e2e-no-such-program.exe",
+    ]);
+
+    assert!(!started, "a missing program should fail the command");
+    assert!(
+        error.contains(&name),
+        "the error should name the session: {error}"
+    );
+    assert!(!server.has_session(&name));
 }

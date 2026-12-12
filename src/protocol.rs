@@ -33,6 +33,8 @@ mod tag {
     pub const KEYS: u8 = 0x09;
     pub const SNAPSHOT: u8 = 0x0a;
     pub const CLIENTS: u8 = 0x0b;
+    pub const NEW_SESSION: u8 = 0x0c;
+    pub const KILL_SERVER: u8 = 0x0d;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -48,6 +50,9 @@ mod tag {
     /// V1 plus the exit status of a session kept after its program failed.
     pub const INFO_REPLY_V2: u8 = 0x89;
     pub const CLIENTS_REPLY: u8 = 0x8a;
+    pub const DONE: u8 = 0x8b;
+    /// V2 plus the ids of the session, its window and its pane.
+    pub const INFO_REPLY_V3: u8 = 0x8c;
 }
 
 /// A message sent from an attaching client to the session server.
@@ -87,6 +92,67 @@ pub enum ClientMsg {
     /// A session's own processes do not descend from the terminal showing it,
     /// so this is how a command run inside the session finds that terminal.
     Clients,
+    /// Asks the server to start a session. Sent on the server's own pipe,
+    /// not a session's; answered with `Done` or `Error`.
+    NewSession(NewSession),
+    /// Asks the server to end every session it holds, and with them itself.
+    /// Sent on the server's own pipe.
+    KillServer,
+}
+
+/// What a server needs to start a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    pub name: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// Keep the session after its program exits with a non-zero code.
+    pub keep_failed: bool,
+    /// The directory the program starts in: the client's, as the server has
+    /// its own.
+    pub directory: String,
+    /// The program and its arguments.
+    pub command: Vec<String>,
+}
+
+/// The server that holds a session and the ids it gave the session, its
+/// window and its pane: tmux's `$1`, `@1` and `%1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ids {
+    pub server_pid: u32,
+    pub session: u32,
+    pub window: u32,
+    pub pane: u32,
+}
+
+impl Ids {
+    /// The ids of a session that is alone in its process: a server of one,
+    /// with no other session to tell it from.
+    pub fn of_this_process() -> Ids {
+        Ids {
+            server_pid: std::process::id(),
+            ..Ids::default()
+        }
+    }
+
+    /// Bytes in an info reply.
+    const WIRE_LEN: usize = 16;
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        for value in [self.server_pid, self.session, self.window, self.pane] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Ids> {
+        let mut fields = Fields(bytes);
+        Ok(Ids {
+            server_pid: fields.u32()?,
+            session: fields.u32()?,
+            window: fields.u32()?,
+            pane: fields.u32()?,
+        })
+    }
 }
 
 /// A message sent from the session server to an attached client.
@@ -108,6 +174,8 @@ pub enum ServerMsg {
         /// kept for inspection; `None` while it is still running.
         exited: Option<i32>,
         command: String,
+        /// All zero from a server older than the ids.
+        ids: Ids,
     },
     /// Reply to [`ClientMsg::Capture`]: the visible screen, newline separated,
     /// with escape sequences already resolved.
@@ -121,6 +189,8 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::Clients`]: one process id per attached client,
     /// in the order they attached.
     ClientsReply(Vec<u32>),
+    /// The request was carried out and has nothing to say.
+    Done,
 }
 
 fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
@@ -161,6 +231,77 @@ fn dims(payload: &[u8]) -> io::Result<(u16, u16)> {
     Ok((cols, rows))
 }
 
+/// A string as a frame carries it among other fields: its length, then UTF-8.
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// Reads fields off the front of a payload.
+struct Fields<'a>(&'a [u8]);
+
+impl Fields<'_> {
+    fn bytes(&mut self, count: usize) -> io::Result<&[u8]> {
+        if self.0.len() < count {
+            return Err(bad("truncated frame"));
+        }
+        let (head, rest) = self.0.split_at(count);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u16(&mut self) -> io::Result<u16> {
+        let b = self.bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let b = self.bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn text(&mut self) -> io::Result<String> {
+        let len = self.u32()? as usize;
+        Ok(String::from_utf8_lossy(self.bytes(len)?).into_owned())
+    }
+}
+
+impl NewSession {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = dims_payload(self.cols, self.rows);
+        out.push(u8::from(self.keep_failed));
+        put_text(&mut out, &self.name);
+        put_text(&mut out, &self.directory);
+        out.extend_from_slice(&(self.command.len() as u32).to_le_bytes());
+        for word in &self.command {
+            put_text(&mut out, word);
+        }
+        out
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<NewSession> {
+        let mut fields = Fields(payload);
+        let cols = fields.u16()?;
+        let rows = fields.u16()?;
+        let keep_failed = fields.bytes(1)?[0] != 0;
+        let name = fields.text()?;
+        let directory = fields.text()?;
+        let words = fields.u32()?;
+        let mut command = Vec::new();
+        for _ in 0..words {
+            command.push(fields.text()?);
+        }
+        Ok(NewSession {
+            name,
+            cols,
+            rows,
+            keep_failed,
+            directory,
+            command,
+        })
+    }
+}
+
 fn dims_payload(cols: u16, rows: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(4);
     v.extend_from_slice(&cols.to_le_bytes());
@@ -194,6 +335,8 @@ impl ClientMsg {
                 write_frame(w, tag::SNAPSHOT, &scrollback.to_le_bytes())
             }
             ClientMsg::Clients => write_frame(w, tag::CLIENTS, &[]),
+            ClientMsg::NewSession(request) => write_frame(w, tag::NEW_SESSION, &request.encode()),
+            ClientMsg::KillServer => write_frame(w, tag::KILL_SERVER, &[]),
         }
     }
 
@@ -235,6 +378,8 @@ impl ClientMsg {
                 })
             }
             tag::CLIENTS => Ok(ClientMsg::Clients),
+            tag::NEW_SESSION => NewSession::decode(&payload).map(ClientMsg::NewSession),
+            tag::KILL_SERVER => Ok(ClientMsg::KillServer),
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -252,14 +397,17 @@ impl ServerMsg {
                 clients,
                 exited,
                 command,
+                ids,
             } => {
                 let mut payload = dims_payload(*cols, *rows);
                 payload.extend_from_slice(&clients.to_le_bytes());
                 payload.push(u8::from(exited.is_some()));
                 payload.extend_from_slice(&exited.unwrap_or(0).to_le_bytes());
+                ids.encode(&mut payload);
                 payload.extend_from_slice(command.as_bytes());
-                write_frame(w, tag::INFO_REPLY_V2, &payload)
+                write_frame(w, tag::INFO_REPLY_V3, &payload)
             }
+            ServerMsg::Done => write_frame(w, tag::DONE, &[]),
             ServerMsg::CaptureReply(text) => write_frame(w, tag::CAPTURE_REPLY, text.as_bytes()),
             ServerMsg::Detached => write_frame(w, tag::DETACHED, &[]),
             ServerMsg::Snapshot(snap) => write_frame(w, tag::SNAPSHOT_REPLY, &snap.encode()),
@@ -287,16 +435,29 @@ impl ServerMsg {
                     payload[0], payload[1], payload[2], payload[3],
                 ])))
             }
-            tag::INFO_REPLY_V1 | tag::INFO_REPLY_V2 => {
-                let header = if tag == tag::INFO_REPLY_V2 { 13 } else { 8 };
+            tag::INFO_REPLY_V1 | tag::INFO_REPLY_V2 | tag::INFO_REPLY_V3 => {
+                // Bytes before the command: up to the client count, and with
+                // the exit status after it.
+                const V1: usize = 8;
+                const V2: usize = 13;
+                let header = match tag {
+                    tag::INFO_REPLY_V1 => V1,
+                    tag::INFO_REPLY_V2 => V2,
+                    _ => V2 + Ids::WIRE_LEN,
+                };
                 if payload.len() < header {
                     return Err(bad("truncated info reply"));
                 }
                 let (cols, rows) = dims(&payload)?;
                 let clients = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                let exited = (tag == tag::INFO_REPLY_V2 && payload[8] != 0).then(|| {
+                let exited = (tag != tag::INFO_REPLY_V1 && payload[8] != 0).then(|| {
                     i32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]])
                 });
+                let ids = if tag == tag::INFO_REPLY_V3 {
+                    Ids::decode(&payload[V2..header])?
+                } else {
+                    Ids::default()
+                };
                 let command = String::from_utf8_lossy(&payload[header..]).into_owned();
                 Ok(ServerMsg::InfoReply {
                     cols,
@@ -304,8 +465,10 @@ impl ServerMsg {
                     clients,
                     exited,
                     command,
+                    ids,
                 })
             }
+            tag::DONE => Ok(ServerMsg::Done),
             tag::CAPTURE_REPLY => Ok(ServerMsg::CaptureReply(
                 String::from_utf8_lossy(&payload).into_owned(),
             )),
@@ -370,6 +533,37 @@ mod tests {
         ]));
         roundtrip_client(ClientMsg::Snapshot { scrollback: 500 });
         roundtrip_client(ClientMsg::Clients);
+        roundtrip_client(ClientMsg::NewSession(NewSession {
+            name: "build".into(),
+            cols: 200,
+            rows: 60,
+            keep_failed: true,
+            directory: r"X:\source\naïve".into(),
+            command: vec!["pwsh.exe".into(), "-NoLogo".into(), String::new()],
+        }));
+        roundtrip_client(ClientMsg::KillServer);
+    }
+
+    #[test]
+    fn a_new_session_request_cut_short_is_rejected() {
+        let mut whole = Vec::new();
+        ClientMsg::NewSession(NewSession {
+            name: "build".into(),
+            cols: 80,
+            rows: 24,
+            keep_failed: false,
+            directory: "X:\\".into(),
+            command: vec!["cmd.exe".into()],
+        })
+        .write_to(&mut whole)
+        .unwrap();
+        let frame_header = 5;
+        let payload = &whole[frame_header..whole.len() - 1];
+        let mut cut = Vec::new();
+        write_frame(&mut cut, tag::NEW_SESSION, payload).unwrap();
+
+        let err = ClientMsg::read_from(&mut Cursor::new(cut)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -384,13 +578,21 @@ mod tests {
             clients: 2,
             exited: None,
             command: "pwsh.exe".into(),
+            ids: Ids {
+                server_pid: 4120,
+                session: 3,
+                window: 7,
+                pane: 12,
+            },
         });
+        roundtrip_server(ServerMsg::Done);
         roundtrip_server(ServerMsg::InfoReply {
             cols: 80,
             rows: 25,
             clients: 0,
             exited: Some(-1073741510),
             command: "[default-host] cmd.exe /c exit 3".into(),
+            ids: Ids::default(),
         });
         roundtrip_server(ServerMsg::CaptureReply("PS X:\\> echo hi\nhi\n".into()));
         roundtrip_server(ServerMsg::Snapshot(Snapshot::blank(4, 2)));
@@ -428,6 +630,7 @@ mod tests {
                 clients,
                 exited: None,
                 command: command.into(),
+                ids: Ids::default(),
             }
         );
     }

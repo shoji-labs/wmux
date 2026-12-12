@@ -52,14 +52,67 @@ pub fn pipe_path(name: &str) -> Result<String> {
     Ok(pipe_path_for(&current_user_sid()?, name))
 }
 
+/// Environment variable naming the server to talk to, as tmux's `-L` does.
+/// Sessions of one socket are invisible to another.
+pub const SOCKET_ENV: &str = "WMUX_SOCKET";
+
+/// The socket every command uses unless told otherwise.
+pub const DEFAULT_SOCKET: &str = "default";
+
+/// The socket this process was told to use, when it is not the default.
+pub fn socket() -> Option<String> {
+    let socket = std::env::var(SOCKET_ENV).ok()?;
+    let socket = socket.trim();
+    (socket != DEFAULT_SOCKET && validate_name(socket).is_ok()).then(|| socket.to_string())
+}
+
+/// What every session pipe of this user and socket starts with. Names hold
+/// no `.`, so a socket's sessions never read as the default socket's.
+fn leaf_prefix(sid: &str) -> String {
+    match socket() {
+        Some(socket) => format!("{PIPE_PREFIX}.{sid}.{socket}."),
+        None => format!("{PIPE_PREFIX}.{sid}."),
+    }
+}
+
 /// The pipe *name* (no `\\.\pipe\` prefix) that a session occupies.
 pub fn pipe_leaf_for(sid: &str, name: &str) -> String {
-    format!("{PIPE_PREFIX}.{sid}.{name}")
+    format!("{}{name}", leaf_prefix(sid))
+}
+
+/// Prefix of the pipe a server takes requests on that concern no one
+/// session, such as starting one.
+const SERVER_PIPE_PREFIX: &str = "wmux-server";
+
+fn server_pipe_leaf_for(sid: &str) -> String {
+    let socket = socket().unwrap_or_else(|| DEFAULT_SOCKET.to_string());
+    format!("{SERVER_PIPE_PREFIX}.{sid}.{socket}")
+}
+
+/// The full path of the server's own pipe, for the given user SID.
+pub fn server_pipe_path_for(sid: &str) -> String {
+    format!("{PIPE_DIR}{}", server_pipe_leaf_for(sid))
+}
+
+/// The full path of the current user's server's own pipe.
+pub fn server_pipe_path() -> Result<String> {
+    Ok(server_pipe_path_for(&current_user_sid()?))
+}
+
+/// Whether the server is running. A directory listing, for the reason
+/// [`session_exists`] gives.
+pub fn server_running() -> Result<bool> {
+    let leaf = server_pipe_leaf_for(&current_user_sid()?);
+    let entries = std::fs::read_dir(PIPE_DIR)
+        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
+    Ok(entries
+        .flatten()
+        .any(|entry| entry.file_name().to_str() == Some(leaf.as_str())))
 }
 
 /// Recovers a session name from a pipe leaf name, if it belongs to `sid`.
 pub fn session_name_from_leaf(sid: &str, leaf: &str) -> Option<String> {
-    let prefix = format!("{PIPE_PREFIX}.{sid}.");
+    let prefix = leaf_prefix(sid);
     leaf.strip_prefix(&prefix)
         .filter(|rest| !rest.is_empty() && validate_name(rest).is_ok())
         .map(|rest| rest.to_string())

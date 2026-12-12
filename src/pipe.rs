@@ -28,6 +28,7 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -41,8 +42,10 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW,
     PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::CreateEventW;
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Hand-defined because their placement in `windows-sys` moves between
 /// releases; the numeric values are part of the stable Win32 ABI.
@@ -113,6 +116,8 @@ pub struct PipeConn {
     handle: HANDLE,
     read_event: HANDLE,
     write_event: HANDLE,
+    /// Set by [`PipeConn::hang_up`]: nothing more is read from the peer.
+    hung_up: std::sync::atomic::AtomicBool,
 }
 
 // The handle and its two events are only ever touched through overlapped
@@ -135,7 +140,20 @@ impl PipeConn {
             handle,
             read_event,
             write_event,
+            hung_up: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Stops reading from the peer: a read that is waiting returns, and so
+    /// does every later one. What was already written stays readable at the
+    /// other end. A server that outlives its sessions uses this to let go of
+    /// a session's connections; a pipe name stays listed while any is open.
+    pub fn hang_up(&self) {
+        self.hung_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `handle` is a live pipe handle owned by `self`; a null
+        // OVERLAPPED cancels every pending operation on it.
+        unsafe { CancelIoEx(self.handle, ptr::null()) };
     }
 
     /// Opens a client connection to an existing session pipe.
@@ -182,7 +200,7 @@ impl PipeConn {
     }
 
     pub fn read_bytes(&self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
+        if buf.is_empty() || self.hung_up.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(0);
         }
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -208,6 +226,7 @@ impl PipeConn {
                     if ok == 0 {
                         return match unsafe { GetLastError() } {
                             ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Ok(0),
+                            _ if self.hung_up.load(std::sync::atomic::Ordering::SeqCst) => Ok(0),
                             _ => Err(last_error()),
                         };
                     }
@@ -317,6 +336,32 @@ pub struct PipeListener {
     /// The instance currently waiting for a client. Keeping one always
     /// outstanding is what makes the pipe name visible to `wmux ls`.
     pending: HANDLE,
+    /// Signalled to end a waiting `accept`.
+    closing: std::sync::Arc<Event>,
+}
+
+/// A manual-reset event, closed when its last owner drops it.
+struct Event(HANDLE);
+
+// An event handle has no thread affinity.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Closes a [`PipeListener`] from another thread: its `accept` returns
+/// `None`, now or the next time it is called.
+#[derive(Clone)]
+pub struct ListenerCloser(std::sync::Arc<Event>);
+
+impl ListenerCloser {
+    pub fn close(&self) {
+        unsafe { SetEvent(self.0 .0) };
+    }
 }
 
 // A listener is owned by one thread at a time. The raw pipe handle and the
@@ -331,11 +376,19 @@ impl PipeListener {
         let wide_path = to_wide(path);
         let pending = create_instance(&wide_path, &security, true)
             .with_context(|| format!("could not create session pipe {path}"))?;
+        let closing = match new_event() {
+            Ok(event) => std::sync::Arc::new(Event(event)),
+            Err(e) => {
+                unsafe { CloseHandle(pending) };
+                return Err(e);
+            }
+        };
         Ok(PipeListener {
             path: path.to_string(),
             wide_path,
             security,
             pending,
+            closing,
         })
     }
 
@@ -343,8 +396,13 @@ impl PipeListener {
         &self.path
     }
 
+    pub fn closer(&self) -> ListenerCloser {
+        ListenerCloser(self.closing.clone())
+    }
+
     /// Blocks until a client connects, then hands back the connection and
-    /// stands up a fresh instance for the next one.
+    /// stands up a fresh instance for the next one. `None` once the listener
+    /// has been closed through its [`ListenerCloser`].
     ///
     /// If the wait fails the pending instance is replaced before returning.
     /// This matters more than it looks: anything that merely *probes* the pipe
@@ -353,12 +411,16 @@ impl PipeListener {
     /// instance and leaves `ConnectNamedPipe` returning ERROR_NO_DATA forever.
     /// Without this recovery the server spins on a dead handle and the session
     /// becomes unreachable.
-    pub fn accept(&mut self) -> Result<PipeConn> {
-        if let Err(e) = wait_for_connection(self.pending) {
-            unsafe { CloseHandle(self.pending) };
-            self.pending = create_instance(&self.wide_path, &self.security, false)
-                .context("could not replace a poisoned pipe instance")?;
-            return Err(e);
+    pub fn accept(&mut self) -> Result<Option<PipeConn>> {
+        match wait_for_connection(self.pending, self.closing.0) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) => {
+                unsafe { CloseHandle(self.pending) };
+                self.pending = create_instance(&self.wide_path, &self.security, false)
+                    .context("could not replace a poisoned pipe instance")?;
+                return Err(e);
+            }
         }
         let connected = self.pending;
         // Create the replacement before returning so there is always an
@@ -366,7 +428,7 @@ impl PipeListener {
         // meantime.
         self.pending = create_instance(&self.wide_path, &self.security, false)
             .context("could not create a replacement pipe instance")?;
-        PipeConn::from_handle(connected).inspect_err(|_| {
+        PipeConn::from_handle(connected).map(Some).inspect_err(|_| {
             // Do not leak the accepted handle if we could not build the
             // connection's event objects.
             unsafe { CloseHandle(connected) };
@@ -410,25 +472,40 @@ fn create_instance(
     Ok(handle)
 }
 
-fn wait_for_connection(handle: HANDLE) -> Result<()> {
+/// Waits for a client on `handle`. `Ok(false)` when `closing` was signalled
+/// first, or already.
+fn wait_for_connection(handle: HANDLE, closing: HANDLE) -> Result<bool> {
+    if unsafe { WaitForSingleObject(closing, 0) } == WAIT_OBJECT_0 {
+        return Ok(false);
+    }
     let event = new_event()?;
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     overlapped.hEvent = event;
 
     let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
     let result = if ok != 0 {
-        Ok(())
+        Ok(true)
     } else {
         match unsafe { GetLastError() } {
             // A client raced in between CreateNamedPipe and ConnectNamedPipe.
-            ERROR_PIPE_CONNECTED => Ok(()),
+            ERROR_PIPE_CONNECTED => Ok(true),
             ERROR_IO_PENDING => {
+                let either = [event, closing];
+                let signalled = unsafe { WaitForMultipleObjects(2, either.as_ptr(), 0, INFINITE) };
+                let closed = signalled == WAIT_OBJECT_0 + 1;
+                if closed {
+                    unsafe { CancelIoEx(handle, &overlapped) };
+                }
+                // Also after a cancel: the OVERLAPPED must not go out of
+                // scope while the operation can still complete into it.
                 let mut transferred: u32 = 0;
                 let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-                if ok == 0 {
+                if closed {
+                    Ok(false)
+                } else if ok == 0 {
                     Err(anyhow!("ConnectNamedPipe failed: {}", last_error()))
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             }
             _ => Err(anyhow!("ConnectNamedPipe failed: {}", last_error())),
@@ -471,7 +548,7 @@ mod tests {
 
         let mut listener = PipeListener::bind(&path, &sid).unwrap();
         let server = std::thread::spawn(move || {
-            let conn = Arc::new(listener.accept().unwrap());
+            let conn = Arc::new(listener.accept().unwrap().expect("the listener is open"));
             let msg = ClientMsg::read_from(&mut &*conn).unwrap();
             assert_eq!(msg, ClientMsg::Attach { cols: 90, rows: 20 });
             ServerMsg::Repaint(b"hello".to_vec())
@@ -487,6 +564,23 @@ mod tests {
         assert_eq!(reply, ServerMsg::Repaint(b"hello".to_vec()));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn closing_a_listener_ends_a_waiting_accept_and_frees_the_name() {
+        let sid = crate::session::current_user_sid().unwrap();
+        let path = format!(r"\\.\pipe\wmux-test-close.{}.{}", sid, std::process::id());
+
+        let mut listener = PipeListener::bind(&path, &sid).unwrap();
+        let closer = listener.closer();
+        let waiting = std::thread::spawn(move || listener.accept().unwrap().is_none());
+        // Long enough for the thread to be inside `accept`; the result is the
+        // same when it is not.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        closer.close();
+
+        assert!(waiting.join().unwrap(), "accept should report the close");
+        PipeListener::bind(&path, &sid).expect("the name should be free again");
     }
 
     #[test]

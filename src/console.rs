@@ -259,6 +259,31 @@ pub fn console_size() -> Size {
     Size::default()
 }
 
+/// Stops the processes this one starts from inheriting its standard handles.
+///
+/// A caller that captures a command's output waits until every holder of that
+/// pipe lets go of it. The server outlives the command that started it, so a
+/// server that inherited the pipe would keep the caller waiting for as long
+/// as it ran.
+#[cfg(windows)]
+pub fn keep_std_handles_from_children() {
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
+
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: a standard handle belongs to the process for its whole
+        // life, and clearing a flag on it does not close or replace it.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,7 +7,8 @@
 
 use crate::format::Variables;
 use crate::keys::Key;
-use crate::{session, target};
+use crate::protocol::Ids;
+use crate::target;
 
 /// Rows of history `capture-pane -S -` asks for: all a ConPTY session keeps.
 pub const FULL_HISTORY_ROWS: u32 = 10_000;
@@ -32,6 +33,7 @@ pub struct SessionFacts<'a> {
     /// The exit code of a program that ended in a session that was kept.
     pub exited: Option<i32>,
     pub command: &'a str,
+    pub ids: Ids,
 }
 
 /// The format variables of a session: one window, one pane.
@@ -40,14 +42,15 @@ pub fn variables(facts: &SessionFacts) -> Variables {
     let window_name = window_name(facts.command);
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     let host_short = host.split('.').next().unwrap_or_default().to_string();
-    let values: [(&str, String); 27] = [
+    let values: [(&str, String); 28] = [
+        ("pid", facts.ids.server_pid.to_string()),
         ("session_name", facts.name.to_string()),
-        ("session_id", target::SESSION_ID.to_string()),
+        ("session_id", format!("${}", facts.ids.session)),
         ("session_windows", "1".to_string()),
         ("session_attached", facts.clients.to_string()),
         ("session_many_attached", flag(facts.clients > 1)),
         ("window_index", target::ONLY_INDEX.to_string()),
-        ("window_id", target::WINDOW_ID.to_string()),
+        ("window_id", format!("@{}", facts.ids.window)),
         ("window_name", window_name.clone()),
         ("window_active", flag(true)),
         ("window_panes", "1".to_string()),
@@ -56,7 +59,7 @@ pub fn variables(facts: &SessionFacts) -> Variables {
         ("window_width", facts.cols.to_string()),
         ("window_height", facts.rows.to_string()),
         ("pane_index", target::ONLY_INDEX.to_string()),
-        ("pane_id", target::PANE_ID.to_string()),
+        ("pane_id", format!("%{}", facts.ids.pane)),
         ("pane_active", flag(true)),
         ("pane_width", facts.cols.to_string()),
         ("pane_height", facts.rows.to_string()),
@@ -184,14 +187,14 @@ pub fn scrollback_rows(start: &str) -> Result<u32, String> {
 
 /// What a program inside a session reads to learn it runs under tmux:
 /// `TMUX` is `socket,server pid,session id`, `TMUX_PANE` the pane id. The
-/// socket is the session's pipe, and there is one pane.
-pub fn session_environment(name: &str) -> Vec<(&'static str, String)> {
-    let Ok(pipe) = session::pipe_path(name) else {
-        return Vec::new();
-    };
+/// socket is the pipe of the server that holds the session.
+pub fn session_environment(socket: &str, ids: Ids) -> Vec<(&'static str, String)> {
     vec![
-        ("TMUX", format!("{pipe},{},0", std::process::id())),
-        ("TMUX_PANE", "%0".to_string()),
+        (
+            "TMUX",
+            format!("{socket},{},{}", ids.server_pid, ids.session),
+        ),
+        ("TMUX_PANE", format!("%{}", ids.pane)),
     ]
 }
 
@@ -225,22 +228,46 @@ mod tests {
             clients: 2,
             exited: Some(exit_code),
             command: "pwsh.exe -NoLogo",
+            ids: Ids {
+                server_pid: 4120,
+                session: 3,
+                window: 5,
+                pane: 8,
+            },
         };
         let variables = variables(&facts);
         let expanded = |format: &str| crate::format::expand(format, &variables);
 
-        assert_eq!(expanded("#S:#I.#P #D"), "build:0.0 %0");
+        assert_eq!(expanded("#S:#I.#P #D #{session_id}"), "build:0.0 %8 $3");
         assert_eq!(
             expanded(LIST_WINDOWS_FORMAT),
-            "0: pwsh* (1 panes) [120x30] @0 (active)"
+            "0: pwsh* (1 panes) [120x30] @5 (active)"
         );
         assert_eq!(
             expanded(LIST_PANES_FORMAT),
-            "0: [120x30] %0 (active) (dead)"
+            "0: [120x30] %8 (active) (dead)"
         );
         assert_eq!(
             expanded("#{session_attached} #{session_many_attached} #{pane_dead_status}"),
             format!("2 1 {exit_code}")
+        );
+    }
+
+    #[test]
+    fn a_program_is_told_its_server_session_and_pane() {
+        let ids = Ids {
+            server_pid: 4120,
+            session: 3,
+            window: 5,
+            pane: 8,
+        };
+        let socket = r"\\.\pipe\wmux-server.S-1-5-18.default";
+        assert_eq!(
+            session_environment(socket, ids),
+            vec![
+                ("TMUX", format!("{socket},4120,3")),
+                ("TMUX_PANE", "%8".to_string())
+            ]
         );
     }
 

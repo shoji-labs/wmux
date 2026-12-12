@@ -47,6 +47,12 @@ const SERVER_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
                   call wmux through an alias."
 )]
 struct Cli {
+    /// Use the server of this name instead of the default one, as tmux's -L
+    /// does. Sessions of one server are invisible to another. WMUX_SOCKET
+    /// sets it for every command.
+    #[arg(short = 'L', global = true, value_name = "SOCKET")]
+    socket: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -409,11 +415,16 @@ enum Command {
         action: DefaultHostAction,
     },
 
-    /// Internal: run the session server in this process.
+    /// End every session, and the server that holds them.
+    #[command(name = "kill-server")]
+    KillServer,
+
+    /// Internal: run the server in this process. With --name it holds that
+    /// one session and ends with it.
     #[command(hide = true)]
     Server {
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         #[arg(long, default_value_t = 80)]
         cols: u16,
         #[arg(long, default_value_t = 24)]
@@ -494,6 +505,7 @@ fn run() -> Result<()> {
         wmux::console::ensure_console();
     }
     let cli = Cli::parse();
+    use_socket(cli.socket)?;
     match cli.command {
         Command::New {
             name,
@@ -624,6 +636,7 @@ fn run() -> Result<()> {
         Command::Kill { name, target } => cmd_kill(&target_session(name.or(target))?),
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
+        Command::KillServer => cmd_kill_server(),
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
             DefaultHostAction::Disable => default_host::disable(),
@@ -638,6 +651,9 @@ fn run() -> Result<()> {
             keep_failed,
             command,
         } => {
+            let Some(name) = name else {
+                return server::run_hub();
+            };
             let mode = if legacy {
                 server::Mode::Legacy { history }
             } else {
@@ -707,9 +723,52 @@ fn create_session(
     };
     let cols = cols.unwrap_or(size.cols).max(1);
     let rows = rows.unwrap_or(size.rows).max(1);
-    spawn_detached_server(&name, &command, cols, rows, mode)?;
+    match mode {
+        server::Mode::Pty => start_in_server(protocol::NewSession {
+            name: name.clone(),
+            cols,
+            rows,
+            keep_failed: false,
+            // The server has a directory of its own; the program starts in
+            // this command's.
+            directory: std::env::current_dir()
+                .map(|directory| directory.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            command,
+        })?,
+        server::Mode::Legacy { history } => {
+            spawn_legacy_server(&name, &command, cols, rows, history)?
+        }
+    }
     wait_for_session(&name)?;
     Ok(name)
+}
+
+/// Points this command, and every process it starts, at the server `-L`
+/// names. A name that could not be part of a pipe's is refused here, so it
+/// is never silently the default server instead.
+fn use_socket(named: Option<String>) -> Result<()> {
+    let socket = match named {
+        Some(socket) => socket,
+        None => match std::env::var(session::SOCKET_ENV) {
+            Ok(socket) if !socket.trim().is_empty() => socket.trim().to_string(),
+            _ => return Ok(()),
+        },
+    };
+    session::validate_name(&socket).context("the server name given by -L or WMUX_SOCKET")?;
+    std::env::set_var(session::SOCKET_ENV, &socket);
+    Ok(())
+}
+
+fn cmd_kill_server() -> Result<()> {
+    if session::server_running()? {
+        client::kill_server()?;
+    }
+    // Sessions that live in processes of their own.
+    for name in session::list_sessions()? {
+        let _ = client::kill(&name);
+    }
+    Ok(())
 }
 
 /// The server, and through it the session's program, starts in the directory
@@ -764,6 +823,13 @@ impl target::Sessions for RunningSessions {
             _ => None,
         }
     }
+
+    fn ids(&self, session: &str) -> Option<protocol::Ids> {
+        match client::query_info(session) {
+            Ok(protocol::ServerMsg::InfoReply { ids, .. }) => Some(ids),
+            _ => None,
+        }
+    }
 }
 
 /// The session a tmux target names.
@@ -793,6 +859,7 @@ fn print_formatted(sessions: &[String], format: &str) -> Result<()> {
             clients,
             exited,
             command,
+            ids,
         } = client::query_info(name)?
         else {
             bail!("session {name:?} did not say what it is");
@@ -804,6 +871,7 @@ fn print_formatted(sessions: &[String], format: &str) -> Result<()> {
             clients,
             exited,
             command: &command,
+            ids,
         };
         println!("{}", wmux::format::expand(format, &tmux::variables(&facts)));
     }
@@ -854,6 +922,7 @@ fn cmd_ls() -> Result<()> {
                 clients,
                 exited,
                 command,
+                ..
             }) => {
                 let state = match exited {
                     Some(code) => format!("exited {code}"),
@@ -1050,39 +1119,81 @@ fn cmd_keys() -> Result<()> {
     Ok(())
 }
 
-/// Launches `wmux server` as a console-less background process.
-fn spawn_detached_server(
+/// Starts a session in the server, starting the server first when none is
+/// running.
+fn start_in_server(request: protocol::NewSession) -> Result<()> {
+    // A server ending with its last session can take a request down with
+    // it. The next attempt finds none running and starts a fresh one.
+    const ATTEMPTS: u32 = 3;
+    let mut unreachable = None;
+    for _ in 0..ATTEMPTS {
+        ensure_server()?;
+        match client::new_session(request.clone()) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(refusal)) => bail!("could not start session {:?}: {refusal}", request.name),
+            Err(e) => unreachable = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(unreachable.expect("at least one attempt was made"))
+}
+
+/// Starts the server unless it is running, and waits for it to listen.
+fn ensure_server() -> Result<()> {
+    if session::server_running()? {
+        return Ok(());
+    }
+    // Two commands can both find no server; the second one's server finds
+    // the pipe taken and exits, and both commands use the first.
+    spawn_detached(&["server".to_string()])?;
+    let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if session::server_running()? {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    bail!(
+        "the wmux server did not start within {} seconds \
+         (set WMUX_LOG=1 and check %LOCALAPPDATA%\\wmux\\wmux.log)",
+        SERVER_START_TIMEOUT.as_secs()
+    )
+}
+
+/// Launches a legacy session's own `wmux server` process.
+fn spawn_legacy_server(
     name: &str,
     command: &[String],
     cols: u16,
     rows: u16,
-    mode: server::Mode,
+    history: u16,
 ) -> Result<()> {
+    let mut arguments: Vec<String> = ["server", "--name", name, "--legacy"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for (flag, value) in [("--cols", cols), ("--rows", rows), ("--history", history)] {
+        arguments.push(flag.to_string());
+        arguments.push(value.to_string());
+    }
+    // `--` keeps clap from treating the child's own flags as ours.
+    arguments.push("--".to_string());
+    arguments.extend_from_slice(command);
+    spawn_detached(&arguments)
+}
+
+/// Launches `wmux` with these arguments as a console-less background process.
+fn spawn_detached(arguments: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let exe = std::env::current_exe().context("could not locate the wmux executable")?;
+    console::keep_std_handles_from_children();
 
     let build = |flags: u32| {
         let mut c = Command::new(&exe);
-        c.arg("server")
-            .arg("--name")
-            .arg(name)
-            .arg("--cols")
-            .arg(cols.to_string())
-            .arg("--rows")
-            .arg(rows.to_string());
-        if let server::Mode::Legacy { history } = mode {
-            c.arg("--legacy").arg("--history").arg(history.to_string());
-        }
-        if !command.is_empty() {
-            // `--` keeps clap from treating the child's own flags as ours.
-            c.arg("--");
-            for part in command {
-                c.arg(part);
-            }
-        }
-        c.stdin(Stdio::null())
+        c.args(arguments)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(flags);

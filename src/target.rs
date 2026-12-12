@@ -3,16 +3,19 @@
 //!
 //! A session holds one window with one pane today, so the window and pane
 //! parts are checked rather than followed: a target that names a window or a
-//! pane the session does not have is refused the way tmux refuses it.
+//! pane the session does not have is refused the way tmux refuses it. An id
+//! (`$1`, `@1`, `%1`) finds its session wherever the command runs.
 
 use crate::format;
+use crate::protocol::Ids;
 
 /// The index of a session's only window, and of that window's only pane.
 pub const ONLY_INDEX: &str = "0";
-/// The id every session has until ids are given out by one server.
-pub const SESSION_ID: &str = "$0";
-pub const WINDOW_ID: &str = "@0";
-pub const PANE_ID: &str = "%0";
+
+/// What starts the id of a session, of a window and of a pane.
+const SESSION_SIGIL: char = '$';
+const WINDOW_SIGIL: char = '@';
+const PANE_SIGIL: char = '%';
 
 /// What a command's target has to name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub trait Sessions {
     fn current(&self) -> Option<String>;
     /// The name of a session's window.
     fn window_name(&self, session: &str) -> Option<String>;
+    /// The ids of a session, its window and its pane.
+    fn ids(&self, session: &str) -> Option<Ids>;
 }
 
 impl Target {
@@ -107,7 +112,7 @@ pub fn resolve(text: &str, kind: Kind, sessions: &dyn Sessions) -> Result<String
     let explicit = target.session.is_some();
     let session = match &target.session {
         Some(spec) => find_session(spec, sessions)?,
-        None => match current_session(sessions) {
+        None => match id_holder(&target, sessions).map_or_else(|| current_session(sessions), Ok) {
             Ok(session) => session,
             // tmux tries a lone word as a session when it is no window or pane.
             Err(_) if !text.contains([':', '.']) => return find_session(text, sessions),
@@ -118,7 +123,10 @@ pub fn resolve(text: &str, kind: Kind, sessions: &dyn Sessions) -> Result<String
         .window
         .as_deref()
         .map_or(true, |spec| is_only_window(spec, &session, sessions));
-    let pane_fits = target.pane.as_deref().map_or(true, is_only_pane);
+    let pane_fits = target
+        .pane
+        .as_deref()
+        .map_or(true, |spec| is_only_pane(spec, &session, sessions));
     if window_fits && pane_fits {
         return Ok(session);
     }
@@ -136,13 +144,49 @@ pub fn resolve(text: &str, kind: Kind, sessions: &dyn Sessions) -> Result<String
     })
 }
 
-/// A session by what tmux accepts for one: `=name` for exactly that name,
-/// else the name, the start of a name, or a pattern, when only one fits.
+/// The number in an id, when `spec` is one of the kind `sigil` starts.
+fn id_number(spec: &str, sigil: char) -> Option<u32> {
+    spec.strip_prefix(sigil)?.parse().ok()
+}
+
+/// The session whose ids fit. Sessions that live in processes of their own
+/// all count from zero, so when several fit, the one the command runs inside
+/// is meant.
+fn session_with(sessions: &dyn Sessions, fits: &dyn Fn(&Ids) -> bool) -> Option<String> {
+    let mut holders: Vec<String> = sessions
+        .names()
+        .into_iter()
+        .filter(|name| sessions.ids(name).is_some_and(|ids| fits(&ids)))
+        .collect();
+    match sessions.current() {
+        Some(current) if holders.contains(&current) => Some(current),
+        _ if holders.is_empty() => None,
+        _ => Some(holders.remove(0)),
+    }
+}
+
+/// The session that holds the pane or window a target names by id, when it
+/// names no session.
+fn id_holder(target: &Target, sessions: &dyn Sessions) -> Option<String> {
+    if let Some(pane) = target
+        .pane
+        .as_deref()
+        .and_then(|s| id_number(s, PANE_SIGIL))
+    {
+        return session_with(sessions, &|ids| ids.pane == pane);
+    }
+    let window = id_number(target.window.as_deref()?, WINDOW_SIGIL)?;
+    session_with(sessions, &|ids| ids.window == window)
+}
+
+/// A session by what tmux accepts for one: its id, `=name` for exactly that
+/// name, else the name, the start of a name, or a pattern, when only one
+/// fits.
 fn find_session(spec: &str, sessions: &dyn Sessions) -> Result<String, String> {
     let missing = || format!("can't find session: {spec}");
     let names = sessions.names();
-    if spec == SESSION_ID {
-        return current_session(sessions);
+    if let Some(id) = id_number(spec, SESSION_SIGIL) {
+        return session_with(sessions, &|ids| ids.session == id).ok_or_else(missing);
     }
     if let Some(exact) = spec.strip_prefix('=') {
         return names.into_iter().find(|n| n == exact).ok_or_else(missing);
@@ -195,7 +239,10 @@ fn is_only_window(spec: &str, session: &str, sessions: &dyn Sessions) -> bool {
         "{next}",
         "{previous}",
     ];
-    if spec == ONLY_INDEX || spec == WINDOW_ID || RELATIVE.contains(&spec) {
+    if let Some(id) = id_number(spec, WINDOW_SIGIL) {
+        return sessions.ids(session).is_some_and(|ids| ids.window == id);
+    }
+    if spec == ONLY_INDEX || RELATIVE.contains(&spec) {
         return true;
     }
     let Some(name) = sessions.window_name(session) else {
@@ -209,7 +256,7 @@ fn is_only_window(spec: &str, session: &str, sessions: &dyn Sessions) -> bool {
 
 /// Whether a pane part names the window's one pane: its index or id, or a
 /// word for a position, all of which are that pane when there is only one.
-fn is_only_pane(spec: &str) -> bool {
+fn is_only_pane(spec: &str, session: &str, sessions: &dyn Sessions) -> bool {
     const POSITIONS: [&str; 16] = [
         "!",
         "+",
@@ -228,7 +275,10 @@ fn is_only_pane(spec: &str) -> bool {
         "{active}",
         "{marked}",
     ];
-    spec == ONLY_INDEX || spec == PANE_ID || POSITIONS.contains(&spec)
+    if let Some(id) = id_number(spec, PANE_SIGIL) {
+        return sessions.ids(session).is_some_and(|ids| ids.pane == id);
+    }
+    spec == ONLY_INDEX || POSITIONS.contains(&spec)
 }
 
 #[cfg(test)]
@@ -254,6 +304,15 @@ mod tests {
         }
         fn window_name(&self, _session: &str) -> Option<String> {
             Some(WINDOW.to_string())
+        }
+        fn ids(&self, session: &str) -> Option<Ids> {
+            let id = self.names.iter().position(|n| *n == session)? as u32;
+            Some(Ids {
+                server_pid: 0,
+                session: id,
+                window: id,
+                pane: id,
+            })
         }
     }
 
@@ -336,12 +395,13 @@ mod tests {
         let running = inside(DOCS);
         for target in [
             "docs:0",
-            "docs:@0",
+            "docs:@2",
             "docs:pwsh",
             "docs:pw",
             "docs:{last}.0",
-            ":.%0",
-            "%0",
+            ":.%2",
+            "%2",
+            "$2:",
             "0",
             ".{top}",
         ] {
@@ -367,6 +427,23 @@ mod tests {
         assert_eq!(
             resolve("%7", Kind::Pane, &running),
             Err("can't find pane: %7".into())
+        );
+        assert_eq!(
+            resolve("docs:@0", Kind::Pane, &running),
+            Err("can't find window: @0".into())
+        );
+    }
+
+    #[test]
+    fn an_id_finds_its_session_from_anywhere() {
+        for running in [outside(), inside(DOCS)] {
+            assert_eq!(resolve("%1", Kind::Pane, &running), Ok(BUILD_TOOLS.into()));
+            assert_eq!(resolve("@0", Kind::Window, &running), Ok(BUILD.into()));
+            assert_eq!(resolve("$2", Kind::Session, &running), Ok(DOCS.into()));
+        }
+        assert_eq!(
+            resolve("$9", Kind::Session, &outside()),
+            Err("can't find session: $9".into())
         );
     }
 
