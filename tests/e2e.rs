@@ -126,6 +126,7 @@ fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duratio
             Ok(ServerMsg::InfoReply { .. })
             | Ok(ServerMsg::CaptureReply(_))
             | Ok(ServerMsg::Snapshot(_))
+            | Ok(ServerMsg::ClientsReply(_))
             | Ok(ServerMsg::Detached) => {}
             Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
             Err(RecvTimeoutError::Timeout) => {}
@@ -309,6 +310,44 @@ fn capture_does_not_register_as_an_attached_client() {
         ServerMsg::InfoReply { clients, .. } => assert_eq!(clients, 0),
         other => panic!("expected an info reply, got {other:?}"),
     }
+}
+
+#[test]
+fn a_session_names_the_process_attached_to_it() {
+    let session = start_session("clients");
+    let attached = connect(&session.name);
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*attached)
+    .expect("send attach");
+    let rx = spawn_reader(attached.clone());
+    wait_for_screen_text(&rx, "PS ", SHELL_TIMEOUT);
+
+    let pids = wmux::client::attached_pids(&session.name).expect("list the clients");
+
+    // This test is the attached client; the asking connection is not one.
+    assert_eq!(pids, vec![std::process::id()]);
+}
+
+#[test]
+fn a_session_tells_its_program_it_runs_under_tmux() {
+    let session = start_session("tmuxenv");
+    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    let marker = "under-tmux";
+    let command = format!("if ($env:TMUX -and $env:TMUX_PANE) {{ '{marker}' }}");
+
+    let text = wmux::run::run(
+        &session.name,
+        &command,
+        wmux::run::Format::Text,
+        4,
+        Duration::from_secs(60),
+    )
+    .expect("run should return");
+
+    assert!(text.contains(marker), "TMUX was not set; got: {text}");
 }
 
 #[test]

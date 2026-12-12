@@ -14,6 +14,10 @@ maintainable tool into a large one. If a feature request implies a second
 terminal UI inside wmux, the answer is "use a Windows Terminal pane per
 session".
 
+tmux's **command names** are in scope (`src/tmux.rs`): they let programs
+written for tmux drive wmux through an alias. `new-window` asks the hosting
+terminal for a tab (`src/terminal_host.rs`); it does not draw one.
+
 ## Commands
 
 ```powershell

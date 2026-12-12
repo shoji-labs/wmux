@@ -121,6 +121,41 @@ A ConPTY session receives the xterm escape sequence for each key; a
 `--legacy` session receives a real key record (see below). Either way the
 command returns once the session has consumed the keys.
 
+### tmux command names
+
+Programs written for tmux call it by its command names. wmux answers to the
+ones it has an equivalent of, so an alias is all such a program needs:
+
+```powershell
+Set-Alias tmux wmux
+tmux new-session -d -s build 'pwsh -NoLogo'
+tmux send-keys -t build 'cargo build' Enter
+tmux capture-pane -p -t build
+tmux has-session -t build
+tmux kill-session -t build
+```
+
+| tmux | wmux |
+|---|---|
+| `new-session` | `new` (also takes `-c <directory>`) |
+| `list-sessions` | `ls` |
+| `attach-session -t` | `attach` |
+| `kill-session -t` | `kill` |
+| `detach-client -s` | `detach` |
+| `has-session -t` | exit code 0 when the session is running |
+| `send-keys -t [-l]` | key names are pressed, anything else is typed |
+| `capture-pane -p -t [-e] [-S]` | `capture` |
+| `display-message -p '#S'` | prints the session's name |
+| `new-window [-n] [-d]` | a new session, opened beside the current one |
+
+A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
+tools decide they are inside tmux. A target such as `build:0.1` means the
+session `build`: a session is one window with one pane.
+
+`new-window` creates a session and opens it in a new tab of the Windows
+Terminal showing the current session, or in a new console window when there
+is no Windows Terminal to ask. wmux still draws no windows of its own.
+
 ### Legacy console sessions
 
 Some programs cannot run under a pseudoconsole. They were written against the

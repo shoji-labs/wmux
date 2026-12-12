@@ -32,6 +32,7 @@ mod tag {
     pub const DETACH_CLIENTS: u8 = 0x08;
     pub const KEYS: u8 = 0x09;
     pub const SNAPSHOT: u8 = 0x0a;
+    pub const CLIENTS: u8 = 0x0b;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -46,6 +47,7 @@ mod tag {
     pub const INFO_REPLY_V1: u8 = 0x84;
     /// V1 plus the exit status of a session kept after its program failed.
     pub const INFO_REPLY_V2: u8 = 0x89;
+    pub const CLIENTS_REPLY: u8 = 0x8a;
 }
 
 /// A message sent from an attaching client to the session server.
@@ -80,6 +82,11 @@ pub enum ClientMsg {
     /// Request the screen with attributes, plus up to `scrollback` rows of
     /// history above it.
     Snapshot { scrollback: u32 },
+    /// Request the process ids of the attached clients.
+    ///
+    /// A session's own processes do not descend from the terminal showing it,
+    /// so this is how a command run inside the session finds that terminal.
+    Clients,
 }
 
 /// A message sent from the session server to an attached client.
@@ -111,6 +118,9 @@ pub enum ServerMsg {
     Snapshot(Snapshot),
     /// The request could not be carried out. Sent instead of the normal reply.
     Error(String),
+    /// Reply to [`ClientMsg::Clients`]: one process id per attached client,
+    /// in the order they attached.
+    ClientsReply(Vec<u32>),
 }
 
 fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
@@ -183,6 +193,7 @@ impl ClientMsg {
             ClientMsg::Snapshot { scrollback } => {
                 write_frame(w, tag::SNAPSHOT, &scrollback.to_le_bytes())
             }
+            ClientMsg::Clients => write_frame(w, tag::CLIENTS, &[]),
         }
     }
 
@@ -223,6 +234,7 @@ impl ClientMsg {
                     ]),
                 })
             }
+            tag::CLIENTS => Ok(ClientMsg::Clients),
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -252,6 +264,13 @@ impl ServerMsg {
             ServerMsg::Detached => write_frame(w, tag::DETACHED, &[]),
             ServerMsg::Snapshot(snap) => write_frame(w, tag::SNAPSHOT_REPLY, &snap.encode()),
             ServerMsg::Error(msg) => write_frame(w, tag::ERROR, msg.as_bytes()),
+            ServerMsg::ClientsReply(pids) => {
+                let mut payload = Vec::with_capacity(pids.len() * 4);
+                for pid in pids {
+                    payload.extend_from_slice(&pid.to_le_bytes());
+                }
+                write_frame(w, tag::CLIENTS_REPLY, &payload)
+            }
         }
     }
 
@@ -297,6 +316,17 @@ impl ServerMsg {
             tag::ERROR => Ok(ServerMsg::Error(
                 String::from_utf8_lossy(&payload).into_owned(),
             )),
+            tag::CLIENTS_REPLY => {
+                if payload.len() % 4 != 0 {
+                    return Err(bad("clients payload is not a whole number of process ids"));
+                }
+                Ok(ServerMsg::ClientsReply(
+                    payload
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                ))
+            }
             other => Err(bad(format!("unknown server frame tag 0x{other:02x}"))),
         }
     }
@@ -339,6 +369,7 @@ mod tests {
             Key::char('q'),
         ]));
         roundtrip_client(ClientMsg::Snapshot { scrollback: 500 });
+        roundtrip_client(ClientMsg::Clients);
     }
 
     #[test]
@@ -346,6 +377,7 @@ mod tests {
         roundtrip_server(ServerMsg::Repaint(b"\x1b[2J\x1b[H".to_vec()));
         roundtrip_server(ServerMsg::Output(vec![0u8, 1, 2, 255]));
         roundtrip_server(ServerMsg::Exited(-1));
+        roundtrip_server(ServerMsg::ClientsReply(vec![4120, 0, u32::MAX]));
         roundtrip_server(ServerMsg::InfoReply {
             cols: 100,
             rows: 40,

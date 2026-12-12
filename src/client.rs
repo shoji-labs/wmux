@@ -207,6 +207,7 @@ fn pump_output(conn: &Arc<PipeConn>, detached: &Arc<AtomicBool>) -> Result<Outco
             // the stream in sync if a future version starts pushing them.
             Ok(ServerMsg::InfoReply { .. })
             | Ok(ServerMsg::CaptureReply(_))
+            | Ok(ServerMsg::ClientsReply(_))
             | Ok(ServerMsg::Snapshot(_)) => {}
             // The session refused the attach, e.g. a legacy console session.
             Ok(ServerMsg::Error(msg)) => anyhow::bail!("{msg}"),
@@ -312,6 +313,22 @@ pub fn query_info(name: &str) -> Result<ServerMsg> {
     let conn = PipeConn::connect(&path)?;
     ClientMsg::Info.write_to(&mut &conn)?;
     ServerMsg::read_from(&mut &conn).context("session did not answer the info request")
+}
+
+/// The process ids of the clients attached to a session, oldest first.
+///
+/// Each is a `wmux` process running in the terminal that shows the session.
+/// A server from before this request existed closes the connection instead of
+/// answering, which is reported as an error like any other.
+pub fn attached_pids(name: &str) -> Result<Vec<u32>> {
+    let path = session::pipe_path(name)?;
+    let conn = PipeConn::connect(&path)
+        .with_context(|| format!("no session named {name:?} is running"))?;
+    ClientMsg::Clients.write_to(&mut &conn)?;
+    match ServerMsg::read_from(&mut &conn).context("session did not list its clients")? {
+        ServerMsg::ClientsReply(pids) => Ok(pids),
+        other => anyhow::bail!("unexpected reply to the clients request: {other:?}"),
+    }
 }
 
 /// Sends literal input to a session without attaching.

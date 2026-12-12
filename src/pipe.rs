@@ -38,8 +38,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW,
+    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -172,6 +172,15 @@ impl PipeConn {
     }
 
     /// Reads into `buf`, returning `Ok(0)` when the peer has gone away.
+    /// The process at the other end, asked of a connection the server
+    /// accepted. `None` when Windows cannot say.
+    pub fn client_process_id(&self) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `handle` is a live pipe handle owned by `self`.
+        let ok = unsafe { GetNamedPipeClientProcessId(self.handle, &mut pid) };
+        (ok != 0).then_some(pid)
+    }
+
     pub fn read_bytes(&self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
