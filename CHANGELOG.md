@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/shoji-labs/wmux/compare/v0.8.0...v0.9.0) (2026-12-12)
+
+
+### Features
+
+* hold every session in one server, as tmux does ([#31](https://github.com/shoji-labs/wmux/issues/31)) ([2ece095](https://github.com/shoji-labs/wmux/commit/2ece09540255ff6773e4d929302c28c864192ca4))
+
 ## [0.8.0](https://github.com/shoji-labs/wmux/compare/v0.7.1...v0.8.0) (2026-12-12)
 
 
