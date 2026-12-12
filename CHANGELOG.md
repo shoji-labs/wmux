@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/shoji-labs/wmux/compare/v0.6.1...v0.7.0) (2026-12-12)
+
+
+### Features
+
+* answer to tmux's command names ([#25](https://github.com/shoji-labs/wmux/issues/25)) ([e48e1a8](https://github.com/shoji-labs/wmux/commit/e48e1a804654a9dd31b71a40d959c2396c18ade2))
+
 ## [0.6.1](https://github.com/HomeOps/wmux/compare/v0.6.0...v0.6.1) (2026-11-23)
 
 
