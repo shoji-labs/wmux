@@ -78,6 +78,11 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 The crate is deliberately split into a lib and a thin bin so integration tests
 can drive the protocol without a console.
 
+A client can connect, write and close before the server reaches
+`ConnectNamedPipe`, which then fails with `ERROR_NO_DATA`. The listener
+serves that connection: what was written is still readable, and discarding
+it lost a `kill` sent the moment a session appeared.
+
 A session that ends inside the server must leave nothing behind
 (`Session::leave`): its listener closed, its pseudoconsole released, its
 connections hung up. A pipe name stays listed while any handle to it is open,
