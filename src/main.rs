@@ -8,19 +8,9 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use wmux::{
-    client, console, default_host, protocol, run, server, session, target, terminal_host, tmux,
+    client, console, default_host, launch, protocol, run, server, session, target, terminal_host,
+    tmux,
 };
-
-/// Creation flags for the detached server process.
-///
-/// `DETACHED_PROCESS` is the whole trick: the server gets no console at all,
-/// so when the terminal window that launched it is closed, the `CTRL_CLOSE_EVENT`
-/// conhost sends to that console never reaches the server.
-const DETACHED_PROCESS: u32 = 0x0000_0008;
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-/// Escapes a job object that would otherwise kill the server when the parent
-/// terminal exits. Not every job permits breakaway, so this is best-effort.
-const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 /// Default screen for `wmux new -d`. A legacy console that cannot be this
 /// large (the limit depends on the monitor and console font) is clamped to
@@ -29,9 +19,6 @@ const DETACHED_SIZE: console::Size = console::Size {
     cols: 200,
     rows: 60,
 };
-
-/// How long `wmux new` waits for the server to publish its pipe.
-const SERVER_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(
@@ -1127,7 +1114,7 @@ fn start_in_server(request: protocol::NewSession) -> Result<()> {
     const ATTEMPTS: u32 = 3;
     let mut unreachable = None;
     for _ in 0..ATTEMPTS {
-        ensure_server()?;
+        launch::ensure_server()?;
         match client::new_session(request.clone()) {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(refusal)) => bail!("could not start session {:?}: {refusal}", request.name),
@@ -1136,28 +1123,6 @@ fn start_in_server(request: protocol::NewSession) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Err(unreachable.expect("at least one attempt was made"))
-}
-
-/// Starts the server unless it is running, and waits for it to listen.
-fn ensure_server() -> Result<()> {
-    if session::server_running()? {
-        return Ok(());
-    }
-    // Two commands can both find no server; the second one's server finds
-    // the pipe taken and exits, and both commands use the first.
-    spawn_detached(&["server".to_string()])?;
-    let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        if session::server_running()? {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    bail!(
-        "the wmux server did not start within {} seconds \
-         (set WMUX_LOG=1 and check %LOCALAPPDATA%\\wmux\\wmux.log)",
-        SERVER_START_TIMEOUT.as_secs()
-    )
 }
 
 /// Launches a legacy session's own `wmux server` process.
@@ -1179,52 +1144,12 @@ fn spawn_legacy_server(
     // `--` keeps clap from treating the child's own flags as ours.
     arguments.push("--".to_string());
     arguments.extend_from_slice(command);
-    spawn_detached(&arguments)
-}
-
-/// Launches `wmux` with these arguments as a console-less background process.
-fn spawn_detached(arguments: &[String]) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let exe = std::env::current_exe().context("could not locate the wmux executable")?;
-    console::keep_std_handles_from_children();
-
-    let build = |flags: u32| {
-        let mut c = Command::new(&exe);
-        c.args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(flags);
-        c
-    };
-
-    let preferred = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
-    match build(preferred).spawn() {
-        Ok(_) => Ok(()),
-        // A job object that forbids breakaway rejects the flag outright. Fall
-        // back to a plain detached spawn: the session still survives its
-        // window closing, but if the launching process really was in a
-        // kill-on-close job the session dies with that job. Say so rather than
-        // silently downgrading, because this is exactly the case that matters
-        // when launching over SSH.
-        Err(_) => {
-            build(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                .spawn()
-                .context("failed to start the wmux session server")?;
-            eprintln!(
-                "wmux: warning: could not break away from the parent job object; \
-                 this session may not survive its parent process exiting"
-            );
-            Ok(())
-        }
-    }
+    launch::spawn_detached(&arguments)
 }
 
 /// Polls until the server publishes its pipe, so `new` never races `attach`.
 fn wait_for_session(name: &str) -> Result<()> {
-    let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
+    let deadline = std::time::Instant::now() + launch::SERVER_START_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if session::session_exists(name).unwrap_or(false) {
             return Ok(());
@@ -1234,7 +1159,7 @@ fn wait_for_session(name: &str) -> Result<()> {
     bail!(
         "the session server did not start within {} seconds \
          (set WMUX_LOG=1 and check %LOCALAPPDATA%\\wmux\\wmux.log)",
-        SERVER_START_TIMEOUT.as_secs()
+        launch::SERVER_START_TIMEOUT.as_secs()
     )
 }
 

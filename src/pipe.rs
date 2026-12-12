@@ -39,8 +39,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW,
-    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
@@ -196,6 +196,15 @@ impl PipeConn {
         let mut pid = 0u32;
         // SAFETY: `handle` is a live pipe handle owned by `self`.
         let ok = unsafe { GetNamedPipeClientProcessId(self.handle, &mut pid) };
+        (ok != 0).then_some(pid)
+    }
+
+    /// The process serving the pipe, asked of a connection a client opened.
+    /// `None` when Windows cannot say.
+    pub fn server_process_id(&self) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `handle` is a live pipe handle owned by `self`.
+        let ok = unsafe { GetNamedPipeServerProcessId(self.handle, &mut pid) };
         (ok != 0).then_some(pid)
     }
 

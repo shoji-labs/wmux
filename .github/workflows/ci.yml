@@ -37,7 +37,7 @@ jobs:
       # These start real detached servers, real ConPTYs, and real pwsh
       # processes. Limited concurrency keeps shell startup from dominating.
       - name: End-to-end tests
-        run: cargo test --test e2e -- --test-threads=2
+        run: cargo test --test e2e --test adopt -- --test-threads=2
 
       - name: Release build
         run: cargo build --release
@@ -60,7 +60,7 @@ jobs:
         run: cargo test --lib --bins
 
       - name: End-to-end tests
-        run: cargo test --test e2e -- --test-threads=2
+        run: cargo test --test e2e --test adopt -- --test-threads=2
 
       - name: Release build
         run: cargo build --release

@@ -10,9 +10,10 @@
 //!
 //! wmux is that local server. COM starts `wmux com-server -Embedding`, the
 //! class is registered `REGCLS_SINGLEUSE` so every handoff gets a fresh
-//! process, and that process becomes the session server for the program it
-//! was given. It has no console and is not in any window's process tree, so
-//! like a `DETACHED_PROCESS` server it survives everything but a logoff.
+//! process. That process passes the console it was given to the server, where
+//! it becomes a session like any other, and exits. When the server cannot be
+//! reached it hosts the program itself: it has no console and is not in any
+//! window's process tree, so it survives everything but a logoff.
 //!
 //! The COM objects are hand-rolled: two interfaces with one method each do
 //! not justify a COM framework, and the objects are statics, so reference
@@ -42,10 +43,13 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
+    PROCESS_TERMINATE,
 };
 
 use crate::default_host;
+use crate::pipe::PipeConn;
+use crate::protocol::{Adoption, ClientMsg, ServerMsg};
 use crate::server::{self, ExitPolicy, ForeignPty, PtyControl};
 
 /// wmux's delegation terminal class.
@@ -77,14 +81,15 @@ const PTY_SIGNAL_RESIZE_WINDOW: u16 = 8;
 /// The console a handed-off program gets. OpenConsole creates it at the
 /// registry default; wmux resizes it to this so the model and the console
 /// agree, and an attaching client resizes it again to its own terminal.
-const HANDOFF_SIZE: (u16, u16) = (120, 30);
+pub(crate) const HANDOFF_SIZE: (u16, u16) = (120, 30);
 
 /// How long a COM-launched server waits for the call it was started for.
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// After relaying a handoff the process exits, but not before COM has sent
-/// the reply: the call returns on an RPC thread after it hands us the news.
-const RELAY_REPLY_GRACE: Duration = Duration::from_secs(1);
+/// After relaying a handoff, or passing it to the server, the process exits,
+/// but not before COM has sent the reply: the call returns on an RPC thread
+/// after it hands us the news.
+const REPLY_GRACE: Duration = Duration::from_secs(1);
 
 /// The prefix `wmux ls` shows in the command column of a handed-off session.
 pub const COMMAND_PREFIX: &str = "[default-host]";
@@ -262,19 +267,22 @@ unsafe extern "system" fn factory_lock_server(_this: *mut c_void, _lock: i32) ->
 }
 
 /// Everything a handoff delivers, with handles this process owns.
-struct Handoff {
+pub struct Handoff {
     /// Our end of the program's input: wmux writes keystrokes here.
-    input: OwnedHandle,
+    pub input: OwnedHandle,
     /// Our end of the program's output: wmux reads VT from here.
-    output: OwnedHandle,
-    signal: OwnedHandle,
+    pub output: OwnedHandle,
+    /// Resize requests are written here.
+    pub signal: OwnedHandle,
     /// Keeps the console session alive until wmux lets go of it.
-    reference: OwnedHandle,
+    pub reference: OwnedHandle,
     /// OpenConsole. Held so the console host outlives nothing it should not.
-    _server: OwnedHandle,
-    client: OwnedHandle,
-    image: String,
-    title: String,
+    pub server: OwnedHandle,
+    /// The program's process.
+    pub client: OwnedHandle,
+    /// The program's path.
+    pub image: String,
+    pub title: String,
 }
 
 enum Received {
@@ -370,7 +378,7 @@ unsafe fn receive(
         output: our_output,
         signal: duplicate(signal).context("signal handle")?,
         reference: duplicate(reference).context("reference handle")?,
-        _server: duplicate(server).context("server process handle")?,
+        server: duplicate(server).context("server process handle")?,
         client: duplicate(client).context("client process handle")?,
         image,
         title,
@@ -456,7 +464,8 @@ fn is_wmux(image: &str) -> bool {
         .is_some_and(|f| f.eq_ignore_ascii_case("wmux.exe"))
 }
 
-fn anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
+/// A pipe's read end and write end.
+pub fn anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
     let mut read: HANDLE = std::ptr::null_mut();
     let mut write: HANDLE = std::ptr::null_mut();
     if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
@@ -618,45 +627,39 @@ pub fn com_server_main() -> Result<()> {
     match received {
         Ok(Received::Session(handoff)) => host(handoff),
         Ok(Received::Relayed) => {
-            std::thread::sleep(RELAY_REPLY_GRACE);
+            std::thread::sleep(REPLY_GRACE);
             Ok(())
         }
         Err(_) => bail!("no handoff arrived within {HANDOFF_TIMEOUT:?}"),
     }
 }
 
-/// Becomes the session server for a handed-off program.
+/// Hosts a handed-off program: in the server, with every other session, or
+/// in this process when the server cannot be reached. A program Windows has
+/// already started must not be lost to that.
 fn host(handoff: Handoff) -> Result<()> {
-    let pid = unsafe { GetProcessId(raw(&handoff.client)) };
-    let base = session_name(&handoff.image, pid);
-    let (name, listener) = claim_name(&base)?;
-    server::log(&format!("hosting {:?} as session {name}", handoff.image));
-
-    let shown = if handoff.title.is_empty() {
-        &handoff.image
-    } else {
-        &handoff.title
-    };
-    let command = format!("{COMMAND_PREFIX} {shown}");
-
-    let signal = Arc::new(Mutex::new(Some(std::fs::File::from(handoff.signal))));
-    let client_wait = duplicate(raw(&handoff.client))?;
-    let reference = handoff.reference;
-    let closing_signal = signal.clone();
-    let wait = move || -> i32 {
-        let mut code = 0u32;
-        unsafe {
-            WaitForSingleObject(raw(&client_wait), INFINITE);
-            if GetExitCodeProcess(raw(&client_wait), &mut code) == 0 {
-                code = u32::MAX;
+    match crate::launch::ensure_server().and_then(|()| handoff.lend_to_server()) {
+        Ok(name) => {
+            server::log(&format!("the server hosts {:?} as {name}", handoff.image));
+            // The server holds its own copies of the handles now.
+            drop(handoff);
+            if default_host::is_visible() {
+                open_viewer(&name);
             }
+            std::thread::sleep(REPLY_GRACE);
+            Ok(())
         }
-        // Letting go of the console is what makes OpenConsole flush its last
-        // output and close the pipe, so the final screen reaches the model.
-        drop(reference);
-        closing_signal.lock().unwrap().take();
-        code as i32
-    };
+        Err(e) => {
+            server::log(&format!("the server did not take the handoff: {e:#}"));
+            host_in_this_process(handoff)
+        }
+    }
+}
+
+fn host_in_this_process(handoff: Handoff) -> Result<()> {
+    let (name, listener) = claim_name(&handoff.session_base())?;
+    server::log(&format!("hosting {:?} as session {name}", handoff.image));
+    let (pty, command) = handoff.into_pty()?;
 
     if default_host::is_visible() {
         open_viewer(&name);
@@ -664,24 +667,142 @@ fn host(handoff: Handoff) -> Result<()> {
 
     server::run_foreign(
         listener,
-        ForeignPty {
-            reader: Box::new(std::fs::File::from(handoff.output)),
-            writer: Box::new(std::fs::File::from(handoff.input)),
-            control: Box::new(HandedOffPty {
-                signal,
-                client: handoff.client,
-            }),
-            wait: Box::new(wait),
-        },
+        pty,
         HANDOFF_SIZE.0,
         HANDOFF_SIZE.1,
         command,
-        ExitPolicy { keep_failed: true },
+        HANDOFF_POLICY,
     )
 }
 
+/// Nobody watches a handed-off program, so one that fails is kept.
+pub(crate) const HANDOFF_POLICY: ExitPolicy = ExitPolicy { keep_failed: true };
+
+impl Handoff {
+    /// The session name to ask for: the program's, with its process id.
+    pub(crate) fn session_base(&self) -> String {
+        let pid = unsafe { GetProcessId(raw(&self.client)) };
+        session_name(&self.image, pid)
+    }
+
+    /// The console as a session drives it, and the command line to show for
+    /// it.
+    pub(crate) fn into_pty(self) -> Result<(ForeignPty, String)> {
+        let shown = if self.title.is_empty() {
+            &self.image
+        } else {
+            &self.title
+        };
+        let command = format!("{COMMAND_PREFIX} {shown}");
+
+        let signal = Arc::new(Mutex::new(Some(std::fs::File::from(self.signal))));
+        let client_wait = duplicate(raw(&self.client))?;
+        let reference = self.reference;
+        let closing_signal = signal.clone();
+        let wait = move || -> i32 {
+            let mut code = 0u32;
+            unsafe {
+                WaitForSingleObject(raw(&client_wait), INFINITE);
+                if GetExitCodeProcess(raw(&client_wait), &mut code) == 0 {
+                    code = u32::MAX;
+                }
+            }
+            // Letting go of the console is what makes OpenConsole flush its last
+            // output and close the pipe, so the final screen reaches the model.
+            drop(reference);
+            closing_signal.lock().unwrap().take();
+            code as i32
+        };
+
+        let pty = ForeignPty {
+            reader: Box::new(std::fs::File::from(self.output)),
+            writer: Box::new(std::fs::File::from(self.input)),
+            control: Box::new(HandedOffPty {
+                signal,
+                client: self.client,
+            }),
+            wait: Box::new(wait),
+        };
+        Ok((pty, command))
+    }
+
+    /// Asks the running server to host this console and returns the
+    /// session's name. The server gets copies of the handles; these stay
+    /// valid, so a refusal leaves the handoff whole.
+    pub fn lend_to_server(&self) -> Result<String> {
+        let conn = PipeConn::connect(&crate::session::server_pipe_path()?)?;
+        let server_pid = conn
+            .server_process_id()
+            .context("could not tell which process the server is")?;
+        let server = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, server_pid) };
+        if server.is_null() {
+            return Err(std::io::Error::last_os_error()).context("could not open the server");
+        }
+        let server = unsafe { OwnedHandle::from_raw_handle(server as RawHandle) };
+        let lend = |handle: &OwnedHandle| duplicate_into(raw(handle), raw(&server));
+
+        let adoption = Adoption {
+            image: self.image.clone(),
+            title: self.title.clone(),
+            input: lend(&self.input)?,
+            output: lend(&self.output)?,
+            signal: lend(&self.signal)?,
+            reference: lend(&self.reference)?,
+            server: lend(&self.server)?,
+            client: lend(&self.client)?,
+        };
+        ClientMsg::AdoptSession(adoption).write_to(&mut &conn)?;
+        match ServerMsg::read_from(&mut &conn).context("the server did not answer")? {
+            ServerMsg::Adopted(name) => Ok(name),
+            ServerMsg::Error(msg) => bail!("{msg}"),
+            other => bail!("unexpected reply to the handoff: {other:?}"),
+        }
+    }
+
+    /// The handoff a server was lent.
+    ///
+    /// # Safety
+    ///
+    /// Every handle in `adoption` must be a handle of this process that
+    /// nothing else owns: the sender duplicated them into it for this.
+    pub(crate) unsafe fn adopted(adoption: Adoption) -> Handoff {
+        let own = |handle: u64| OwnedHandle::from_raw_handle(handle as usize as RawHandle);
+        Handoff {
+            input: own(adoption.input),
+            output: own(adoption.output),
+            signal: own(adoption.signal),
+            reference: own(adoption.reference),
+            server: own(adoption.server),
+            client: own(adoption.client),
+            image: adoption.image,
+            title: adoption.title,
+        }
+    }
+}
+
+/// Copies a handle of this process into `process` and returns its value
+/// there.
+fn duplicate_into(handle: HANDLE, process: HANDLE) -> Result<u64> {
+    let mut copy: HANDLE = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle,
+            process,
+            &mut copy,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("could not lend a handle");
+    }
+    Ok(copy as usize as u64)
+}
+
 /// Pids are reused, and a kept session can outlive its program by days.
-fn claim_name(base: &str) -> Result<(String, crate::pipe::PipeListener)> {
+pub(crate) fn claim_name(base: &str) -> Result<(String, crate::pipe::PipeListener)> {
     let mut last = None;
     for n in 1..=9 {
         let name = if n == 1 {

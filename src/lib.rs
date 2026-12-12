@@ -27,6 +27,7 @@ pub mod format;
 pub mod handoff;
 pub mod input;
 pub mod keys;
+pub mod launch;
 pub mod legacy;
 pub mod pipe;
 pub mod protocol;
