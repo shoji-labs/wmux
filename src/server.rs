@@ -25,7 +25,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
-use crate::legacy::Legacy;
+use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{Adoption, ClientMsg, Ids, NewSession, ServerMsg};
 use crate::session;
@@ -456,7 +456,7 @@ impl Hub {
         // Claim the name first, as `run` does.
         let listener = bind(&request.name)?;
         let name = request.name.clone();
-        self.host(name, listener, |ids, home| start_pty(&request, ids, home))
+        self.host(name, listener, |ids, home| start(&request, ids, home))
     }
 
     /// Takes over a console Windows handed to another wmux process, and
@@ -641,21 +641,29 @@ pub fn run(
     let cols = cols.max(1);
     let rows = rows.max(1);
 
-    let sess = match mode {
-        Mode::Pty => {
-            let request = NewSession {
-                name: name.to_string(),
-                cols,
-                rows,
-                keep_failed: policy.keep_failed,
-                directory: String::new(),
-                command: command.to_vec(),
-            };
-            start_pty(&request, Ids::of_this_process(), Home::Process)?
-        }
-        Mode::Legacy { history } => start_legacy(name, command, cols, rows, history, policy)?,
+    let legacy = match mode {
+        Mode::Pty => None,
+        Mode::Legacy { history } => Some(history),
     };
+    let request = NewSession {
+        name: name.to_string(),
+        cols,
+        rows,
+        keep_failed: policy.keep_failed,
+        directory: String::new(),
+        command: command.to_vec(),
+        legacy,
+    };
+    let sess = start(&request, Ids::of_this_process(), Home::Process)?;
     serve(listener, sess)
+}
+
+/// Starts `request`'s program in the kind of console it asks for.
+fn start(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>> {
+    match request.legacy {
+        Some(history) => start_legacy(request, history, ids, home),
+        None => start_pty(request, ids, home),
+    }
 }
 
 /// A pseudoconsole somebody else created, handed to wmux to host.
@@ -844,27 +852,30 @@ fn start_pty(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>>
     Ok(sess)
 }
 
-fn start_legacy(
-    name: &str,
-    command: &[String],
-    cols: u16,
-    rows: u16,
-    history: u16,
-    policy: ExitPolicy,
-) -> Result<Arc<Session>> {
-    // The console host and the program inherit this process's environment.
-    std::env::set_var(session::SESSION_ENV, name);
-    let ids = Ids::of_this_process();
-    for (variable, value) in crate::tmux::session_environment(&Home::Process.socket(name)?, ids) {
-        std::env::set_var(variable, value);
+/// Starts `request`'s program in a hidden console of its own, with `history`
+/// rows of scrollback.
+fn start_legacy(request: &NewSession, history: u16, ids: Ids, home: Home) -> Result<Arc<Session>> {
+    let name = request.name.as_str();
+    let mut environment = vec![(session::SESSION_ENV.to_string(), name.to_string())];
+    for (variable, value) in crate::tmux::session_environment(&home.socket(name)?, ids) {
+        environment.push((variable.to_string(), value));
     }
-    let legacy = Legacy::spawn(command, cols, rows, history)?;
+    let legacy = Legacy::spawn(&ConsoleStart {
+        command: &request.command,
+        cols: request.cols.max(1),
+        rows: request.rows.max(1),
+        history,
+        directory: &request.directory,
+        environment: &environment,
+    })?;
     let sess = Session::new(
         Backend::Legacy(legacy),
-        format!("[legacy] {}", command.join(" ")),
-        policy,
+        format!("[legacy] {}", request.command.join(" ")),
+        ExitPolicy {
+            keep_failed: request.keep_failed,
+        },
         ids,
-        Home::Process,
+        home,
     );
 
     let reaper = sess.clone();

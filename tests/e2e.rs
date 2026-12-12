@@ -1200,3 +1200,42 @@ fn a_program_that_cannot_start_is_reported_by_the_command_that_asked() {
     );
     assert!(!server.has_session(&name));
 }
+
+#[test]
+fn a_legacy_session_lives_in_the_server_with_ids_of_its_own() {
+    let server = TestServer::named("legacy");
+    let filler = server.start("filler", &IDLE_PROGRAM);
+    let name = server.start("legacy", &["--legacy", "cmd.exe", "/k", "prompt LEGACY$G"]);
+    let wait_for = |text: &str| {
+        let (appeared, screen, error) = server.wmux(&[
+            "capture",
+            "-t",
+            &name,
+            "--wait-for",
+            text,
+            "--timeout",
+            "60",
+        ]);
+        assert!(appeared, "{text:?} never showed: {error}\n{screen}");
+    };
+    wait_for("LEGACY>");
+
+    let filler_ids = server.describe(&filler, SERVER_AND_IDS);
+    let (server_pid, _) = filler_ids.split_once(' ').expect("pid, then ids");
+    assert_eq!(
+        server.describe(&name, SERVER_AND_IDS),
+        format!("{server_pid} $1 @1 %1")
+    );
+
+    // The program was told which pane it is, and typing reaches it.
+    assert!(
+        server
+            .wmux(&["send", "-t", &name, "echo PANE=%TMUX_PANE%"])
+            .0
+    );
+    wait_for("PANE=%1");
+
+    assert!(server.wmux(&["kill-session", "-t", &name]).0);
+    server.wait_until_gone(&name);
+    assert!(server.has_session(&filler));
+}

@@ -438,6 +438,10 @@ enum Command {
     /// Internal: the trampoline inside a legacy session's hidden console.
     #[command(hide = true)]
     ConsoleHost {
+        /// The pipe the server asks this process to read and drive the
+        /// console over.
+        #[arg(long)]
+        control: String,
         #[arg(long)]
         cols: u16,
         #[arg(long)]
@@ -657,12 +661,13 @@ fn run() -> Result<()> {
         }
         Command::ComServer { .. } => wmux::handoff::com_server_main(),
         Command::ConsoleHost {
+            control,
             cols,
             rows,
             history,
             command,
         } => {
-            let code = wmux::legacy::host_main(cols, rows, history, &command)?;
+            let code = wmux::legacy::host_main(cols, rows, history, &control, &command)?;
             std::process::exit(code)
         }
     }
@@ -710,23 +715,22 @@ fn create_session(
     };
     let cols = cols.unwrap_or(size.cols).max(1);
     let rows = rows.unwrap_or(size.rows).max(1);
-    match mode {
-        server::Mode::Pty => start_in_server(protocol::NewSession {
-            name: name.clone(),
-            cols,
-            rows,
-            keep_failed: false,
-            // The server has a directory of its own; the program starts in
-            // this command's.
-            directory: std::env::current_dir()
-                .map(|directory| directory.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            command,
-        })?,
-        server::Mode::Legacy { history } => {
-            spawn_legacy_server(&name, &command, cols, rows, history)?
-        }
-    }
+    start_in_server(protocol::NewSession {
+        name: name.clone(),
+        cols,
+        rows,
+        keep_failed: false,
+        // The server has a directory of its own; the program starts in
+        // this command's.
+        directory: std::env::current_dir()
+            .map(|directory| directory.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        command,
+        legacy: match mode {
+            server::Mode::Pty => None,
+            server::Mode::Legacy { history } => Some(history),
+        },
+    })?;
     wait_for_session(&name)?;
     Ok(name)
 }
@@ -1123,28 +1127,6 @@ fn start_in_server(request: protocol::NewSession) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Err(unreachable.expect("at least one attempt was made"))
-}
-
-/// Launches a legacy session's own `wmux server` process.
-fn spawn_legacy_server(
-    name: &str,
-    command: &[String],
-    cols: u16,
-    rows: u16,
-    history: u16,
-) -> Result<()> {
-    let mut arguments: Vec<String> = ["server", "--name", name, "--legacy"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    for (flag, value) in [("--cols", cols), ("--rows", rows), ("--history", history)] {
-        arguments.push(flag.to_string());
-        arguments.push(value.to_string());
-    }
-    // `--` keeps clap from treating the child's own flags as ours.
-    arguments.push("--".to_string());
-    arguments.extend_from_slice(command);
-    launch::spawn_detached(&arguments)
 }
 
 /// Polls until the server publishes its pipe, so `new` never races `attach`.

@@ -8,9 +8,11 @@
 //! only behave inside a classic console.
 //!
 //! So a `--legacy` session gives the program exactly that: a conhost window
-//! created hidden (`SW_HIDE`), which is a real console with a real HWND. The
-//! server observes and drives it through the same classic API rather than a
-//! byte stream:
+//! created hidden (`SW_HIDE`), which is a real console with a real HWND. It
+//! is observed and driven through the same classic API rather than a byte
+//! stream, by the `console-host` process inside it, which the server asks
+//! over a pipe. The server cannot do it itself: a process is attached to one
+//! console at a time, and the server holds many sessions.
 //!
 //! * the screen is read with `ReadConsoleOutputW`, which returns characters
 //!   *and* attributes, so there is no terminal model to keep in sync;
@@ -20,8 +22,10 @@
 //! ```text
 //!   wmux server ──CreateProcess(CREATE_NEW_CONSOLE, SW_HIDE)──> wmux console-host
 //!        │                                                       ├─ sizes the console
-//!        └── AttachConsole(host) ── ReadConsoleOutput /          ├─ joins a kill-on-close job
-//!                                   WriteConsoleInput            └─ runs the program, waits
+//!        │                                                       ├─ joins a kill-on-close job
+//!        │                                                       ├─ starts the program
+//!        └── pipe: snapshot, keys, resize ──────────────────────>└─ ReadConsoleOutput /
+//!                                                                   WriteConsoleInput
 //! ```
 //!
 //! The trampoline exists because many legacy programs read the console size
@@ -30,6 +34,8 @@
 //! the program noticing.
 
 use crate::keys::{Key, KeyCode, ALT, CTRL, SHIFT};
+use crate::pipe::{PipeConn, PipeListener};
+use crate::protocol::{ClientMsg, ServerMsg};
 use crate::snapshot::{Cell, Snapshot};
 use anyhow::{bail, Context, Result};
 
@@ -40,10 +46,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
     System::{
         Console::{
-            AttachConsole, FreeConsole, GetConsoleScreenBufferInfo, GetLargestConsoleWindowSize,
-            GetNumberOfConsoleInputEvents, ReadConsoleOutputW, SetConsoleCtrlHandler,
-            SetConsoleScreenBufferSize, SetConsoleWindowInfo, WriteConsoleInputW, CHAR_INFO,
-            CONSOLE_SCREEN_BUFFER_INFO, COORD, INPUT_RECORD, SMALL_RECT,
+            GetConsoleScreenBufferInfo, GetLargestConsoleWindowSize, GetNumberOfConsoleInputEvents,
+            ReadConsoleOutputW, SetConsoleCtrlHandler, SetConsoleScreenBufferSize,
+            SetConsoleWindowInfo, WriteConsoleInputW, CHAR_INFO, CONSOLE_SCREEN_BUFFER_INFO, COORD,
+            INPUT_RECORD, SMALL_RECT,
         },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -52,8 +58,9 @@ use windows_sys::Win32::{
         },
         StationsAndDesktops::{CloseDesktop, CreateDesktopW, HDESK},
         Threading::{
-            CreateProcessW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess,
-            WaitForSingleObject, CREATE_NEW_CONSOLE, INFINITE, PROCESS_INFORMATION,
+            CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, TerminateProcess,
+            WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, INFINITE,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             STARTF_USESHOWWINDOW, STARTUPINFOW,
         },
     },
@@ -72,7 +79,8 @@ const ENHANCED_KEY: u32 = 0x100;
 /// The second cell of a double-width character.
 const COMMON_LVB_TRAILING_BYTE: u16 = 0x200;
 
-/// How long the server waits for the host's console to exist.
+/// How long the server waits for the console host to listen, and the host
+/// for the server to connect.
 const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long to wait for the program to consume one injected key before
 /// sending the next anyway. A program that is busy, or not reading input at
@@ -82,19 +90,39 @@ const KEY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// well under it costs nothing.
 const READ_CHUNK_CELLS: usize = 8000;
 
+/// What the server needs to start a legacy console.
+pub struct ConsoleStart<'a> {
+    pub command: &'a [String],
+    pub cols: u16,
+    pub rows: u16,
+    /// Rows of scrollback above the window.
+    pub history: u16,
+    /// Where the program starts; empty for the server's own directory.
+    pub directory: &'a str,
+    /// Variables set for the program on top of the server's environment.
+    pub environment: &'a [(String, String)],
+}
+
 /// A running legacy session, seen from the server.
+///
+/// The server is not attached to the console: a process can be attached to
+/// one console only, and the server holds many sessions. The console host,
+/// which runs inside the console, reads and drives it when asked over a pipe.
 pub struct Legacy {
     host: HANDLE,
-    host_pid: u32,
+    /// The program, to wait on. The host outlives it, so that the last
+    /// screen of a session kept after a failure can still be read.
+    program: HANDLE,
     /// The private desktop the console window lives on, or null when it
     /// could not be created and the console fell back to the user's desktop.
     desktop: HDESK,
-    /// Console calls from several client threads are serialised so that a
-    /// key sequence is never interleaved with another client's.
-    lock: std::sync::Mutex<()>,
+    /// The one connection to the console host. Requests from several client
+    /// threads are serialised so that a key sequence is never interleaved
+    /// with another client's. Closing it is what ends the host.
+    console: std::sync::Mutex<PipeConn>,
 }
 
-// The process handle is only used with thread-safe kernel calls.
+// The process handles are only used with thread-safe kernel calls.
 unsafe impl Send for Legacy {}
 unsafe impl Sync for Legacy {}
 
@@ -102,6 +130,7 @@ impl Drop for Legacy {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.host);
+            CloseHandle(self.program);
             if !self.desktop.is_null() {
                 CloseDesktop(self.desktop);
             }
@@ -109,25 +138,37 @@ impl Drop for Legacy {
     }
 }
 
+/// Tells one legacy console of this process from the next, in the names of
+/// its pipe and its desktop.
+static NEXT_CONSOLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 impl Legacy {
-    /// Starts `wmux console-host` in a new hidden console and attaches this
-    /// process to it. The caller must not already own a console; the session
-    /// server is spawned `DETACHED_PROCESS`, so it does not.
-    pub fn spawn(command: &[String], cols: u16, rows: u16, history: u16) -> Result<Legacy> {
+    /// Starts `wmux console-host` in a new hidden console and connects to it.
+    pub fn spawn(start: &ConsoleStart) -> Result<Legacy> {
         let exe = std::env::current_exe().context("could not locate the wmux executable")?;
+        let serial = NEXT_CONSOLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let sid = crate::session::current_user_sid()?;
+        let control = format!(
+            r"\\.\pipe\wmux-console.{sid}.{}.{serial}",
+            std::process::id()
+        );
         let mut args = vec![
             exe.to_string_lossy().into_owned(),
             "console-host".into(),
             "--cols".into(),
-            cols.to_string(),
+            start.cols.to_string(),
             "--rows".into(),
-            rows.to_string(),
+            start.rows.to_string(),
             "--history".into(),
-            history.to_string(),
+            start.history.to_string(),
+            "--control".into(),
+            control.clone(),
             "--".into(),
         ];
-        args.extend(command.iter().cloned());
+        args.extend(start.command.iter().cloned());
         let mut cmdline: Vec<u16> = command_line(&args).encode_utf16().chain([0]).collect();
+        let environment = environment_block(start.environment);
+        let directory: Vec<u16> = start.directory.encode_utf16().chain([0]).collect();
 
         // SW_HIDE only sets the window's *initial* state. A legacy program
         // can show its own console window at any time (ZTreeWin's eXecute
@@ -135,9 +176,8 @@ impl Legacy {
         // their keystrokes. So the console is created on a private desktop:
         // its window can never appear on, or take focus from, the desktop
         // the user is working on, whatever the program does. Console I/O is
-        // not tied to desktops, so attach, capture and key injection are
-        // unaffected.
-        let desktop = create_private_desktop();
+        // not tied to desktops, so capture and key injection are unaffected.
+        let desktop = create_private_desktop(serial);
         let mut desktop_path: Vec<u16> = Vec::new();
 
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -160,67 +200,69 @@ impl Legacy {
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
-                CREATE_NEW_CONSOLE,
-                std::ptr::null(),
-                std::ptr::null(),
+                CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                if start.directory.is_empty() {
+                    std::ptr::null()
+                } else {
+                    directory.as_ptr()
+                },
                 &si,
                 &mut pi,
             )
         };
         // The path must outlive CreateProcessW, which reads lpDesktop.
         drop(desktop_path);
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
+        let close_desktop = || {
             if let Some((hdesk, _)) = desktop {
                 unsafe { CloseDesktop(hdesk) };
             }
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            close_desktop();
             return Err(err).context("failed to start the legacy console host");
         }
         unsafe { CloseHandle(pi.hThread) };
 
-        let legacy = Legacy {
-            host: pi.hProcess,
-            host_pid: pi.dwProcessId,
-            desktop: desktop.map_or(std::ptr::null_mut(), |(h, _)| h),
-            lock: std::sync::Mutex::new(()),
+        let reached = reach_host(pi.hProcess, &control);
+        let (console, program) = match reached {
+            Ok(reached) => reached,
+            Err(e) => {
+                unsafe {
+                    TerminateProcess(pi.hProcess, 1);
+                    CloseHandle(pi.hProcess);
+                }
+                close_desktop();
+                return Err(e);
+            }
         };
-        legacy.attach()?;
-        Ok(legacy)
+        Ok(Legacy {
+            host: pi.hProcess,
+            program,
+            desktop: desktop.map_or(std::ptr::null_mut(), |(h, _)| h),
+            console: std::sync::Mutex::new(console),
+        })
     }
 
-    /// Attaches to the host's console, retrying until it exists: the console
-    /// is allocated during the host's own startup, not by `CreateProcess`.
-    fn attach(&self) -> Result<()> {
-        let deadline = std::time::Instant::now() + ATTACH_TIMEOUT;
-        loop {
-            unsafe { FreeConsole() };
-            if unsafe { AttachConsole(self.host_pid) } != 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if std::time::Instant::now() > deadline || self.exited() {
-                return Err(err).context("could not attach to the legacy console");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    /// One request of the console host, and its reply.
+    fn ask(&self, request: ClientMsg) -> Result<ServerMsg> {
+        let console = self.console.lock().unwrap();
+        request
+            .write_to(&mut &*console)
+            .context("the legacy console is gone")?;
+        match ServerMsg::read_from(&mut &*console).context("the legacy console is gone")? {
+            ServerMsg::Error(msg) => bail!("{msg}"),
+            reply => Ok(reply),
         }
-        // Being attached means Ctrl-C injected for the program would also be
-        // delivered to the server. A NULL handler with TRUE ignores it here
-        // without affecting the program, which has its own console state.
-        unsafe { SetConsoleCtrlHandler(None, 1) };
-        Ok(())
     }
 
-    fn exited(&self) -> bool {
-        unsafe { WaitForSingleObject(self.host, 0) == 0 }
-    }
-
-    /// Blocks until the program exits and returns its exit code. The host
-    /// exits with the program's code.
+    /// Blocks until the program exits and returns its exit code.
     pub fn wait(&self) -> i32 {
         unsafe {
-            WaitForSingleObject(self.host, INFINITE);
+            WaitForSingleObject(self.program, INFINITE);
             let mut code = 0u32;
-            GetExitCodeProcess(self.host, &mut code);
+            GetExitCodeProcess(self.program, &mut code);
             code as i32
         }
     }
@@ -232,15 +274,110 @@ impl Legacy {
 
     /// The console window size.
     pub fn size(&self) -> Result<(u16, u16)> {
-        let _g = self.lock.lock().unwrap();
+        match self.ask(ClientMsg::Info)? {
+            ServerMsg::InfoReply { cols, rows, .. } => Ok((cols, rows)),
+            other => bail!("unexpected reply from the console host: {other:?}"),
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.ask(ClientMsg::Resize { cols, rows }).map(|_| ())
+    }
+
+    /// Reads the visible window plus up to `scrollback` rows above it.
+    pub fn snapshot(&self, scrollback: usize) -> Result<Snapshot> {
+        let scrollback = u32::try_from(scrollback).unwrap_or(u32::MAX);
+        match self.ask(ClientMsg::Snapshot { scrollback })? {
+            ServerMsg::Snapshot(snapshot) => Ok(snapshot),
+            other => bail!("unexpected reply from the console host: {other:?}"),
+        }
+    }
+
+    /// Injects keypresses; returns once the program has read each one, or a
+    /// per-key timeout passed.
+    pub fn send_keys(&self, keys: &[Key]) -> Result<()> {
+        self.ask(ClientMsg::Keys(keys.to_vec())).map(|_| ())
+    }
+}
+
+/// Connects to the console host once it listens, and opens the program it
+/// runs. The host's pipe appears during its startup, not with the process.
+fn reach_host(host: HANDLE, control: &str) -> Result<(PipeConn, HANDLE)> {
+    let deadline = std::time::Instant::now() + ATTACH_TIMEOUT;
+    let console = loop {
+        match PipeConn::connect(control) {
+            Ok(console) => break console,
+            Err(e) => {
+                let exited = unsafe { WaitForSingleObject(host, 0) == 0 };
+                if exited {
+                    bail!("the program could not be started in a legacy console");
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err(e).context("could not reach the legacy console host");
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    ClientMsg::Clients.write_to(&mut &console)?;
+    let pid = match ServerMsg::read_from(&mut &console)? {
+        ServerMsg::ClientsReply(pids) if pids.len() == 1 => pids[0],
+        other => bail!("unexpected reply from the console host: {other:?}"),
+    };
+    // The host holds the program's handle, so the id still names it even
+    // when it has already exited.
+    let program = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if program.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("could not open the program, process {pid}"));
+    }
+    Ok((console, program))
+}
+
+/// The server's environment with `overrides` applied, as `CreateProcessW`
+/// takes it: `NAME=value` strings, each ended by a NUL, sorted by name
+/// without regard to case, and one more NUL after the last.
+fn environment_block(overrides: &[(String, String)]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut variables: std::collections::BTreeMap<String, Vec<u16>> = Default::default();
+    let mut set = |name: &std::ffi::OsStr, value: &std::ffi::OsStr| {
+        let mut entry: Vec<u16> = name.encode_wide().collect();
+        entry.push(u16::from(b'='));
+        entry.extend(value.encode_wide());
+        entry.push(0);
+        variables.insert(name.to_string_lossy().to_uppercase(), entry);
+    };
+    for (name, value) in std::env::vars_os() {
+        set(&name, &value);
+    }
+    for (name, value) in overrides {
+        set(name.as_ref(), value.as_ref());
+    }
+    let mut block: Vec<u16> = variables.into_values().flatten().collect();
+    block.push(0);
+    block
+}
+
+/// The console this process is in: the console host's own.
+struct OwnConsole;
+
+impl OwnConsole {
+    /// The console window size.
+    fn size() -> Result<(u16, u16)> {
         let out = ConHandle::output()?;
         let info = out.info()?;
         let w = info.srWindow;
         Ok(((w.Right - w.Left + 1) as u16, (w.Bottom - w.Top + 1) as u16))
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        let _g = self.lock.lock().unwrap();
+    fn resize(cols: u16, rows: u16) -> Result<()> {
         let out = ConHandle::output()?;
         // Keep whatever history the session was created with.
         let info = out.info()?;
@@ -250,8 +387,7 @@ impl Legacy {
     }
 
     /// Reads the visible window plus up to `scrollback` rows above it.
-    pub fn snapshot(&self, scrollback: usize) -> Result<Snapshot> {
-        let _g = self.lock.lock().unwrap();
+    fn snapshot(scrollback: usize) -> Result<Snapshot> {
         // Opened per call: a program may switch to a new screen buffer with
         // SetConsoleActiveScreenBuffer at any time, and CONOUT$ always names
         // whichever buffer is active right now.
@@ -326,8 +462,7 @@ impl Legacy {
     /// Pacing matters: full-screen programs commonly flush the input buffer
     /// when they open a dialog, so a burst of keys written at once loses
     /// everything after the key that opened it.
-    pub fn send_keys(&self, keys: &[Key]) -> Result<()> {
-        let _g = self.lock.lock().unwrap();
+    fn send_keys(keys: &[Key]) -> Result<()> {
         let input = ConHandle::input()?;
         for key in keys {
             let records = key_records(key);
@@ -356,8 +491,8 @@ impl Legacy {
 /// Returns `None` (and logs) if the desktop cannot be created, in which case
 /// the console falls back to the user's desktop with only SW_HIDE protecting
 /// it: better a session that works than none at all.
-fn create_private_desktop() -> Option<(HDESK, String)> {
-    let name = format!("wmux-legacy-{}", std::process::id());
+fn create_private_desktop(serial: u32) -> Option<(HDESK, String)> {
+    let name = format!("wmux-legacy-{}-{serial}", std::process::id());
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let hdesk = unsafe {
         CreateDesktopW(
@@ -561,8 +696,15 @@ unsafe extern "system" fn ignore_ctrl(_ctrl_type: u32) -> i32 {
 /// Entry point for the hidden `wmux console-host` trampoline.
 ///
 /// Runs inside the new console: sizes it, makes sure the program cannot
-/// outlive this process, runs the program, and exits with its exit code.
-pub fn host_main(cols: u16, rows: u16, history: u16, command: &[String]) -> Result<i32> {
+/// outlive this process, runs the program, and reads and drives the console
+/// for the server over the pipe `control` until the server lets go.
+pub fn host_main(
+    cols: u16,
+    rows: u16,
+    history: u16,
+    control: &str,
+    command: &[String],
+) -> Result<i32> {
     if command.is_empty() {
         bail!("console-host needs a command to run");
     }
@@ -611,11 +753,70 @@ pub fn host_main(cols: u16, rows: u16, history: u16, command: &[String]) -> Resu
         }
     }
 
-    let status = std::process::Command::new(&command[0])
+    let sid = crate::session::current_user_sid()?;
+    let mut listener = PipeListener::bind(control, &sid)?;
+    // Kept, not waited on: the server opens the program by its id, which
+    // names it for as long as this handle is open.
+    let program = std::process::Command::new(&command[0])
         .args(&command[1..])
-        .status()
+        .spawn()
         .with_context(|| format!("failed to start {:?}", command[0]))?;
-    Ok(status.code().unwrap_or(-1))
+
+    // A server that died before connecting must not leave the program
+    // running where nobody can reach it.
+    let server_arrived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let arrived = server_arrived.clone();
+    let give_up = listener.closer();
+    std::thread::spawn(move || {
+        std::thread::sleep(ATTACH_TIMEOUT);
+        if !arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            give_up.close();
+        }
+    });
+    let Some(server) = listener.accept()? else {
+        bail!("the server never connected to the console host");
+    };
+    server_arrived.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    answer_server(&server, program.id());
+    // The server let go, or is gone. Exiting closes the job, and with it
+    // the program if it is still running.
+    Ok(0)
+}
+
+/// Carries out the server's requests on this console until the server
+/// closes the connection.
+fn answer_server(server: &PipeConn, program_pid: u32) {
+    let done = |result: Result<()>| match result {
+        Ok(()) => ServerMsg::Done,
+        Err(e) => ServerMsg::Error(format!("{e:#}")),
+    };
+    while let Ok(request) = ClientMsg::read_from(&mut &*server) {
+        let reply = match request {
+            ClientMsg::Clients => ServerMsg::ClientsReply(vec![program_pid]),
+            ClientMsg::Info => match OwnConsole::size() {
+                Ok((cols, rows)) => ServerMsg::InfoReply {
+                    cols,
+                    rows,
+                    clients: 0,
+                    exited: None,
+                    command: String::new(),
+                    ids: Default::default(),
+                },
+                Err(e) => ServerMsg::Error(format!("{e:#}")),
+            },
+            ClientMsg::Resize { cols, rows } => done(OwnConsole::resize(cols, rows)),
+            ClientMsg::Keys(keys) => done(OwnConsole::send_keys(&keys)),
+            ClientMsg::Snapshot { scrollback } => match OwnConsole::snapshot(scrollback as usize) {
+                Ok(snapshot) => ServerMsg::Snapshot(snapshot),
+                Err(e) => ServerMsg::Error(format!("{e:#}")),
+            },
+            _ => ServerMsg::Error("a console host does not do that".into()),
+        };
+        if reply.write_to(&mut &*server).is_err() {
+            return;
+        }
+    }
 }
 
 /// Joins arguments into a Windows command line that `CommandLineToArgvW` and
