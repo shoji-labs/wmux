@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/shoji-labs/wmux/compare/v0.7.1...v0.8.0) (2026-12-12)
+
+
+### Features
+
+* answer tmux's questions about sessions, windows and panes ([#29](https://github.com/shoji-labs/wmux/issues/29)) ([2a6cb98](https://github.com/shoji-labs/wmux/commit/2a6cb985356ebad04fc4691b1d60faf5ac18cf21))
+
 ## [0.7.1](https://github.com/shoji-labs/wmux/compare/v0.7.0...v0.7.1) (2026-12-12)
 
 
