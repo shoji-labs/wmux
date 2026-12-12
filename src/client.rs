@@ -208,6 +208,7 @@ fn pump_output(conn: &Arc<PipeConn>, detached: &Arc<AtomicBool>) -> Result<Outco
             Ok(ServerMsg::InfoReply { .. })
             | Ok(ServerMsg::CaptureReply(_))
             | Ok(ServerMsg::ClientsReply(_))
+            | Ok(ServerMsg::Done)
             | Ok(ServerMsg::Snapshot(_)) => {}
             // The session refused the attach, e.g. a legacy console session.
             Ok(ServerMsg::Error(msg)) => anyhow::bail!("{msg}"),
@@ -305,6 +306,35 @@ fn spawn_resize_watcher(
             }
         }
     });
+}
+
+/// Asks the running server to start a session, and returns once it has.
+///
+/// The outer error is a server that could not be asked, which is worth
+/// another try with a fresh one; the inner is the server's refusal.
+pub fn new_session(request: crate::protocol::NewSession) -> Result<Result<(), String>> {
+    match ask_server(ClientMsg::NewSession(request))? {
+        ServerMsg::Done => Ok(Ok(())),
+        ServerMsg::Error(msg) => Ok(Err(msg)),
+        other => anyhow::bail!("unexpected reply to new-session: {other:?}"),
+    }
+}
+
+/// Asks the running server to end every session it holds, and itself.
+pub fn kill_server() -> Result<()> {
+    match ask_server(ClientMsg::KillServer)? {
+        ServerMsg::Done => Ok(()),
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply to kill-server: {other:?}"),
+    }
+}
+
+/// One request made of the server itself, and its reply.
+fn ask_server(request: ClientMsg) -> Result<ServerMsg> {
+    let conn = PipeConn::connect(&session::server_pipe_path()?)
+        .context("the wmux server is not running")?;
+    request.write_to(&mut &conn)?;
+    ServerMsg::read_from(&mut &conn).context("the wmux server did not answer")
 }
 
 /// Opens a short-lived connection just to ask a session about itself.

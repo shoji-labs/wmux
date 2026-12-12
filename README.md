@@ -143,6 +143,8 @@ tmux kill-session -t build
 | `list-panes [-t] [-a] [-s] [-F]` | the window's pane |
 | `attach-session -t` | `attach` |
 | `kill-session -t` | `kill` |
+| `kill-server` | ends every session and the server |
+| `-L <name>` | a server of that name, with sessions of its own |
 | `detach-client -s` | `detach` |
 | `has-session -t` | exit code 0 when the session is running |
 | `send-keys -t [-l]` | key names are pressed, anything else is typed |
@@ -153,11 +155,20 @@ tmux kill-session -t build
 A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
 tools decide they are inside tmux.
 
+**One server** holds every session, as in tmux. The first `new` starts it and
+it ends with its last session. It gives each session, window and pane an id
+(`$1`, `@1`, `%1`) that no other has for as long as the server runs, and
+`TMUX_PANE` is the pane's. A program gets the server's environment, which is
+that of the shell that started the first session, and starts in the directory
+of the command that asked for it. `--legacy` sessions and programs hosted as
+the default terminal still run in a process of their own, with ids of `0`.
+
 **Targets** (`-t`) are tmux's: `build`, `=build` for exactly that name, the
 start of a name or a pattern (`bu*`) when only one session fits, and
-`session:window.pane`. A session is one window (`0`, `@0`) with one pane
-(`0`, `%0`) today, so `build:0.0` is the session `build`, and `build:1` is
-refused with tmux's own message, `can't find window: 1`.
+`session:window.pane`. A session is one window (index `0`) with one pane
+(index `0`) today, so `build:0.0` is the session `build`, and `build:1` is
+refused with tmux's own message, `can't find window: 1`. An id finds its
+session from anywhere: `-t %3` is the session that holds pane `%3`.
 
 **Formats** are tmux's too: variables (`#{session_name}`, `#{window_name}`,
 `#{pane_id}`, `#{pane_width}`, `#{pane_dead}` and their short forms `#S`,
@@ -266,6 +277,7 @@ Everything is registered under `HKCU`, so no administrator rights are needed.
 | `WMUX_SHELL` | Program `wmux new` runs. Defaults to `pwsh.exe`, then `powershell.exe`. |
 | `WMUX_LOG` | Set to anything to log to `%LOCALAPPDATA%\wmux\wmux.log`. |
 | `WMUX_SESSION` | Set *inside* a session to its name. |
+| `WMUX_SOCKET` | The server to use, as `-L` names it. Defaults to `default`. |
 
 ## Over SSH
 

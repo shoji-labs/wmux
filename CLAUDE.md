@@ -10,15 +10,29 @@ process owns a ConPTY; clients attach and detach over a named pipe.
 command, target, format or key binding behaves as tmux's does wherever
 Windows allows; a difference from tmux is a bug unless this file says why.
 
-Where it stands: one server process per session, one window and one pane per
-session. tmux's command names, targets and formats work against that
-(`src/tmux.rs`, `src/target.rs`, `src/format.rs`), and `new-window` still asks
-the hosting terminal for a tab (`src/terminal_host.rs`).
+Where it stands: one server process (`wmux server`, the `Hub` in
+`src/server.rs`) holds every ConPTY session and gives each session, window
+and pane its id; a session is still one window with one pane. tmux's command
+names, targets and formats work against that (`src/tmux.rs`, `src/target.rs`,
+`src/format.rs`), and `new-window` still asks the hosting terminal for a tab
+(`src/terminal_host.rs`). Two kinds of session are not in the server yet and
+run `wmux server --name` or `com-server` processes of their own, with ids of
+zero: `--legacy` (a console host inherits its process's desktop and
+environment) and the default-terminal handoff (Windows starts that process).
 
-Where it is going, in order: one server owning every session, window and
-pane, with ids of its own; `split-window` and tmux's `new-window`, the panes
-drawn by ShojiTty (a NativeAOT library the server loads); the status line,
-options and `.tmux.conf`; copy mode.
+Where it is going, in order: the handoff and `--legacy` sessions inside the
+server; `split-window` and tmux's `new-window`, the panes drawn by ShojiTty
+(a NativeAOT library the server loads); the status line, options and
+`.tmux.conf`; copy mode.
+
+Differences from tmux that are deliberate:
+
+- The server moves to the user's profile directory when it starts. A Windows
+  process keeps its current directory from being removed or renamed.
+- A session's pipe, not only the server's, is a way in: each session listens
+  on `wmux.<sid>[.<socket>].<name>` and discovery is a listing of the pipe
+  directory. The server's own pipe (`wmux-server.<sid>.<socket>`) takes what
+  concerns no one session: `new-session` and `kill-server`.
 
 ## Commands
 
@@ -33,7 +47,7 @@ cargo build --release
 Rust is installed per-user and may not be on `PATH` in a fresh shell. Use
 `Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'` if `cargo` is not found.
 
-**Kill leftover servers before rebuilding.** A running session server holds
+**Kill leftover servers before rebuilding.** A running server holds
 `target\debug\wmux.exe` open and the build fails with `Access is denied`:
 
 ```powershell
@@ -47,7 +61,7 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/protocol.rs` | Length-prefixed frame codec. Hand-rolled; no serde. |
 | `src/pipe.rs` | Named pipe listener and connection, overlapped I/O. |
 | `src/session.rs` | Name validation, pipe paths, discovery, user SID. |
-| `src/server.rs` | Session host: `Backend::Pty` (ConPTY + vt100 model) or `Backend::Legacy`, client fanout. |
+| `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY + vt100 model) or `Backend::Legacy`, client fanout. |
 | `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
 | `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
 | `src/legacy.rs` | `--legacy` backend: hidden real conhost, `console-host` trampoline, `ReadConsoleOutput` / `WriteConsoleInput`. |
@@ -63,6 +77,11 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 
 The crate is deliberately split into a lib and a thin bin so integration tests
 can drive the protocol without a console.
+
+A session that ends inside the server must leave nothing behind
+(`Session::leave`): its listener closed, its pseudoconsole released, its
+connections hung up. A pipe name stays listed while any handle to it is open,
+and before the server existed the process exit did all of this.
 
 ## Win32 gotchas that cost real debugging time
 
