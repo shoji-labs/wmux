@@ -1,5 +1,5 @@
 using System.Buffers;
-using System.Text;
+using Roslyn.Utilities;
 using ShojiTty.Terminal;
 
 namespace Wmux.Panes;
@@ -24,8 +24,6 @@ internal enum Showing
 /// </summary>
 internal sealed class HostedPane(int top, int left, int rows, int columns)
 {
-    private const string Csi = "\u001b[";
-
     private readonly ViewportProxy _proxy = new(top, left, rows, columns);
     private readonly ArrayBufferWriter<byte> _unseen = new();
 
@@ -35,8 +33,10 @@ internal sealed class HostedPane(int top, int left, int rows, int columns)
     /// <summary>What the last call answered, for the program's input.</summary>
     public ArrayBufferWriter<byte> Replies { get; } = new();
 
+    [PerformanceSensitive(PaneExports.KeystrokeLatency)]
     public void Move(int top, int left, int rows, int columns) => _proxy.Move(top, left, rows, columns);
 
+    [PerformanceSensitive(PaneExports.KeystrokeLatency)]
     public void Output(ReadOnlySpan<byte> output, Showing showing)
     {
         Terminal.ResetWrittenCount();
@@ -71,6 +71,7 @@ internal sealed class HostedPane(int top, int left, int rows, int columns)
     }
 
     /// <summary>Leaves the terminal's cursor and input modes as the program has them.</summary>
+    [PerformanceSensitive(PaneExports.KeystrokeLatency)]
     public void Cursor()
     {
         Terminal.ResetWrittenCount();
@@ -78,16 +79,14 @@ internal sealed class HostedPane(int top, int left, int rows, int columns)
         End(focused: true);
     }
 
+    [PerformanceSensitive(PaneExports.KeystrokeLatency)]
     private void End(bool focused)
     {
         _proxy.End(Terminal, focused);
         if (focused)
         {
-            Write(Terminal, Csi + "?1" + (_proxy.ApplicationCursorKeys ? 'h' : 'l'));
-            Write(Terminal, Csi + "?2004" + (_proxy.BracketedPaste ? 'h' : 'l'));
+            Terminal.Write(_proxy.ApplicationCursorKeys ? "\u001b[?1h"u8 : "\u001b[?1l"u8);
+            Terminal.Write(_proxy.BracketedPaste ? "\u001b[?2004h"u8 : "\u001b[?2004l"u8);
         }
     }
-
-    private static void Write(ArrayBufferWriter<byte> writer, string text) =>
-        writer.Write(Encoding.ASCII.GetBytes(text));
 }
