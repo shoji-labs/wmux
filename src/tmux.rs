@@ -8,7 +8,7 @@
 use crate::format::Variables;
 use crate::keys::Key;
 use crate::protocol::Ids;
-use crate::target;
+use crate::target::Place;
 
 /// Rows of history `capture-pane -S -` asks for: all a ConPTY session keeps.
 pub const FULL_HISTORY_ROWS: u32 = 10_000;
@@ -19,60 +19,55 @@ pub const LIST_WINDOWS_FORMAT: &str = "#{window_index}: #{window_name}#{window_r
      (#{window_panes} panes) [#{window_width}x#{window_height}] \
      #{window_id}#{?window_active, (active),}";
 
+/// What `new-window -P` prints unless told otherwise, as in tmux.
+pub const NEW_WINDOW_FORMAT: &str = "#{session_name}:#{window_index}.#{pane_index}";
+
 /// tmux's default line for each pane `list-panes` prints, less the history
 /// counts, which wmux does not keep.
 pub const LIST_PANES_FORMAT: &str = "#{pane_index}: [#{pane_width}x#{pane_height}] \
      #{pane_id}#{?pane_active, (active),}#{?pane_dead, (dead),}";
 
-/// What a format can say about a session, its window and its pane.
-pub struct SessionFacts<'a> {
-    pub name: &'a str,
-    pub cols: u16,
-    pub rows: u16,
-    pub clients: u32,
-    /// The exit code of a program that ended in a session that was kept.
-    pub exited: Option<i32>,
-    pub command: &'a str,
-    pub ids: Ids,
-}
-
-/// The format variables of a session: one window, one pane.
-pub fn variables(facts: &SessionFacts) -> Variables {
+/// The format variables of a pane, of its window and of its session.
+pub fn variables(place: &Place) -> Variables {
     let flag = |b: bool| if b { "1" } else { "0" }.to_string();
-    let window_name = window_name(facts.command);
+    let (tree, window, pane) = (&place.tree, place.window(), place.pane());
+    // tmux marks the current window `*` and the one before it `-`.
+    let window_flags = match (window.current, window.last) {
+        (true, _) => "*",
+        (false, true) => "-",
+        (false, false) => "",
+    };
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     let host_short = host.split('.').next().unwrap_or_default().to_string();
-    let values: [(&str, String); 28] = [
-        ("pid", facts.ids.server_pid.to_string()),
-        ("session_name", facts.name.to_string()),
-        ("session_id", format!("${}", facts.ids.session)),
-        ("session_windows", "1".to_string()),
-        ("session_attached", facts.clients.to_string()),
-        ("session_many_attached", flag(facts.clients > 1)),
-        ("window_index", target::ONLY_INDEX.to_string()),
-        ("window_id", format!("@{}", facts.ids.window)),
-        ("window_name", window_name.clone()),
-        ("window_active", flag(true)),
-        ("window_panes", "1".to_string()),
-        ("window_flags", "*".to_string()),
-        ("window_raw_flags", "*".to_string()),
-        ("window_width", facts.cols.to_string()),
-        ("window_height", facts.rows.to_string()),
-        ("pane_index", target::ONLY_INDEX.to_string()),
-        ("pane_id", format!("%{}", facts.ids.pane)),
-        ("pane_active", flag(true)),
-        ("pane_width", facts.cols.to_string()),
-        ("pane_height", facts.rows.to_string()),
-        ("pane_dead", flag(facts.exited.is_some())),
+    let values: [(&str, String); 29] = [
+        ("pid", tree.server_pid.to_string()),
+        ("session_name", place.session.clone()),
+        ("session_id", format!("${}", tree.session)),
+        ("session_windows", tree.windows.len().to_string()),
+        ("session_attached", tree.clients.to_string()),
+        ("session_many_attached", flag(tree.clients > 1)),
+        ("window_index", window.index.to_string()),
+        ("window_id", format!("@{}", window.id)),
+        ("window_name", window.name.clone()),
+        ("window_active", flag(window.current)),
+        ("window_last_flag", flag(window.last)),
+        ("window_panes", window.panes.len().to_string()),
+        ("window_flags", window_flags.to_string()),
+        ("window_raw_flags", window_flags.to_string()),
+        ("window_width", pane.cols.to_string()),
+        ("window_height", pane.rows.to_string()),
+        ("pane_index", place.pane_index().to_string()),
+        ("pane_id", format!("%{}", pane.id)),
+        ("pane_active", flag(pane.active)),
+        ("pane_width", pane.cols.to_string()),
+        ("pane_height", pane.rows.to_string()),
+        ("pane_dead", flag(pane.exited.is_some())),
         (
             "pane_dead_status",
-            facts
-                .exited
-                .map(|code| code.to_string())
-                .unwrap_or_default(),
+            pane.exited.map(|code| code.to_string()).unwrap_or_default(),
         ),
-        ("pane_current_command", window_name),
-        ("pane_start_command", facts.command.to_string()),
+        ("pane_current_command", window_name(&pane.command)),
+        ("pane_start_command", pane.command.clone()),
         ("pane_title", host.clone()),
         ("history_limit", FULL_HISTORY_ROWS.to_string()),
         ("host", host),
@@ -219,29 +214,44 @@ mod tests {
     }
 
     #[test]
-    fn a_sessions_variables_describe_its_one_window_and_pane() {
+    fn a_panes_variables_describe_it_its_window_and_its_session() {
+        use crate::protocol::{PaneFacts, Tree, WindowFacts};
         let exit_code = 3;
-        let facts = SessionFacts {
-            name: "build",
-            cols: 120,
-            rows: 30,
-            clients: 2,
-            exited: Some(exit_code),
-            command: "pwsh.exe -NoLogo",
-            ids: Ids {
-                server_pid: 4120,
-                session: 3,
-                window: 5,
-                pane: 8,
-            },
+        let window = |id: u32, index: u32, name: &str, current: bool| WindowFacts {
+            id,
+            index,
+            name: name.to_string(),
+            current,
+            last: !current,
+            panes: vec![PaneFacts {
+                id: id + 3,
+                cols: 120,
+                rows: 30,
+                exited: Some(exit_code),
+                command: "pwsh.exe -NoLogo".to_string(),
+                active: true,
+            }],
         };
-        let variables = variables(&facts);
-        let expanded = |format: &str| crate::format::expand(format, &variables);
+        let tree = Tree {
+            server_pid: 4120,
+            session: 3,
+            clients: 2,
+            windows: vec![window(4, 0, "logs", false), window(5, 2, "pwsh", true)],
+        };
+        let current = Place::at("build".to_string(), tree, 1, 0);
+        let variables_of =
+            |place: &Place, format: &str| crate::format::expand(format, &variables(place));
+        let expanded = |format: &str| variables_of(&current, format);
 
-        assert_eq!(expanded("#S:#I.#P #D #{session_id}"), "build:0.0 %8 $3");
+        assert_eq!(expanded("#S:#I.#P #D #{session_id}"), "build:2.0 %8 $3");
+        assert_eq!(expanded("#{session_windows} #{pid}"), "2 4120");
         assert_eq!(
             expanded(LIST_WINDOWS_FORMAT),
-            "0: pwsh* (1 panes) [120x30] @5 (active)"
+            "2: pwsh* (1 panes) [120x30] @5 (active)"
+        );
+        assert_eq!(
+            variables_of(&current.at_window(0), LIST_WINDOWS_FORMAT),
+            "0: logs- (1 panes) [120x30] @4"
         );
         assert_eq!(
             expanded(LIST_PANES_FORMAT),

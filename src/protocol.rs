@@ -36,6 +36,12 @@ mod tag {
     pub const NEW_SESSION: u8 = 0x0c;
     pub const KILL_SERVER: u8 = 0x0d;
     pub const ADOPT_SESSION: u8 = 0x0e;
+    pub const PANE: u8 = 0x0f;
+    pub const TREE: u8 = 0x10;
+    pub const NEW_WINDOW: u8 = 0x11;
+    pub const SELECT_WINDOW: u8 = 0x12;
+    pub const KILL_WINDOW: u8 = 0x13;
+    pub const RENAME_WINDOW: u8 = 0x14;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -55,6 +61,8 @@ mod tag {
     /// V2 plus the ids of the session, its window and its pane.
     pub const INFO_REPLY_V3: u8 = 0x8c;
     pub const ADOPTED: u8 = 0x8d;
+    pub const TREE_REPLY: u8 = 0x8e;
+    pub const OPENED: u8 = 0x8f;
 }
 
 /// A message sent from an attaching client to the session server.
@@ -103,6 +111,184 @@ pub enum ClientMsg {
     /// Asks the server to host a console that Windows handed to the sender.
     /// Sent on the server's own pipe; answered with `Adopted` or `Error`.
     AdoptSession(Adoption),
+    /// What follows on this connection is for the pane with this id, not for
+    /// the one the session shows.
+    Pane(u32),
+    /// Request the session's windows and their panes.
+    Tree,
+    /// Asks a session for another window; answered with `Opened` or `Error`.
+    NewWindow(NewWindow),
+    /// Makes the window with this id the session's current one.
+    SelectWindow(u32),
+    /// Ends the window with this id, and its program.
+    KillWindow(u32),
+    /// Names the window with this id.
+    RenameWindow { window: u32, name: String },
+}
+
+/// What a session needs to open another window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewWindow {
+    /// Empty for a window named after its program.
+    pub name: String,
+    /// The index to give it; the lowest free one when `None`.
+    pub index: Option<u32>,
+    /// Make it the current window.
+    pub select: bool,
+    /// Empty for the directory the session was started in.
+    pub directory: String,
+    /// The program and its arguments; empty for the default shell.
+    pub command: Vec<String>,
+}
+
+impl NewWindow {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![u8::from(self.select), u8::from(self.index.is_some())];
+        out.extend_from_slice(&self.index.unwrap_or(0).to_le_bytes());
+        put_text(&mut out, &self.name);
+        put_text(&mut out, &self.directory);
+        put_words(&mut out, &self.command);
+        out
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<NewWindow> {
+        let mut fields = Fields(payload);
+        let select = fields.flag()?;
+        let indexed = fields.flag()?;
+        let index = fields.u32()?;
+        Ok(NewWindow {
+            select,
+            index: indexed.then_some(index),
+            name: fields.text()?,
+            directory: fields.text()?,
+            command: fields.words()?,
+        })
+    }
+}
+
+/// A session's windows and their panes, as tmux's targets and formats see
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tree {
+    pub server_pid: u32,
+    /// The session's id.
+    pub session: u32,
+    /// Attached clients.
+    pub clients: u32,
+    /// In index order.
+    pub windows: Vec<WindowFacts>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowFacts {
+    pub id: u32,
+    pub index: u32,
+    pub name: String,
+    /// The window the session shows.
+    pub current: bool,
+    /// The window that was current before this one.
+    pub last: bool,
+    pub panes: Vec<PaneFacts>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneFacts {
+    pub id: u32,
+    pub cols: u16,
+    pub rows: u16,
+    /// The exit code of a program that ended in a pane that was kept.
+    pub exited: Option<i32>,
+    pub command: String,
+    /// The pane of its window that takes the keys.
+    pub active: bool,
+}
+
+impl Tree {
+    /// The tree of a session that is one window with one pane, which is all
+    /// a server from before windows can describe.
+    pub fn of_one_pane(ids: Ids, clients: u32, name: String, pane: PaneFacts) -> Tree {
+        Tree {
+            server_pid: ids.server_pid,
+            session: ids.session,
+            clients,
+            windows: vec![WindowFacts {
+                id: ids.window,
+                index: 0,
+                name,
+                current: true,
+                last: false,
+                panes: vec![pane],
+            }],
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for value in [
+            self.server_pid,
+            self.session,
+            self.clients,
+            self.windows.len() as u32,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for window in &self.windows {
+            out.extend_from_slice(&window.id.to_le_bytes());
+            out.extend_from_slice(&window.index.to_le_bytes());
+            out.push(u8::from(window.current));
+            out.push(u8::from(window.last));
+            put_text(&mut out, &window.name);
+            out.extend_from_slice(&(window.panes.len() as u32).to_le_bytes());
+            for pane in &window.panes {
+                out.extend_from_slice(&pane.id.to_le_bytes());
+                out.extend_from_slice(&pane.cols.to_le_bytes());
+                out.extend_from_slice(&pane.rows.to_le_bytes());
+                out.push(u8::from(pane.active));
+                out.push(u8::from(pane.exited.is_some()));
+                out.extend_from_slice(&pane.exited.unwrap_or(0).to_le_bytes());
+                put_text(&mut out, &pane.command);
+            }
+        }
+        out
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Tree> {
+        let mut fields = Fields(payload);
+        let mut tree = Tree {
+            server_pid: fields.u32()?,
+            session: fields.u32()?,
+            clients: fields.u32()?,
+            windows: Vec::new(),
+        };
+        for _ in 0..fields.u32()? {
+            let mut window = WindowFacts {
+                id: fields.u32()?,
+                index: fields.u32()?,
+                current: fields.flag()?,
+                last: fields.flag()?,
+                name: fields.text()?,
+                panes: Vec::new(),
+            };
+            for _ in 0..fields.u32()? {
+                let id = fields.u32()?;
+                let cols = fields.u16()?;
+                let rows = fields.u16()?;
+                let active = fields.flag()?;
+                let exited = fields.flag()?;
+                let code = fields.u32()? as i32;
+                window.panes.push(PaneFacts {
+                    id,
+                    cols,
+                    rows,
+                    exited: exited.then_some(code),
+                    command: fields.text()?,
+                    active,
+                });
+            }
+            tree.windows.push(window);
+        }
+        Ok(tree)
+    }
 }
 
 /// A console handed over by Windows, passed on to the server. Each handle is
@@ -256,6 +442,10 @@ pub enum ServerMsg {
     Done,
     /// Reply to [`ClientMsg::AdoptSession`]: the name the session was given.
     Adopted(String),
+    /// Reply to [`ClientMsg::Tree`].
+    Tree(Tree),
+    /// Reply to [`ClientMsg::NewWindow`]: the ids of the window and its pane.
+    Opened { window: u32, pane: u32 },
 }
 
 fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
@@ -302,6 +492,14 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
+/// A list of strings: how many, then each.
+fn put_words(out: &mut Vec<u8>, words: &[String]) {
+    out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+    for word in words {
+        put_text(out, word);
+    }
+}
+
 /// Reads fields off the front of a payload.
 struct Fields<'a>(&'a [u8]);
 
@@ -335,6 +533,15 @@ impl Fields<'_> {
     fn text(&mut self) -> io::Result<String> {
         let len = self.u32()? as usize;
         Ok(String::from_utf8_lossy(self.bytes(len)?).into_owned())
+    }
+
+    fn flag(&mut self) -> io::Result<bool> {
+        Ok(self.bytes(1)?[0] != 0)
+    }
+
+    fn words(&mut self) -> io::Result<Vec<String>> {
+        let count = self.u32()?;
+        (0..count).map(|_| self.text()).collect()
     }
 }
 
@@ -424,6 +631,16 @@ impl ClientMsg {
             ClientMsg::AdoptSession(adoption) => {
                 write_frame(w, tag::ADOPT_SESSION, &adoption.encode())
             }
+            ClientMsg::Pane(id) => write_frame(w, tag::PANE, &id.to_le_bytes()),
+            ClientMsg::Tree => write_frame(w, tag::TREE, &[]),
+            ClientMsg::NewWindow(request) => write_frame(w, tag::NEW_WINDOW, &request.encode()),
+            ClientMsg::SelectWindow(id) => write_frame(w, tag::SELECT_WINDOW, &id.to_le_bytes()),
+            ClientMsg::KillWindow(id) => write_frame(w, tag::KILL_WINDOW, &id.to_le_bytes()),
+            ClientMsg::RenameWindow { window, name } => {
+                let mut payload = window.to_le_bytes().to_vec();
+                put_text(&mut payload, name);
+                write_frame(w, tag::RENAME_WINDOW, &payload)
+            }
         }
     }
 
@@ -468,6 +685,18 @@ impl ClientMsg {
             tag::NEW_SESSION => NewSession::decode(&payload).map(ClientMsg::NewSession),
             tag::KILL_SERVER => Ok(ClientMsg::KillServer),
             tag::ADOPT_SESSION => Adoption::decode(&payload).map(ClientMsg::AdoptSession),
+            tag::PANE => Fields(&payload).u32().map(ClientMsg::Pane),
+            tag::TREE => Ok(ClientMsg::Tree),
+            tag::NEW_WINDOW => NewWindow::decode(&payload).map(ClientMsg::NewWindow),
+            tag::SELECT_WINDOW => Fields(&payload).u32().map(ClientMsg::SelectWindow),
+            tag::KILL_WINDOW => Fields(&payload).u32().map(ClientMsg::KillWindow),
+            tag::RENAME_WINDOW => {
+                let mut fields = Fields(&payload);
+                Ok(ClientMsg::RenameWindow {
+                    window: fields.u32()?,
+                    name: fields.text()?,
+                })
+            }
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -497,6 +726,12 @@ impl ServerMsg {
             }
             ServerMsg::Done => write_frame(w, tag::DONE, &[]),
             ServerMsg::Adopted(name) => write_frame(w, tag::ADOPTED, name.as_bytes()),
+            ServerMsg::Tree(tree) => write_frame(w, tag::TREE_REPLY, &tree.encode()),
+            ServerMsg::Opened { window, pane } => {
+                let mut payload = window.to_le_bytes().to_vec();
+                payload.extend_from_slice(&pane.to_le_bytes());
+                write_frame(w, tag::OPENED, &payload)
+            }
             ServerMsg::CaptureReply(text) => write_frame(w, tag::CAPTURE_REPLY, text.as_bytes()),
             ServerMsg::Detached => write_frame(w, tag::DETACHED, &[]),
             ServerMsg::Snapshot(snap) => write_frame(w, tag::SNAPSHOT_REPLY, &snap.encode()),
@@ -558,6 +793,14 @@ impl ServerMsg {
                 })
             }
             tag::DONE => Ok(ServerMsg::Done),
+            tag::TREE_REPLY => Tree::decode(&payload).map(ServerMsg::Tree),
+            tag::OPENED => {
+                let mut fields = Fields(&payload);
+                Ok(ServerMsg::Opened {
+                    window: fields.u32()?,
+                    pane: fields.u32()?,
+                })
+            }
             tag::ADOPTED => Ok(ServerMsg::Adopted(
                 String::from_utf8_lossy(&payload).into_owned(),
             )),
@@ -645,6 +888,65 @@ mod tests {
             server: 0x1b4,
             client: u64::MAX,
         }));
+        roundtrip_client(ClientMsg::Pane(7));
+        roundtrip_client(ClientMsg::Tree);
+        roundtrip_client(ClientMsg::NewWindow(NewWindow {
+            name: "logs".into(),
+            index: Some(3),
+            select: true,
+            directory: r"X:\source".into(),
+            command: vec!["cmd.exe".into(), "/k".into()],
+        }));
+        roundtrip_client(ClientMsg::NewWindow(NewWindow::default()));
+        roundtrip_client(ClientMsg::SelectWindow(4));
+        roundtrip_client(ClientMsg::KillWindow(4));
+        roundtrip_client(ClientMsg::RenameWindow {
+            window: 4,
+            name: "naïve".into(),
+        });
+    }
+
+    #[test]
+    fn a_tree_of_windows_and_panes_roundtrips() {
+        let exit_code = -3;
+        roundtrip_server(ServerMsg::Tree(Tree {
+            server_pid: 4120,
+            session: 2,
+            clients: 1,
+            windows: vec![
+                WindowFacts {
+                    id: 5,
+                    index: 0,
+                    name: "pwsh".into(),
+                    current: false,
+                    last: true,
+                    panes: vec![PaneFacts {
+                        id: 8,
+                        cols: 120,
+                        rows: 30,
+                        exited: Some(exit_code),
+                        command: "pwsh.exe -NoLogo".into(),
+                        active: true,
+                    }],
+                },
+                WindowFacts {
+                    id: 6,
+                    index: 3,
+                    name: "logs".into(),
+                    current: true,
+                    last: false,
+                    panes: vec![PaneFacts {
+                        id: 9,
+                        cols: 80,
+                        rows: 24,
+                        exited: None,
+                        command: "cmd.exe".into(),
+                        active: true,
+                    }],
+                },
+            ],
+        }));
+        roundtrip_server(ServerMsg::Opened { window: 6, pane: 9 });
     }
 
     #[test]

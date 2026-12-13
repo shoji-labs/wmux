@@ -12,10 +12,14 @@ Windows allows; a difference from tmux is a bug unless this file says why.
 
 Where it stands: one server process (`wmux server`, the `Hub` in
 `src/server.rs`) holds every ConPTY session and gives each session, window
-and pane its id; a session is still one window with one pane. tmux's command
-names, targets and formats work against that (`src/tmux.rs`, `src/target.rs`,
-`src/format.rs`), and `new-window` still asks the hosting terminal for a tab
-(`src/terminal_host.rs`). A default-terminal handoff reaches the server too:
+and pane its id. A session holds windows (`new-window`, `select-window`,
+`kill-window`, the prefix keys `c` `n` `p` `l` `0`-`9`); a window still holds
+one pane. An attached client is sent the raw output of the pane its session
+shows, and a repaint from that pane's model when another window is selected;
+nothing is drawn by wmux yet, which is why there are no splits and no status
+line. tmux's command names, targets and formats work against that
+(`src/tmux.rs`, `src/target.rs`, `src/format.rs`). A default-terminal handoff
+reaches the server too:
 the `com-server` process Windows starts duplicates the console's handles into
 the server, asks it to adopt them and exits; it hosts the program itself only
 when the server cannot be reached. `--legacy` sessions are in the server as
@@ -23,8 +27,7 @@ well: a process can be attached to one console only, so the `console-host`
 process inside each hidden console reads and drives it for the server, over a
 pipe (`src/legacy.rs`).
 
-Where it is going, in order: `split-window` and tmux's `new-window`, the
-panes drawn by ShojiTty
+Where it is going, in order: `split-window`, the panes drawn by ShojiTty
 (a NativeAOT library the server loads); the status line, options and
 `.tmux.conf`; copy mode.
 

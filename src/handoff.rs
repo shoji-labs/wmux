@@ -667,6 +667,7 @@ fn host_in_this_process(handoff: Handoff) -> Result<()> {
 
     server::run_foreign(
         listener,
+        &name,
         pty,
         HANDOFF_SIZE.0,
         HANDOFF_SIZE.1,

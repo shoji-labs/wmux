@@ -18,7 +18,7 @@ use crate::console;
 use crate::console::{console_size, RawMode};
 use crate::input::InputParser;
 use crate::pipe::PipeConn;
-use crate::protocol::{ClientMsg, ServerMsg};
+use crate::protocol::{ClientMsg, ServerMsg, Tree};
 use crate::session;
 
 /// Default prefix key: Ctrl-B (0x02), matching tmux.
@@ -91,6 +91,56 @@ pub struct DetachDetector {
     /// sequence turns out not to be a detach, so the session sees exactly what
     /// was typed and in the right order.
     held: Vec<u8>,
+    /// The window keys pressed after the prefix and not yet taken.
+    pressed: Vec<WindowKey>,
+}
+
+/// What a key pressed after the prefix asks of the session's windows, as
+/// tmux binds them: `c`, `n`, `p`, `l` and `0` to `9`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKey {
+    New,
+    Next,
+    Previous,
+    Last,
+    Index(u32),
+}
+
+impl WindowKey {
+    fn bound_to(key: u8) -> Option<WindowKey> {
+        match key {
+            b'c' => Some(WindowKey::New),
+            b'n' => Some(WindowKey::Next),
+            b'p' => Some(WindowKey::Previous),
+            b'l' => Some(WindowKey::Last),
+            b'0'..=b'9' => Some(WindowKey::Index(u32::from(key - b'0'))),
+            _ => None,
+        }
+    }
+
+    /// Does to `session` what the key asks.
+    fn press(self, session: &str) -> Result<()> {
+        let window = match self {
+            WindowKey::New => {
+                let request = crate::protocol::NewWindow {
+                    select: true,
+                    ..Default::default()
+                };
+                return new_window(session, request).map(|_| ());
+            }
+            WindowKey::Next => "+".to_string(),
+            WindowKey::Previous => "-".to_string(),
+            WindowKey::Last => "!".to_string(),
+            WindowKey::Index(index) => index.to_string(),
+        };
+        let place = crate::target::resolve(
+            &format!("={session}:{window}"),
+            crate::target::Kind::Window,
+            &Running,
+        )
+        .map_err(anyhow::Error::msg)?;
+        select_window(session, place.window().id)
+    }
 }
 
 impl DetachDetector {
@@ -100,7 +150,13 @@ impl DetachDetector {
             parser: InputParser::new(),
             armed: false,
             held: Vec::new(),
+            pressed: Vec::new(),
         }
+    }
+
+    /// The window keys pressed since this was last asked.
+    pub fn take_pressed(&mut self) -> Vec<WindowKey> {
+        std::mem::take(&mut self.pressed)
     }
 
     /// Consumes raw console input and returns the bytes to forward to the pty
@@ -135,6 +191,11 @@ impl DetachDetector {
                         // swallow the second.
                         self.armed = false;
                         out.append(&mut self.held);
+                    }
+                    Some(c) if WindowKey::bound_to(c).is_some() => {
+                        self.armed = false;
+                        self.held.clear();
+                        self.pressed.extend(WindowKey::bound_to(c));
                     }
                     Some(_) => {
                         self.armed = false;
@@ -176,7 +237,12 @@ pub fn attach(name: &str) -> Result<Outcome> {
     let detached = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
 
-    spawn_input_pump(conn.clone(), detached.clone(), finished.clone());
+    spawn_input_pump(
+        name.to_string(),
+        conn.clone(),
+        detached.clone(),
+        finished.clone(),
+    );
     spawn_resize_watcher(conn.clone(), finished.clone(), size);
 
     let outcome = pump_output(&conn, &detached);
@@ -210,6 +276,8 @@ fn pump_output(conn: &Arc<PipeConn>, detached: &Arc<AtomicBool>) -> Result<Outco
             | Ok(ServerMsg::ClientsReply(_))
             | Ok(ServerMsg::Done)
             | Ok(ServerMsg::Adopted(_))
+            | Ok(ServerMsg::Tree(_))
+            | Ok(ServerMsg::Opened { .. })
             | Ok(ServerMsg::Snapshot(_)) => {}
             // The session refused the attach, e.g. a legacy console session.
             Ok(ServerMsg::Error(msg)) => anyhow::bail!("{msg}"),
@@ -228,7 +296,12 @@ fn pump_output(conn: &Arc<PipeConn>, detached: &Arc<AtomicBool>) -> Result<Outco
 }
 
 /// Forwards keystrokes, watching for the detach sequence.
-fn spawn_input_pump(conn: Arc<PipeConn>, detached: Arc<AtomicBool>, finished: Arc<AtomicBool>) {
+fn spawn_input_pump(
+    session: String,
+    conn: Arc<PipeConn>,
+    detached: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let mut detector = DetachDetector::new(configured_prefix());
         let mut buf = [0u8; 1024];
@@ -268,6 +341,12 @@ fn spawn_input_pump(conn: Arc<PipeConn>, detached: Arc<AtomicBool>, finished: Ar
             }
             if !forward.is_empty() && ClientMsg::Input(forward).write_to(&mut &*conn).is_err() {
                 return;
+            }
+            for key in detector.take_pressed() {
+                // tmux says why on its status line; there is none yet.
+                if let Err(e) = key.press(&session) {
+                    crate::server::log(&format!("input: {key:?} did nothing: {e:#}"));
+                }
             }
             if detach {
                 detached.store(true, Ordering::SeqCst);
@@ -338,10 +417,152 @@ fn ask_server(request: ClientMsg) -> Result<ServerMsg> {
     ServerMsg::read_from(&mut &conn).context("the wmux server did not answer")
 }
 
-/// Opens a short-lived connection just to ask a session about itself.
-pub fn query_info(name: &str) -> Result<ServerMsg> {
-    let path = session::pipe_path(name)?;
-    let conn = PipeConn::connect(&path)?;
+/// The pane a request is for: a session, and one of its panes when that is
+/// not the one the session shows.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneRef<'a> {
+    pub session: &'a str,
+    pub pane: Option<u32>,
+}
+
+impl<'a> From<&'a str> for PaneRef<'a> {
+    fn from(session: &'a str) -> Self {
+        PaneRef {
+            session,
+            pane: None,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for PaneRef<'a> {
+    fn from(session: &'a String) -> Self {
+        PaneRef::from(session.as_str())
+    }
+}
+
+impl<'a> From<&'a crate::target::Place> for PaneRef<'a> {
+    fn from(place: &'a crate::target::Place) -> Self {
+        PaneRef {
+            session: &place.session,
+            pane: Some(place.pane().id),
+        }
+    }
+}
+
+impl PaneRef<'_> {
+    /// A connection to the session whose requests are for the pane.
+    fn connect(self) -> Result<PipeConn> {
+        let path = session::pipe_path(self.session)?;
+        let conn = PipeConn::connect(&path)
+            .with_context(|| format!("no session named {:?} is running", self.session))?;
+        if let Some(pane) = self.pane {
+            ClientMsg::Pane(pane).write_to(&mut &conn)?;
+        }
+        Ok(conn)
+    }
+}
+
+/// The running sessions, as a tmux target is resolved against them.
+pub struct Running;
+
+impl crate::target::Sessions for Running {
+    fn names(&self) -> Vec<String> {
+        session::list_sessions().unwrap_or_default()
+    }
+
+    fn current(&self) -> Option<String> {
+        let name = std::env::var(session::SESSION_ENV).ok()?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    fn current_pane(&self) -> Option<u32> {
+        let pane = std::env::var("TMUX_PANE").ok()?;
+        pane.trim().strip_prefix('%')?.parse().ok()
+    }
+
+    fn tree(&self, session: &str) -> Option<Tree> {
+        tree(session).ok()
+    }
+}
+
+/// One request made of a session, and its reply.
+fn ask_session(name: &str, request: ClientMsg) -> Result<ServerMsg> {
+    let conn = PaneRef::from(name).connect()?;
+    request.write_to(&mut &conn)?;
+    ServerMsg::read_from(&mut &conn).with_context(|| format!("session {name:?} did not answer"))
+}
+
+/// A reply that says only whether the request was carried out.
+fn done(reply: ServerMsg) -> Result<()> {
+    match reply {
+        ServerMsg::Done => Ok(()),
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// A session's windows and panes. A server from before windows does not
+/// know the request and hangs up; what it holds is one window with one pane.
+pub fn tree(name: &str) -> Result<Tree> {
+    if let Ok(ServerMsg::Tree(tree)) = ask_session(name, ClientMsg::Tree) {
+        return Ok(tree);
+    }
+    match query_info(name)? {
+        ServerMsg::InfoReply {
+            cols,
+            rows,
+            clients,
+            exited,
+            command,
+            ids,
+        } => Ok(Tree::of_one_pane(
+            ids,
+            clients,
+            crate::tmux::window_name(&command),
+            crate::protocol::PaneFacts {
+                id: ids.pane,
+                cols,
+                rows,
+                exited,
+                command,
+                active: true,
+            },
+        )),
+        other => anyhow::bail!("session {name:?} did not say what it holds: {other:?}"),
+    }
+}
+
+/// Opens a window in a session and returns its id and its pane's.
+pub fn new_window(name: &str, request: crate::protocol::NewWindow) -> Result<(u32, u32)> {
+    match ask_session(name, ClientMsg::NewWindow(request))? {
+        ServerMsg::Opened { window, pane } => Ok((window, pane)),
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply to new-window: {other:?}"),
+    }
+}
+
+/// Makes the window with this id its session's current one.
+pub fn select_window(name: &str, window: u32) -> Result<()> {
+    done(ask_session(name, ClientMsg::SelectWindow(window))?)
+}
+
+/// Ends the window with this id, and its program.
+pub fn kill_window(name: &str, window: u32) -> Result<()> {
+    done(ask_session(name, ClientMsg::KillWindow(window))?)
+}
+
+pub fn rename_window(name: &str, window: u32, new_name: &str) -> Result<()> {
+    let request = ClientMsg::RenameWindow {
+        window,
+        name: new_name.to_string(),
+    };
+    done(ask_session(name, request)?)
+}
+
+/// Opens a short-lived connection just to ask a pane about itself.
+pub fn query_info<'a>(to: impl Into<PaneRef<'a>>) -> Result<ServerMsg> {
+    let conn = to.into().connect()?;
     ClientMsg::Info.write_to(&mut &conn)?;
     ServerMsg::read_from(&mut &conn).context("session did not answer the info request")
 }
@@ -368,10 +589,8 @@ pub fn attached_pids(name: &str) -> Result<Vec<u32>> {
 /// server has actually consumed the bytes and written them to the pty. Without
 /// that handshake a caller that exits immediately could close the pipe before
 /// the input was read.
-pub fn send_keys(name: &str, keys: &str) -> Result<()> {
-    let path = session::pipe_path(name)?;
-    let conn = PipeConn::connect(&path)
-        .with_context(|| format!("no session named {name:?} is running"))?;
+pub fn send_keys<'a>(to: impl Into<PaneRef<'a>>, keys: &str) -> Result<()> {
+    let conn = to.into().connect()?;
     ClientMsg::Input(keys.as_bytes().to_vec()).write_to(&mut &conn)?;
     ClientMsg::Capture.write_to(&mut &conn)?;
     match ServerMsg::read_from(&mut &conn)? {
@@ -383,10 +602,8 @@ pub fn send_keys(name: &str, keys: &str) -> Result<()> {
 /// Sends named keypresses. Like [`send_keys`], returns only once the server
 /// has delivered them; for a legacy session that means the program has read
 /// each one, or a per-key timeout passed.
-pub fn send_key_events(name: &str, keys: &[crate::keys::Key]) -> Result<()> {
-    let path = session::pipe_path(name)?;
-    let conn = PipeConn::connect(&path)
-        .with_context(|| format!("no session named {name:?} is running"))?;
+pub fn send_key_events<'a>(to: impl Into<PaneRef<'a>>, keys: &[crate::keys::Key]) -> Result<()> {
+    let conn = to.into().connect()?;
     ClientMsg::Keys(keys.to_vec()).write_to(&mut &conn)?;
     ClientMsg::Capture.write_to(&mut &conn)?;
     match ServerMsg::read_from(&mut &conn)? {
@@ -396,10 +613,11 @@ pub fn send_key_events(name: &str, keys: &[crate::keys::Key]) -> Result<()> {
 }
 
 /// Reads the screen with attributes, plus up to `scrollback` rows of history.
-pub fn snapshot(name: &str, scrollback: u32) -> Result<crate::snapshot::Snapshot> {
-    let path = session::pipe_path(name)?;
-    let conn = PipeConn::connect(&path)
-        .with_context(|| format!("no session named {name:?} is running"))?;
+pub fn snapshot<'a>(
+    to: impl Into<PaneRef<'a>>,
+    scrollback: u32,
+) -> Result<crate::snapshot::Snapshot> {
+    let conn = to.into().connect()?;
     ClientMsg::Snapshot { scrollback }.write_to(&mut &conn)?;
     match ServerMsg::read_from(&mut &conn)? {
         ServerMsg::Snapshot(snap) => Ok(snap),
@@ -426,10 +644,8 @@ pub fn resize(name: &str, cols: u16, rows: u16) -> Result<(u16, u16)> {
 }
 
 /// Reads back the session's visible screen as plain text.
-pub fn capture(name: &str) -> Result<String> {
-    let path = session::pipe_path(name)?;
-    let conn = PipeConn::connect(&path)
-        .with_context(|| format!("no session named {name:?} is running"))?;
+pub fn capture<'a>(to: impl Into<PaneRef<'a>>) -> Result<String> {
+    let conn = to.into().connect()?;
     ClientMsg::Capture.write_to(&mut &conn)?;
     match ServerMsg::read_from(&mut &conn)? {
         ServerMsg::CaptureReply(text) => Ok(text),
@@ -442,11 +658,16 @@ pub fn capture(name: &str) -> Result<String> {
 /// Automation needs this: after sending a command there is no signal that the
 /// shell has finished with it, and sleeping a guessed interval is both slower
 /// and less reliable than waiting for the output to show up.
-pub fn capture_wait(name: &str, needle: &str, timeout: std::time::Duration) -> Result<String> {
+pub fn capture_wait<'a>(
+    to: impl Into<PaneRef<'a>>,
+    needle: &str,
+    timeout: std::time::Duration,
+) -> Result<String> {
+    let to = to.into();
     let deadline = std::time::Instant::now() + timeout;
     let mut last = String::new();
     while std::time::Instant::now() < deadline {
-        last = capture(name)?;
+        last = capture(to)?;
         if last.contains(needle) {
             return Ok(last);
         }
