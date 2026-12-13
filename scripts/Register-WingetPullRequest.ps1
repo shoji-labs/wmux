@@ -34,7 +34,7 @@ function Invoke-WingetGh {
 }
 
 function Get-SupersededPullRequest {
-    $open = Invoke-WingetGh pr list --repo $WingetRepository --author $ForkUser --state open --search "$Identifier in:title" --json url,title --limit 50 | ConvertFrom-Json
+    $open = Invoke-WingetGh pr list --repo $WingetRepository --author $ForkUser --state open --search "$Identifier in:title" --json 'url,title' --limit 50 | ConvertFrom-Json
     $own = [regex]::Escape($Identifier)
     $open | Where-Object { $_.title -match "(^|\s)$own(\s|$)" -and $_.url -ne $PullRequestUrl }
 }
