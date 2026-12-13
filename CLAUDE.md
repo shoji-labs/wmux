@@ -300,6 +300,12 @@ registers OpenConsole and the proxy that marshals the handoff interfaces in
 the packaged COM catalog, which unpackaged processes (inbox conhost, wmux)
 see, so wmux registers only its own class.
 
+**Only release builds answer to the released class** (`{01A200F4-…}`).
+`WMUX_RELEASE_BUILD`, set by the release workflow, selects it in `build.rs`;
+every other build (`cargo build`, tests) uses `{ED06AC38-…}`. A development
+build's `default-host enable`, or a `com-server` it runs, so never takes the
+installed release's console windows.
+
 **In `ITerminalHandoff3`, `in` and `out` are `[out]`.** The terminal creates
 the pipes and returns OpenConsole's ends; COM closes ours after duplicating
 them, so give up ownership. The other handles are `[in]` and COM closes them

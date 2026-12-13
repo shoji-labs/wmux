@@ -15,6 +15,14 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    // Only the release workflow sets this: it selects the released wmux's
+    // terminal class (`src/handoff.rs`).
+    println!("cargo:rustc-check-cfg=cfg(wmux_release)");
+    println!("cargo:rerun-if-env-changed=WMUX_RELEASE_BUILD");
+    if std::env::var_os("WMUX_RELEASE_BUILD").is_some() {
+        println!("cargo:rustc-cfg=wmux_release");
+    }
+
     // Only meaningful on Windows targets; the resource compiler does not exist
     // elsewhere.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
