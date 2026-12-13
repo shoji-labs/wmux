@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/shoji-labs/wmux/compare/v0.11.0...v0.12.0) (2026-12-13)
+
+
+### Features
+
+* give a session windows, as tmux does ([#39](https://github.com/shoji-labs/wmux/issues/39)) ([daac097](https://github.com/shoji-labs/wmux/commit/daac097219f1bfbdd6fe2303838f16e0e1d0c9d6))
+
 ## [0.11.0](https://github.com/shoji-labs/wmux/compare/v0.10.0...v0.11.0) (2026-12-12)
 
 
