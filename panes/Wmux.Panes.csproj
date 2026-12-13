@@ -25,7 +25,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="ShojiTty.Terminal" Version="0.5.0" />
+    <PackageReference Include="ShojiTty.Terminal" Version="0.6.2" />
   </ItemGroup>
 
   <!--
