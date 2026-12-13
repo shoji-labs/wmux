@@ -39,7 +39,7 @@ fn main() {
     );
     resource.set("OriginalFilename", "wmux.exe");
     resource.set("InternalName", "wmux");
-    resource.set("Comments", "https://github.com/HomeOps/wmux");
+    resource.set("Comments", "https://github.com/shoji-labs/wmux");
 
     // Declaring asInvoker states plainly that wmux never wants elevation, and
     // marks it long-path aware so deep session paths behave.
