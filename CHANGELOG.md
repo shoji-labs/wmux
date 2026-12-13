@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/shoji-labs/wmux/compare/v0.12.0...v0.13.0) (2026-12-13)
+
+
+### Features
+
+* split a window into panes, as tmux does ([#41](https://github.com/shoji-labs/wmux/issues/41)) ([177d1d1](https://github.com/shoji-labs/wmux/commit/177d1d14894cf9a21c9155e5cbb5811227f0502f))
+
 ## [0.12.0](https://github.com/shoji-labs/wmux/compare/v0.11.0...v0.12.0) (2026-12-13)
 
 
