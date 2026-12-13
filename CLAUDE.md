@@ -404,6 +404,26 @@ is silently ignored by release-please.
 `.github/workflows/release.yml` runs release-please, builds `x64` and `arm64`
 zips, attaches them to the GitHub release, and submits a winget manifest update.
 
+**A release is the latest only once winget has validated it:**
+
+1. release-please creates the release as a **draft** (`"draft": true` and
+   `"force-tag-creation": true` in `release-please-config.json`, so the tag
+   exists for the build). The build attaches the zips to the draft.
+2. The `winget` job publishes it as a **prerelease, not latest**, opens the
+   winget PR, and `scripts/Register-WingetPullRequest.ps1` puts the PR link at
+   the top of the notes (`<!-- winget: pending <url> -->` plus a readable line).
+   It also closes this package's older open winget PRs as superseded and marks
+   their releases so; one version waits on winget at a time.
+3. `.github/workflows/winget-status.yml` runs hourly and
+   `scripts/Sync-WingetPullRequest.ps1` follows each waiting PR: the
+   `Validation-Completed` label makes the release the latest (`validated`),
+   the merge records `published`, a close without merge records `closed`.
+
+It cannot wait as a true draft: winget validation downloads the zips from the
+release's tag URL, which is 404 for everyone while the release is a draft.
+Without `WINGET_TOKEN` the job publishes the draft as the latest directly.
+Run the status sync by hand with `gh workflow run winget-status.yml`.
+
 Publishing uses [WinGet Releaser](https://github.com/vedantmgoyal9/winget-releaser),
 the community-standard action that generates most winget-pkgs PRs. It handles
 forking, branching, the manifest edit, and the upstream PR.
