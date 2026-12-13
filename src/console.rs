@@ -135,6 +135,33 @@ impl Drop for RawMode {
     }
 }
 
+/// The terminal's alternate screen, held while a session is shown, as tmux
+/// does: the session is drawn there, and leaving it puts back the screen and
+/// cursor of the shell that attached, untouched by the session.
+pub struct AlternateScreen<W: std::io::Write> {
+    terminal: W,
+}
+
+impl<W: std::io::Write> AlternateScreen<W> {
+    /// DECSET 1049: save the cursor and switch to a cleared alternate screen.
+    pub const ENTER: &'static [u8] = b"\x1b[?1049h";
+    /// DECRST 1049: back to the main screen, cursor restored.
+    pub const LEAVE: &'static [u8] = b"\x1b[?1049l";
+
+    pub fn enter(mut terminal: W) -> std::io::Result<AlternateScreen<W>> {
+        terminal.write_all(Self::ENTER)?;
+        terminal.flush()?;
+        Ok(AlternateScreen { terminal })
+    }
+}
+
+impl<W: std::io::Write> Drop for AlternateScreen<W> {
+    fn drop(&mut self) {
+        let _ = self.terminal.write_all(Self::LEAVE);
+        let _ = self.terminal.flush();
+    }
+}
+
 /// Reads raw bytes from the console input handle.
 ///
 /// Deliberately **not** `std::io::stdin()`. Rust's Windows implementation reads
@@ -287,6 +314,30 @@ pub fn keep_std_handles_from_children() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Screen<'a> = AlternateScreen<&'a mut Vec<u8>>;
+
+    #[test]
+    fn a_shown_session_is_drawn_on_the_alternate_screen() {
+        let mut terminal = Vec::new();
+        let shown = Screen::enter(&mut terminal).expect("a Vec takes any write");
+        drop(shown);
+        assert!(terminal.starts_with(Screen::ENTER));
+    }
+
+    #[test]
+    fn leaving_a_session_puts_the_shells_screen_back() {
+        let session_output = b"drawn by the session";
+        let mut terminal = Vec::new();
+        {
+            let shown = Screen::enter(&mut terminal).expect("a Vec takes any write");
+            shown.terminal.extend_from_slice(session_output);
+        }
+        let mut expected = Screen::ENTER.to_vec();
+        expected.extend_from_slice(session_output);
+        expected.extend_from_slice(Screen::LEAVE);
+        assert_eq!(terminal, expected);
+    }
 
     #[test]
     fn zero_dimensions_are_clamped_to_one() {
