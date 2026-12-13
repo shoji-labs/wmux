@@ -31,8 +31,9 @@ const DETACHED_SIZE: console::Size = console::Size {
 struct Cli {
     /// Use the server of this name instead of the default one, as tmux's -L
     /// does. Sessions of one server are invisible to another. WMUX_SOCKET
-    /// sets it for every command.
-    #[arg(short = 'L', global = true, value_name = "SOCKET")]
+    /// sets it for every command. Goes before the command, as in tmux:
+    /// after it, -L is the command's own (`select-pane -L`).
+    #[arg(short = 'L', value_name = "SOCKET")]
     socket: Option<String>,
 
     #[command(subcommand)]
@@ -171,6 +172,103 @@ enum Command {
         target: Option<String>,
 
         name: String,
+    },
+
+    /// Divide a pane in two and start a program in the new part, the way
+    /// tmux's split-window does.
+    #[command(name = "split-window", alias = "splitw", disable_help_flag = true)]
+    SplitWindow {
+        /// Put the new pane beside the old one.
+        #[arg(short = 'h')]
+        horizontal: bool,
+
+        /// Put the new pane below the old one. The default.
+        #[arg(short = 'v')]
+        vertical: bool,
+
+        /// Put the new pane to the left of the old one, or above it.
+        #[arg(short = 'b')]
+        before: bool,
+
+        /// Do not make the new pane the active one.
+        #[arg(short = 'd')]
+        detached: bool,
+
+        /// Size of the new pane: columns or rows, or a percentage (30%) of
+        /// the pane that is divided.
+        #[arg(short = 'l')]
+        size: Option<String>,
+
+        /// Size of the new pane as a percentage. tmux's older spelling of -l.
+        #[arg(short = 'p')]
+        percentage: Option<u16>,
+
+        /// Directory the program starts in. Defaults to the current one.
+        #[arg(short = 'c', long = "start-directory")]
+        start_directory: Option<std::path::PathBuf>,
+
+        /// The pane to divide. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Print where the pane is.
+        #[arg(short = 'P')]
+        print: bool,
+
+        /// What -P prints, in tmux's format language.
+        #[arg(short = 'F')]
+        format: Option<String>,
+
+        #[arg(long, action = clap::ArgAction::Help)]
+        help: Option<bool>,
+
+        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe.
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+
+    /// Make a pane the active one of its window.
+    #[command(name = "select-pane", alias = "selectp")]
+    SelectPane {
+        /// The pane to the left of the target.
+        #[arg(short = 'L')]
+        left: bool,
+
+        /// The pane to the right of the target.
+        #[arg(short = 'R')]
+        right: bool,
+
+        /// The pane above the target.
+        #[arg(short = 'U')]
+        up: bool,
+
+        /// The pane below the target.
+        #[arg(short = 'D')]
+        down: bool,
+
+        /// The pane that was active before.
+        #[arg(short = 'l')]
+        last: bool,
+
+        /// Pane. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+    },
+
+    /// Make active the pane that was active before.
+    #[command(name = "last-pane", alias = "lastp")]
+    LastPane {
+        /// Window. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+    },
+
+    /// End a pane and its program. A window ends with its last pane.
+    #[command(name = "kill-pane", alias = "killp")]
+    KillPane {
+        /// Pane. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
     },
 
     /// List running sessions.
@@ -606,6 +704,59 @@ fn run() -> Result<()> {
             let place = place(target, target::Kind::Window)?;
             client::rename_window(&place.session, place.window().id, &name)
         }
+        Command::SplitWindow {
+            horizontal,
+            vertical: _,
+            before,
+            detached,
+            size,
+            percentage,
+            start_directory,
+            target,
+            print,
+            format,
+            help: _,
+            command,
+        } => cmd_split_window(SplitWindowArguments {
+            side_by_side: horizontal,
+            before,
+            detached,
+            size: pane_size(size.as_deref(), percentage)?,
+            start_directory,
+            target,
+            format: print.then(|| format.unwrap_or_else(|| tmux::NEW_WINDOW_FORMAT.to_string())),
+            command,
+        }),
+        Command::SelectPane {
+            left,
+            right,
+            up,
+            down,
+            last,
+            target,
+        } => {
+            use protocol::PaneStep;
+            let place = place(target, target::Kind::Pane)?;
+            let steps = [
+                (left, PaneStep::Left),
+                (right, PaneStep::Right),
+                (up, PaneStep::Up),
+                (down, PaneStep::Down),
+                (last, PaneStep::Last),
+            ];
+            match steps.iter().find(|(asked, _)| *asked) {
+                Some((_, step)) => client::step_pane(&place.session, place.pane().id, *step),
+                None => client::select_pane(&place.session, place.pane().id),
+            }
+        }
+        Command::LastPane { target } => {
+            let place = place(target, target::Kind::Window)?;
+            client::step_pane(&place.session, place.pane().id, protocol::PaneStep::Last)
+        }
+        Command::KillPane { target } => {
+            let place = place(target, target::Kind::Pane)?;
+            client::kill_pane(&place.session, place.pane().id)
+        }
         Command::HasSession { target } => place(Some(target), target::Kind::Session).map(|_| ()),
         Command::SendKeys {
             target,
@@ -943,6 +1094,62 @@ fn step_window(target: Option<String>, step: &str, none: &str) -> Result<()> {
         bail!("{none}");
     }
     client::select_window(&to.session, to.window().id)
+}
+
+struct SplitWindowArguments {
+    side_by_side: bool,
+    before: bool,
+    detached: bool,
+    size: Option<wmux::layout::Size>,
+    start_directory: Option<std::path::PathBuf>,
+    target: Option<String>,
+    /// What to print about the new pane, if anything.
+    format: Option<String>,
+    command: Vec<String>,
+}
+
+/// The size `split-window` was given for the new pane, by `-l` or `-p`.
+fn pane_size(size: Option<&str>, percentage: Option<u16>) -> Result<Option<wmux::layout::Size>> {
+    use wmux::layout::Size;
+    let number = |text: &str| {
+        text.parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("size is not a number: {text}"))
+    };
+    match (size, percentage) {
+        (Some(size), _) => match size.strip_suffix('%') {
+            Some(percent) => Ok(Some(Size::Percent(number(percent)?))),
+            None => Ok(Some(Size::Cells(number(size)?))),
+        },
+        (None, Some(percent)) => Ok(Some(Size::Percent(percent))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn cmd_split_window(arguments: SplitWindowArguments) -> Result<()> {
+    let target = place(arguments.target, target::Kind::Pane)?;
+    // tmux starts the program where the command was run, unless told.
+    let mut directory = std::env::current_dir().unwrap_or_default();
+    if let Some(named) = arguments.start_directory {
+        directory.push(named);
+    }
+    let (_, pane) = client::split_window(
+        &target.session,
+        protocol::SplitWindow {
+            pane: target.pane().id,
+            side_by_side: arguments.side_by_side,
+            before: arguments.before,
+            select: !arguments.detached,
+            size: arguments.size,
+            directory: directory.to_string_lossy().into_owned(),
+            command: program(arguments.command),
+        },
+    )?;
+    if let Some(format) = arguments.format {
+        let session = &target.session;
+        let opened = place(Some(format!("={session}:.%{pane}")), target::Kind::Pane)?;
+        print_formatted(&[opened], &format);
+    }
+    Ok(())
 }
 
 struct NewWindowArguments {

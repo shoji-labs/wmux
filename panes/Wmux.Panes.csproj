@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    wmux-panes.dll: what puts a pane's program inside its rectangle of the
+    attached terminal. The work is ShojiTty's ViewportProxy; this project
+    compiles it ahead of time into a native library with C exports, which the
+    wmux server loads (src/viewport.rs). build.rs publishes it.
+  -->
+  <PropertyGroup>
+    <AssemblyName>wmux-panes</AssemblyName>
+    <RootNamespace>Wmux.Panes</RootNamespace>
+    <OutputType>Library</OutputType>
+    <NativeLib>Shared</NativeLib>
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The compiler's warnings, not NuGet's: an advisory against the SDK's own
+         compiler package is news, not a build failure. -->
+    <MSBuildTreatWarningsAsErrors>false</MSBuildTreatWarningsAsErrors>
+    <WarningsAsErrors>$(WarningsAsErrors);nullable;CS</WarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ShojiTty.Terminal" Version="0.5.0" />
+  </ItemGroup>
+
+</Project>

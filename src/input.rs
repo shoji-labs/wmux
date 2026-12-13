@@ -35,7 +35,46 @@ pub struct Key {
     pub raw: Vec<u8>,
 }
 
+/// A cursor key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 impl Key {
+    /// The cursor key this is a press of, if it is one: as a terminal sends
+    /// it (`ESC [ A`), or as a win32-input-mode key record.
+    pub fn arrow(&self) -> Option<Arrow> {
+        /// The virtual key codes of the cursor keys.
+        const VK_LEFT: u32 = 0x25;
+        const VK_UP: u32 = 0x26;
+        const VK_RIGHT: u32 = 0x27;
+        const VK_DOWN: u32 = 0x28;
+        match self.raw.as_slice() {
+            b"\x1b[A" => return Some(Arrow::Up),
+            b"\x1b[B" => return Some(Arrow::Down),
+            b"\x1b[C" => return Some(Arrow::Right),
+            b"\x1b[D" => return Some(Arrow::Left),
+            _ => {}
+        }
+        let body = self.raw.strip_prefix(b"\x1b[")?.strip_suffix(b"_")?;
+        let fields: Vec<u32> = String::from_utf8_lossy(body)
+            .split(';')
+            .map(|field| field.trim().parse().unwrap_or(0))
+            .collect();
+        let key_down = fields.get(3) == Some(&1);
+        match *fields.first().filter(|_| key_down)? {
+            VK_LEFT => Some(Arrow::Left),
+            VK_UP => Some(Arrow::Up),
+            VK_RIGHT => Some(Arrow::Right),
+            VK_DOWN => Some(Arrow::Down),
+            _ => None,
+        }
+    }
+
     fn plain(byte: u8) -> Key {
         Key {
             ch: Some(byte),
@@ -198,6 +237,20 @@ mod tests {
         let keys = parse(b"\x1b[17;29;0;1;40;1_");
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].ch, None);
+    }
+
+    #[test]
+    fn a_cursor_key_is_known_however_the_terminal_sends_it() {
+        // Up as a VT sequence, and Left as Windows Terminal's key record:
+        // VK_LEFT (37), scan 75, no character, key down.
+        assert_eq!(parse(b"\x1b[A")[0].arrow(), Some(Arrow::Up));
+        assert_eq!(
+            parse(b"\x1b[37;75;0;1;256;1_")[0].arrow(),
+            Some(Arrow::Left)
+        );
+        let released = parse(b"\x1b[37;75;0;0;256;1_");
+        assert_eq!(released[0].arrow(), None);
+        assert_eq!(parse(b"a")[0].arrow(), None);
     }
 
     #[test]

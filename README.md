@@ -33,16 +33,13 @@ The server holds no console, so when you close the window that started it, the
 `CTRL_CLOSE_EVENT` conhost sends to that console never reaches the server. That
 is the entire trick.
 
-## What it deliberately does not do
+## What it does not do yet
 
-No panes, no splits, no status bar, no copy mode, no config language.
+No status line, no copy mode, no `.tmux.conf`, and of tmux's pane commands
+only the ones listed below: no resizing a pane, no layouts, no zoom.
 
-Windows Terminal already does tabs, splits, search, and settings, and does them
-well. On Unix tmux grew those features because terminals of the era did not
-have them; that history is not a reason to reimplement them here. wmux does the
-one thing Windows actually lacks — a session that outlives its window — and
-leaves the rest to your terminal. Split a Windows Terminal pane and attach a
-different wmux session in each.
+wmux is to be tmux for Windows, so these are what comes next, not what is
+left out.
 
 ## Install
 
@@ -95,6 +92,9 @@ tmux bindings, so muscle memory carries over:
 | `Ctrl-B` `n` / `p` | Next / previous window |
 | `Ctrl-B` `l` | The window that was current before |
 | `Ctrl-B` `0`–`9` | The window with that index |
+| `Ctrl-B` `%` / `"` | Split the pane: a new one beside it / below it |
+| `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
+| `Ctrl-B` arrow | The pane in that direction |
 
 Or, without touching the keyboard at all:
 
@@ -159,6 +159,9 @@ tmux kill-session -t build
 | `next-window`, `previous-window`, `last-window` | step through the session's windows |
 | `kill-window [-t]` | ends a window; the session ends with its last |
 | `rename-window [-t] <name>` | names a window |
+| `split-window [-h] [-v] [-b] [-d] [-l] [-c] [-t] [-P] [-F]` | divides a pane in two |
+| `select-pane [-t] [-L] [-R] [-U] [-D] [-l]`, `last-pane` | makes a pane the active one |
+| `kill-pane [-t]` | ends a pane; the window ends with its last |
 
 A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
 tools decide they are inside tmux.
@@ -176,7 +179,9 @@ start of a name or a pattern (`bu*`) when only one session fits, and
 `session:window.pane`. A window is named by its index, its name, the start
 of its name or a pattern, its id, or a place: `^` and `$` for the first and
 last, `!` for the one that was current before, `+` and `-` for the next and
-previous. A window has one pane (index `0`) today. A part left out means the
+previous. A pane is named by its index, its id, or a place: `!` for the one
+that was active before, `+` and `-`, `{top-left}`, `{right}` and the like. A
+part left out means the
 current one, so `build:` is the current window of `build` and `:2` is window
 2 of the session the command runs in; a window that is not there is refused
 with tmux's own message, `can't find window: 7`. An id finds what it names
@@ -198,6 +203,15 @@ its own, and an attached terminal shows the current one. `new-window` opens
 one in the session the command runs in (or `-t`), at the lowest free index,
 and makes it current unless `-d` is given. A window goes when its program
 ends, and the session goes with its last window.
+
+**Panes** are tmux's: `split-window` divides a pane in two, side by side
+(`-h`) or one above the other, and starts a program in the new part; the
+sizes are the ones tmux gives them. An attached terminal shows every pane of
+the current window, with tmux's lines between them and the active pane's in
+green, and what is typed goes to the active pane. A pane goes when its
+program ends and leaves its space to the pane before it. The drawing is done
+by `wmux-panes.dll`, which ships beside `wmux.exe`; without it a window has
+one pane. A `--legacy` window cannot be split.
 
 ### Legacy console sessions
 
@@ -408,6 +422,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test                        # unit tests
 cargo test --test e2e             # spawns real servers, ConPTYs, and shells
 ```
+
+`cargo build` also builds `wmux-panes.dll` from `panes/`, which needs the
+.NET 10 SDK. Without it the build warns and wmux has one pane to a window.
 
 The end-to-end tests drive the wire protocol directly rather than going through
 `wmux attach`, because attaching needs a real console and CI does not have one.

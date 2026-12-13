@@ -70,12 +70,20 @@ jobs:
             machine: '0xAA64'
     env:
       EXE: target\${{ matrix.target }}\release\wmux.exe
+      # What draws panes; build.rs compiles it from panes/ and puts it here.
+      PANES: target\${{ matrix.target }}\release\wmux-panes.dll
+      # A release without it cannot split a window.
+      WMUX_REQUIRE_PANES: 1
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
 
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
@@ -85,11 +93,13 @@ jobs:
       - name: Verify architecture
         shell: pwsh
         run: |
-          $bytes = [IO.File]::ReadAllBytes($env:EXE)
-          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = '0x{0:X4}' -f [BitConverter]::ToUInt16($bytes, $pe + 4)
-          "Machine: $machine"
-          if ($machine -ne '${{ matrix.machine }}') { throw "expected ${{ matrix.machine }} for ${{ matrix.arch }}, got $machine" }
+          foreach ($file in $env:EXE, $env:PANES) {
+            $bytes = [IO.File]::ReadAllBytes($file)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = '0x{0:X4}' -f [BitConverter]::ToUInt16($bytes, $pe + 4)
+            "${file}: $machine"
+            if ($machine -ne '${{ matrix.machine }}') { throw "expected ${{ matrix.machine }} for ${{ matrix.arch }}, got $machine in $file" }
+          }
 
       # The zip has no installer to bring the VC++ runtime (.cargo/config.toml).
       - name: Verify the C runtime is linked in
@@ -121,7 +131,7 @@ jobs:
       # Signs the executable *before* it is zipped, so the signature travels
       # with the binary that users actually run. Signing the archive instead
       # would leave the extracted exe unsigned and still untrusted.
-      - name: Sign wmux.exe
+      - name: Sign wmux.exe and wmux-panes.dll
         if: steps.signing.outputs.ready == 'true'
         uses: Azure/artifact-signing-action@v2
         with:
@@ -132,7 +142,9 @@ jobs:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT_NAME }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE_NAME }}
-          files: ${{ github.workspace }}\${{ env.EXE }}
+          files: |
+            ${{ github.workspace }}\${{ env.EXE }}
+            ${{ github.workspace }}\${{ env.PANES }}
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -143,10 +155,13 @@ jobs:
         if: steps.signing.outputs.ready == 'true'
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature $env:EXE
-          "Status : $($sig.Status)"
-          "Signer : $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw "signature is $($sig.Status), refusing to publish" }
+          foreach ($file in $env:EXE, $env:PANES) {
+            $sig = Get-AuthenticodeSignature $file
+            "File   : $file"
+            "Status : $($sig.Status)"
+            "Signer : $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "signature of $file is $($sig.Status), refusing to publish" }
+          }
 
       - name: Package
         shell: pwsh
@@ -155,7 +170,7 @@ jobs:
           # The architecture in the name is what winget-releaser reads to
           # label each installer, so keep the x64 / arm64 suffixes.
           $zip = "wmux-$version-${{ matrix.arch }}.zip"
-          Compress-Archive -Path $env:EXE, 'README.md', 'LICENSE' -DestinationPath $zip
+          Compress-Archive -Path $env:EXE, $env:PANES, 'README.md', 'LICENSE' -DestinationPath $zip
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Attach to release

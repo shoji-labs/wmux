@@ -1444,3 +1444,274 @@ fn an_attached_client_is_shown_the_current_window_and_only_that() {
         "the old window is still shown: {shown}"
     );
 }
+
+/// Waits, as `wait_for_screen_text` does, with a terminal the caller keeps:
+/// what was drawn before stays on it.
+fn watch_until(
+    terminal: &mut vt100::Parser,
+    rx: &Receiver<ServerMsg>,
+    seen: impl Fn(&str) -> bool,
+    what: &str,
+) -> String {
+    let deadline = Instant::now() + SHELL_TIMEOUT;
+    loop {
+        let contents = terminal.screen().contents();
+        if seen(&contents) {
+            return contents;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw {what}; screen was:\n{contents}"
+        );
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(ServerMsg::Repaint(bytes)) | Ok(ServerMsg::Output(bytes)) => {
+                terminal.process(&bytes)
+            }
+            Ok(ServerMsg::Exited(code)) => panic!("session exited early with code {code}"),
+            Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("server closed the connection before {what}; screen was:\n{contents}")
+            }
+        }
+    }
+}
+
+/// Each pane of a session's current window, described by `format`.
+fn panes(server: &TestServer, name: &str, format: &str) -> Vec<String> {
+    let (listed, panes, error) = server.wmux(&["list-panes", "-t", name, "-F", format]);
+    assert!(listed, "list-panes failed: {error}");
+    panes.lines().map(str::to_string).collect()
+}
+
+const PANE_AND_PLACE: &str =
+    "#{pane_index} #{pane_id} #{pane_width}x#{pane_height} at #{pane_left},#{pane_top}";
+const PANE_AND_ACTIVE: &str = "#{pane_id}#{?pane_active,*,}";
+
+#[test]
+fn a_window_is_split_into_panes_that_are_selected_and_killed() {
+    let server = TestServer::named("panes");
+    // tmux's own default size, so the panes are the sizes tmux gives them.
+    let name = server.start("split", &["-x", "80", "-y", "24", "cmd.exe"]);
+    let first = server.describe(&name, "#{pane_id}");
+    assert_eq!(
+        server.describe(&name, "#{pane_width}x#{pane_height}"),
+        "80x24"
+    );
+
+    // Beside the first: tmux's halves of 80 columns and the line between.
+    let (split, second, error) = server.wmux(&[
+        "split-window",
+        "-h",
+        "-t",
+        &name,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "cmd.exe",
+    ]);
+    assert!(split, "split-window failed: {error}");
+    let second = second.trim().to_string();
+    assert_eq!(
+        panes(&server, &name, PANE_AND_PLACE),
+        [
+            format!("0 {first} 40x24 at 0,0"),
+            format!("1 {second} 39x24 at 41,0")
+        ]
+    );
+
+    // Below the second, which stays the active one.
+    let (split, third, error) = server.wmux(&[
+        "split-window",
+        "-v",
+        "-d",
+        "-t",
+        &second,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "cmd.exe",
+    ]);
+    assert!(split, "split-window failed: {error}");
+    let third = third.trim().to_string();
+    assert_eq!(
+        panes(&server, &name, PANE_AND_PLACE),
+        [
+            format!("0 {first} 40x24 at 0,0"),
+            format!("1 {second} 39x12 at 41,0"),
+            format!("2 {third} 39x11 at 41,13")
+        ]
+    );
+    let active = || panes(&server, &name, PANE_AND_ACTIVE);
+    let marked = |pane: &String| format!("{pane}*");
+    assert_eq!(active(), [first.clone(), marked(&second), third.clone()]);
+
+    // By direction, by index, and back to the one before.
+    assert!(server.wmux(&["select-pane", "-L", "-t", &name]).0);
+    assert_eq!(active(), [marked(&first), second.clone(), third.clone()]);
+    assert!(server.wmux(&["select-pane", "-t", &format!("{name}:.2")]).0);
+    assert_eq!(active(), [first.clone(), second.clone(), marked(&third)]);
+    assert!(server.wmux(&["last-pane", "-t", &name]).0);
+    assert_eq!(active(), [marked(&first), second.clone(), third.clone()]);
+    // Of the two panes to the right, the one that was active last.
+    assert!(server.wmux(&["select-pane", "-R", "-t", &name]).0);
+    assert_eq!(active(), [first.clone(), second.clone(), marked(&third)]);
+
+    // Each pane is a program of its own, told which pane it is.
+    assert!(
+        server
+            .wmux(&["send-keys", "-t", &third, "echo PANE=%TMUX_PANE%", "Enter"])
+            .0
+    );
+    let expected = format!("PANE={third}");
+    let screen_of = |pane: &str| server.wmux(&["capture-pane", "-p", "-t", pane]).1;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !screen_of(&third).contains(&expected) {
+        assert!(Instant::now() < deadline, "the keys never reached {third}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!screen_of(&first).contains(&expected));
+    assert!(!screen_of(&second).contains(&expected));
+
+    // A killed pane leaves its space to the one before it.
+    assert!(server.wmux(&["kill-pane", "-t", &third]).0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while panes(&server, &name, PANE_AND_PLACE).len() != 2 {
+        assert!(Instant::now() < deadline, "the pane never went away");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        panes(&server, &name, PANE_AND_PLACE),
+        [
+            format!("0 {first} 40x24 at 0,0"),
+            format!("1 {second} 39x24 at 41,0")
+        ]
+    );
+
+    // So does one whose program ends; the window is the last pane's again.
+    assert!(
+        server
+            .wmux(&["send-keys", "-t", &second, "exit", "Enter"])
+            .0
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while panes(&server, &name, PANE_AND_PLACE).len() != 1 {
+        assert!(Instant::now() < deadline, "the pane never went away");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        panes(&server, &name, PANE_AND_PLACE),
+        [format!("0 {first} 80x24 at 0,0")]
+    );
+    let (stepped, _, error) = server.wmux(&["last-pane", "-t", &name]);
+    assert!(!stepped);
+    assert!(error.contains("no last pane"), "unexpected error: {error}");
+
+    // A window ends with its last pane, and the session with its window.
+    assert!(server.wmux(&["kill-pane", "-t", &first]).0);
+    server.wait_until_gone(&name);
+}
+
+#[test]
+fn an_attached_client_is_shown_every_pane_in_its_place() {
+    const BORDER: char = '│';
+    /// Where tmux puts the second of two panes side by side in 80 columns.
+    const RIGHT_PANE_LEFT: usize = 41;
+    let session = start_session_with("beside", &[], &IDLE_PROGRAM);
+    let name = session.name.as_str();
+    let left_marker = format!("LEFT-{}", std::process::id());
+    let right_marker = format!("RIGHT-{}", std::process::id());
+    let alone_marker = format!("ALONE-{}", std::process::id());
+    // The column a line of the screen has `text` at, counted in characters.
+    let column_of = |screen: &str, text: &str| {
+        let line = screen
+            .lines()
+            .find(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("{text} is not on screen:\n{screen}"));
+        line.chars()
+            .count()
+            .saturating_sub(line[line.find(text).unwrap()..].chars().count())
+    };
+
+    let conn = connect(name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = vt100::Parser::new(ROWS, COLS, 0);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+
+    // The new pane's program draws to the right of the line, the first
+    // pane's to the left of it.
+    let echo = format!("echo {right_marker}");
+    let (split, _, error) =
+        wmux_command(&["split-window", "-h", "-t", name, "cmd.exe", "/k", &echo]);
+    assert!(split, "split-window failed: {error}");
+    let screen = watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(&right_marker) && screen.contains(BORDER),
+        "the new pane",
+    );
+    assert!(
+        column_of(&screen, &right_marker) >= RIGHT_PANE_LEFT,
+        "{screen}"
+    );
+
+    let first = format!("{name}:.0");
+    let typed = format!("echo {left_marker}");
+    assert!(wmux_command(&["send-keys", "-t", &first, &typed, "Enter"]).0);
+    let screen = watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.matches(&left_marker).count() == 2,
+        "the first pane's output",
+    );
+    assert!(
+        column_of(&screen, &left_marker) < RIGHT_PANE_LEFT - 1,
+        "{screen}"
+    );
+    assert!(screen.contains(&right_marker), "{screen}");
+
+    // What is typed goes to the active pane: the new one.
+    ClientMsg::Input(b"echo TYPED-HERE\r".to_vec())
+        .write_to(&mut &*conn)
+        .expect("send input");
+    let screen = watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.matches("TYPED-HERE").count() == 2,
+        "what was typed",
+    );
+    assert!(
+        column_of(&screen, "TYPED-HERE") >= RIGHT_PANE_LEFT,
+        "{screen}"
+    );
+
+    // With the other pane gone the first has the terminal to itself.
+    assert!(wmux_command(&["kill-pane", "-t", &format!("{name}:.1")]).0);
+    let typed = format!("echo {alone_marker}");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(BORDER),
+        "the line to go",
+    );
+    assert!(wmux_command(&["send-keys", "-t", name, &typed, "Enter"]).0);
+    let screen = watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.matches(&alone_marker).count() == 2,
+        "the pane alone",
+    );
+    assert!(!screen.contains(BORDER), "{screen}");
+    assert!(screen.contains(&left_marker), "{screen}");
+}

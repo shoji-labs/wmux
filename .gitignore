@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 *.pdb
+# dotnet's, when panes/ is built by hand; build.rs keeps its own under target/.
+/panes/bin
+/panes/obj
