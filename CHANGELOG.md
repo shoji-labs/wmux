@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.3](https://github.com/shoji-labs/wmux/compare/v0.13.2...v0.13.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **ci:** close superseded winget pull requests instead of failing the release ([#50](https://github.com/shoji-labs/wmux/issues/50)) ([77db3cb](https://github.com/shoji-labs/wmux/commit/77db3cbe24b0ceb5526ee81e12dbf2eb07093616))
+* keep development builds from taking over the installed wmux's console windows ([#51](https://github.com/shoji-labs/wmux/issues/51)) ([b746b29](https://github.com/shoji-labs/wmux/commit/b746b29232687d0d3ab447f0ad1a9ff59103c565))
+
 ## [0.13.2](https://github.com/shoji-labs/wmux/compare/v0.13.1...v0.13.2) (2026-12-13)
 
 
