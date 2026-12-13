@@ -91,6 +91,10 @@ tmux bindings, so muscle memory carries over:
 |---|---|
 | `Ctrl-B` `d` | Detach |
 | `Ctrl-B` `Ctrl-B` | Send a literal Ctrl-B to the session |
+| `Ctrl-B` `c` | Open a new window |
+| `Ctrl-B` `n` / `p` | Next / previous window |
+| `Ctrl-B` `l` | The window that was current before |
+| `Ctrl-B` `0`–`9` | The window with that index |
 
 Or, without touching the keyboard at all:
 
@@ -139,8 +143,8 @@ tmux kill-session -t build
 |---|---|
 | `new-session` | `new` (also takes `-c <directory>`) |
 | `list-sessions [-F]` | `ls` |
-| `list-windows [-t] [-a] [-F]` | the session's window |
-| `list-panes [-t] [-a] [-s] [-F]` | the window's pane |
+| `list-windows [-t] [-a] [-F]` | the session's windows |
+| `list-panes [-t] [-a] [-s] [-F]` | the window's panes |
 | `attach-session -t` | `attach` |
 | `kill-session -t` | `kill` |
 | `kill-server` | ends every session and the server |
@@ -150,7 +154,11 @@ tmux kill-session -t build
 | `send-keys -t [-l]` | key names are pressed, anything else is typed |
 | `capture-pane -p -t [-e] [-S]` | `capture` |
 | `display-message -p [-t] <format>` | prints the format, expanded |
-| `new-window [-n] [-d]` | a new session, opened beside the current one |
+| `new-window [-t] [-n] [-d] [-c] [-P] [-F]` | another window in the session |
+| `select-window -t` | makes a window the current one |
+| `next-window`, `previous-window`, `last-window` | step through the session's windows |
+| `kill-window [-t]` | ends a window; the session ends with its last |
+| `rename-window [-t] <name>` | names a window |
 
 A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
 tools decide they are inside tmux.
@@ -165,10 +173,14 @@ are sessions of the same server, and so are `--legacy` sessions.
 
 **Targets** (`-t`) are tmux's: `build`, `=build` for exactly that name, the
 start of a name or a pattern (`bu*`) when only one session fits, and
-`session:window.pane`. A session is one window (index `0`) with one pane
-(index `0`) today, so `build:0.0` is the session `build`, and `build:1` is
-refused with tmux's own message, `can't find window: 1`. An id finds its
-session from anywhere: `-t %3` is the session that holds pane `%3`.
+`session:window.pane`. A window is named by its index, its name, the start
+of its name or a pattern, its id, or a place: `^` and `$` for the first and
+last, `!` for the one that was current before, `+` and `-` for the next and
+previous. A window has one pane (index `0`) today. A part left out means the
+current one, so `build:` is the current window of `build` and `:2` is window
+2 of the session the command runs in; a window that is not there is refused
+with tmux's own message, `can't find window: 7`. An id finds what it names
+from anywhere: `-t %3` is the pane `%3`, whatever session holds it.
 
 **Formats** are tmux's too: variables (`#{session_name}`, `#{window_name}`,
 `#{pane_id}`, `#{pane_width}`, `#{pane_dead}` and their short forms `#S`,
@@ -181,9 +193,11 @@ tmux display-message -p -t build '#{pane_id} #{pane_width}x#{pane_height}'
 tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} #{pane_id}'
 ```
 
-`new-window` creates a session and opens it in a new tab of the Windows
-Terminal showing the current session, or in a new console window when there
-is no Windows Terminal to ask. wmux still draws no windows of its own.
+**Windows** are tmux's: a session holds several, each running a program of
+its own, and an attached terminal shows the current one. `new-window` opens
+one in the session the command runs in (or `-t`), at the lowest free index,
+and makes it current unless `-d` is given. A window goes when its program
+ends, and the session goes with its last window.
 
 ### Legacy console sessions
 

@@ -6,6 +6,7 @@
 //! is pointed at, and that is set for the whole process.
 
 use std::os::windows::io::OwnedHandle;
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,10 @@ impl Drop for ServerProcess {
         let _ = self.0.wait();
     }
 }
+
+/// Keeps a stand-in program from getting a console of its own, which Windows
+/// would hand to whatever the default terminal is on the machine.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn pipe() -> (OwnedHandle, OwnedHandle) {
     wmux::handoff::anonymous_pipe().expect("create a pipe")
@@ -77,7 +82,8 @@ fn a_handed_off_console_becomes_a_session_of_the_server() {
         .args(["/d", "/c", &format!("echo {marker}& exit {exit_code}")])
         .stdin(Stdio::from(their_input))
         .stdout(Stdio::from(their_output))
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
     let child = program.spawn().expect("start the program");
     // The program holds the only other ends of its pipes from here on.
     drop(program);
@@ -85,6 +91,7 @@ fn a_handed_off_console_becomes_a_session_of_the_server() {
         .args(["/d", "/c", "exit 0"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .expect("start a process to stand in for the console host");
 

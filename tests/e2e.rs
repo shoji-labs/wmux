@@ -129,6 +129,8 @@ fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duratio
             | Ok(ServerMsg::ClientsReply(_))
             | Ok(ServerMsg::Done)
             | Ok(ServerMsg::Adopted(_))
+            | Ok(ServerMsg::Tree(_))
+            | Ok(ServerMsg::Opened { .. })
             | Ok(ServerMsg::Detached) => {}
             Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
             Err(RecvTimeoutError::Timeout) => {}
@@ -1238,4 +1240,207 @@ fn a_legacy_session_lives_in_the_server_with_ids_of_its_own() {
     assert!(server.wmux(&["kill-session", "-t", &name]).0);
     server.wait_until_gone(&name);
     assert!(server.has_session(&filler));
+}
+
+/// What `format` expands to for each window of a session.
+fn windows(server: &TestServer, name: &str, format: &str) -> Vec<String> {
+    let (listed, windows, error) = server.wmux(&["list-windows", "-t", name, "-F", format]);
+    assert!(listed, "could not list the windows of {name}: {error}");
+    windows.lines().map(str::to_string).collect()
+}
+
+const WINDOW_AND_FLAGS: &str = "#{window_index}:#{window_name}#{window_flags}";
+
+#[test]
+fn a_session_holds_windows_that_are_opened_selected_renamed_and_killed() {
+    let server = TestServer::named("windows");
+    let name = server.start("many", &IDLE_PROGRAM);
+    let at = |window: &str| format!("{name}:{window}");
+    let flags = || windows(&server, &name, WINDOW_AND_FLAGS);
+
+    let (opened, place, error) =
+        server.wmux(&["new-window", "-t", &name, "-n", "logs", "-P", "cmd.exe"]);
+    assert!(opened, "new-window failed: {error}");
+    assert_eq!(place, at("1.0"));
+    assert_eq!(flags(), ["0:cmd-", "1:logs*"]);
+
+    // A window opened with -d at an index of its own leaves the current one.
+    let (_, id, _) = server.wmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        &at("5"),
+        "-P",
+        "-F",
+        "#{window_id}",
+        "cmd.exe",
+    ]);
+    assert_eq!(id, "@2");
+    assert_eq!(flags(), ["0:cmd-", "1:logs*", "5:cmd"]);
+    let (opened, _, error) = server.wmux(&["new-window", "-t", &at("5"), "cmd.exe"]);
+    assert!(!opened);
+    assert!(
+        error.contains("create window failed: index 5 in use"),
+        "unexpected error: {error}"
+    );
+
+    assert!(server.wmux(&["select-window", "-t", &at("0")]).0);
+    assert_eq!(flags(), ["0:cmd*", "1:logs-", "5:cmd"]);
+    assert!(server.wmux(&["last-window", "-t", &name]).0);
+    assert_eq!(flags(), ["0:cmd-", "1:logs*", "5:cmd"]);
+    assert!(server.wmux(&["next-window", "-t", &name]).0);
+    assert!(server.wmux(&["next-window", "-t", &name]).0);
+    assert_eq!(flags(), ["0:cmd*", "1:logs", "5:cmd-"]);
+    assert!(server.wmux(&["previous-window", "-t", &name]).0);
+    assert!(server.wmux(&["rename-window", "-t", &at("5"), "editor"]).0);
+    assert_eq!(flags(), ["0:cmd-", "1:logs", "5:editor*"]);
+
+    // Keys and captures reach the window that is named, shown or not.
+    let marker = format!("ONLY-IN-LOGS-{}", std::process::id());
+    let typed = format!("echo {marker}");
+    assert!(
+        server
+            .wmux(&["send-keys", "-t", &at("logs"), &typed, "Enter"])
+            .0
+    );
+    let screen_of = |window: &str| server.wmux(&["capture-pane", "-p", "-t", &at(window)]).1;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !screen_of("logs").contains(&marker) {
+        assert!(Instant::now() < deadline, "the keys never reached logs");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!screen_of("0").contains(&marker));
+    assert!(!screen_of("editor").contains(&marker));
+
+    // The current window goes: the one before it becomes current.
+    assert!(server.wmux(&["kill-window", "-t", &at("editor")]).0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while flags().len() != 2 {
+        assert!(Instant::now() < deadline, "the window never went away");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(flags(), ["0:cmd*", "1:logs"]);
+    let (stepped, _, error) = server.wmux(&["last-window", "-t", &name]);
+    assert!(!stepped);
+    assert!(
+        error.contains("no last window"),
+        "unexpected error: {error}"
+    );
+
+    // A session ends with its last window.
+    assert!(server.wmux(&["kill-window", "-t", &at("0")]).0);
+    assert!(server.wmux(&["kill-window", "-t", &at("logs")]).0);
+    server.wait_until_gone(&name);
+}
+
+#[test]
+fn a_window_has_a_pane_of_its_own_and_goes_when_its_program_ends() {
+    let server = TestServer::named("window-life");
+    let name = server.start("life", &IDLE_PROGRAM);
+    let directory = std::env::temp_dir();
+    let directory = directory.to_string_lossy();
+    let directory = directory.trim_end_matches('\\');
+
+    let (opened, _, error) = server.wmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        &name,
+        "-n",
+        "told",
+        "-c",
+        directory,
+        "cmd.exe",
+    ]);
+    assert!(opened, "new-window failed: {error}");
+    let told = format!("{name}:told");
+    let pane = server.describe(&told, "#{pane_id}");
+    assert_ne!(pane, server.describe(&format!("{name}:0"), "#{pane_id}"));
+
+    assert!(
+        server
+            .wmux(&[
+                "send-keys",
+                "-t",
+                &told,
+                "echo PANE=%TMUX_PANE% & cd",
+                "Enter"
+            ])
+            .0
+    );
+    let expected = format!("PANE={pane}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let screen = loop {
+        let screen = server.wmux(&["capture-pane", "-p", "-t", &told]).1;
+        if screen.contains(&expected) {
+            break screen;
+        }
+        assert!(Instant::now() < deadline, "never saw {expected}: {screen}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        screen.to_lowercase().contains(&directory.to_lowercase()),
+        "not started in {directory}: {screen}"
+    );
+
+    // A program that ends takes its window, and only its window.
+    assert!(server.wmux(&["send-keys", "-t", &told, "exit", "Enter"]).0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while server.describe(&name, "#{session_windows}") != "1" {
+        assert!(Instant::now() < deadline, "the window never went away");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(server.has_session(&name));
+}
+
+#[test]
+fn an_attached_client_is_shown_the_current_window_and_only_that() {
+    let session = start_session_with("follow", &[], &IDLE_PROGRAM);
+    let name = session.name.as_str();
+    let first_marker = format!("FIRST-{}", std::process::id());
+    let second_marker = format!("SECOND-{}", std::process::id());
+
+    let conn = connect(name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    wait_for_screen_text(&rx, ">", SHELL_TIMEOUT);
+
+    // A new window takes the client with it.
+    let echo = format!("echo {second_marker}");
+    let (opened, _, error) = wmux_command(&["new-window", "-t", name, "cmd.exe", "/k", &echo]);
+    assert!(opened, "new-window failed: {error}");
+    wait_for_screen_text(&rx, &second_marker, SHELL_TIMEOUT);
+
+    // What the hidden window prints stays out of the client's terminal.
+    let first = format!("{name}:0");
+    let typed = format!("echo {first_marker}");
+    assert!(wmux_command(&["send-keys", "-t", &first, &typed, "Enter"]).0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !wmux_command(&["capture-pane", "-p", "-t", &first])
+        .1
+        .contains(&first_marker)
+    {
+        assert!(Instant::now() < deadline, "the keys never reached {first}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut hidden = vt100::Parser::new(ROWS, COLS, 0);
+    while let Ok(message) = rx.recv_timeout(Duration::from_millis(500)) {
+        if let ServerMsg::Repaint(bytes) | ServerMsg::Output(bytes) = message {
+            hidden.process(&bytes);
+        }
+    }
+    assert!(!hidden.screen().contents().contains(&first_marker));
+
+    // Selecting it repaints the client with its screen.
+    assert!(wmux_command(&["select-window", "-t", &first]).0);
+    let shown = wait_for_screen_text(&rx, &first_marker, SHELL_TIMEOUT);
+    assert!(
+        !shown.contains(&second_marker),
+        "the old window is still shown: {shown}"
+    );
 }

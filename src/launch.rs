@@ -91,3 +91,28 @@ pub fn spawn_detached(arguments: &[String]) -> Result<()> {
         }
     }
 }
+
+/// Picks the shell to run when the user does not name one.
+pub fn default_shell() -> String {
+    if let Some(shell) = std::env::var_os("WMUX_SHELL") {
+        if let Ok(s) = shell.into_string() {
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    // Prefer PowerShell 7 when it is installed, fall back to Windows PowerShell.
+    if which("pwsh.exe") {
+        "pwsh.exe".to_string()
+    } else {
+        "powershell.exe".to_string()
+    }
+}
+
+/// Cheap PATH lookup; avoids pulling in a crate for one call.
+fn which(exe: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join(exe).is_file())
+}

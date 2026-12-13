@@ -27,7 +27,9 @@ use crate::handoff::{self, Handoff};
 use crate::keys::Key;
 use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
-use crate::protocol::{Adoption, ClientMsg, Ids, NewSession, ServerMsg};
+use crate::protocol::{
+    Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, ServerMsg, Tree, WindowFacts,
+};
 use crate::session;
 use crate::snapshot::Snapshot;
 
@@ -59,6 +61,12 @@ const FIRST_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(3
 /// input; until that exists, say so plainly rather than show a blank screen.
 const LEGACY_ATTACH_UNSUPPORTED: &str = "attach is not supported for --legacy sessions yet; \
      drive the session with `wmux key`, `wmux send` and `wmux capture`";
+
+/// What attached clients are shown in place of a window that has no screen
+/// to send them.
+const LEGACY_WINDOW_NOTICE: &str = "\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\
+     [wmux: a --legacy window cannot be shown yet; \
+     drive it with `wmux key`, `wmux send` and `wmux capture`]";
 
 /// How the session's program is hosted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,146 +155,85 @@ enum Backend {
     Legacy(Legacy),
 }
 
-struct Session {
+/// One program and the console it runs in.
+struct Pane {
+    id: u32,
+    /// The window the pane is in.
+    window: u32,
+    session: Weak<Session>,
     backend: Backend,
-    clients: Mutex<Vec<Client>>,
     command: String,
-    next_client_id: AtomicU64,
     policy: ExitPolicy,
-    /// Set once the program has ended in a session that is kept.
+    /// Set once the program has ended in a pane that is kept.
     exited: Mutex<Option<i32>>,
-    /// `wmux kill` ended the program, so its exit code is ours, not a failure.
+    /// wmux ended the program, so its exit code is ours, not a failure.
     killed: AtomicBool,
+}
+
+/// Where a new pane goes: its ids and the session it is told it is in.
+struct Seat {
     ids: Ids,
-    home: Home,
-    /// Every connection being served, attached or not.
-    conns: Mutex<Vec<Weak<PipeConn>>>,
+    session: Weak<Session>,
+    session_name: String,
+    /// What `TMUX` names as the socket.
+    socket: String,
 }
 
-/// Where a session lives, which decides what its end takes with it.
-enum Home {
-    /// A process of its own, which ends when the session does: a legacy
-    /// console, or a console handed over by Windows.
-    Process,
-    /// The server, which goes on for its other sessions.
-    Server {
-        hub: Arc<Hub>,
-        name: String,
-        /// Closes the session's pipe listener.
-        door: ListenerCloser,
-    },
+/// The program a pane runs and the console it gets.
+struct Program<'a> {
+    command: &'a [String],
+    cols: u16,
+    rows: u16,
+    /// Empty for the server's own directory.
+    directory: &'a str,
+    /// Rows of scrollback of a hidden real console; a pseudoconsole if `None`.
+    legacy: Option<u16>,
+    policy: ExitPolicy,
 }
 
-impl Home {
-    /// What `TMUX` names as the socket: the pipe of whatever holds the
-    /// session.
-    fn socket(&self, session_name: &str) -> Result<String> {
-        match self {
-            Home::Process => session::pipe_path(session_name),
-            Home::Server { .. } => session::server_pipe_path(),
-        }
-    }
-}
-
-impl Session {
-    fn new(
-        backend: Backend,
-        command: String,
-        policy: ExitPolicy,
-        ids: Ids,
-        home: Home,
-    ) -> Arc<Session> {
-        Arc::new(Session {
+impl Pane {
+    fn new(seat: Seat, backend: Backend, command: String, policy: ExitPolicy) -> Arc<Pane> {
+        Arc::new(Pane {
+            id: seat.ids.pane,
+            window: seat.ids.window,
+            session: seat.session,
             backend,
-            clients: Mutex::new(Vec::new()),
             command,
-            next_client_id: AtomicU64::new(1),
             policy,
             exited: Mutex::new(None),
             killed: AtomicBool::new(false),
-            ids,
-            home,
-            conns: Mutex::new(Vec::new()),
         })
-    }
-
-    /// The session is over: there is nothing left to run, show or keep.
-    fn leave(&self, code: i32) {
-        let Home::Server { hub, name, door } = &self.home else {
-            std::process::exit(code);
-        };
-        log(&format!("session {name} ended with code {code}"));
-        door.close();
-        self.clients.lock().unwrap().clear();
-        if let Backend::Pty(pty) = &self.backend {
-            pty.control.lock().unwrap().release();
-        }
-        // The session's name stays listed while a connection to it is open.
-        for conn in self.conns.lock().unwrap().drain(..) {
-            if let Some(conn) = conn.upgrade() {
-                conn.hang_up();
-            }
-        }
-        hub.forget(name);
-    }
-
-    /// Notes a connection so the session's end can close it.
-    fn remember(&self, conn: &Arc<PipeConn>) {
-        let mut conns = self.conns.lock().unwrap();
-        conns.retain(|known| known.strong_count() > 0);
-        conns.push(Arc::downgrade(conn));
     }
 
     fn exit_code(&self) -> Option<i32> {
         *self.exited.lock().unwrap()
     }
 
-    /// Whether a program that ended with `code` leaves the session behind.
+    /// Whether a program that ended with `code` leaves the pane behind.
     fn keeps(&self, code: i32) -> bool {
         code != 0 && self.policy.keep_failed && !self.killed.load(Ordering::SeqCst)
     }
 
-    /// The program has ended. The session ends with it, unless it failed in
-    /// a session that keeps failures: that one stays, holding the final
-    /// screen.
-    fn finish(&self, code: i32) {
-        self.broadcast(&ServerMsg::Exited(code));
-        if self.keeps(code) {
-            log(&format!(
-                "program failed with code {code}; keeping the session"
-            ));
-            *self.exited.lock().unwrap() = Some(code);
-            // Attached clients have been told; they return to their shell.
-            self.clients.lock().unwrap().clear();
-            if let Backend::Pty(pty) = &self.backend {
-                pty.control.lock().unwrap().release();
-            }
-            return;
+    /// The program has ended.
+    fn finish(self: &Arc<Self>, code: i32) {
+        if let Some(sess) = self.session.upgrade() {
+            sess.pane_ended(self, code);
         }
-        // Let the per-client writer threads drain before the pipe disappears.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        self.leave(code);
     }
 
-    /// Queues a message for every attached client.
-    ///
-    /// Never blocks: each client owns a bounded queue drained by its own
-    /// writer thread. A client that fills its queue is dropped, because one
-    /// unresponsive terminal must not be able to freeze the session.
-    fn broadcast(&self, msg: &ServerMsg) {
-        let mut dead = Vec::new();
-        {
-            let clients = self.clients.lock().unwrap();
-            for client in clients.iter() {
-                if client.outbound.try_send(msg.clone()).is_err() {
-                    dead.push(client.id);
-                }
-            }
+    /// Closes the pseudoconsole, which ends the output pump: in a server that
+    /// outlives the pane, nothing else would.
+    fn release(&self) {
+        if let Backend::Pty(pty) = &self.backend {
+            pty.control.lock().unwrap().release();
         }
-        if !dead.is_empty() {
-            log(&format!("dropping unresponsive clients: {dead:?}"));
-            let mut clients = self.clients.lock().unwrap();
-            clients.retain(|c| !dead.contains(&c.id));
+    }
+
+    fn kill_program(&self) {
+        self.killed.store(true, Ordering::SeqCst);
+        match &self.backend {
+            Backend::Pty(pty) => pty.control.lock().unwrap().kill(),
+            Backend::Legacy(legacy) => legacy.kill(),
         }
     }
 
@@ -370,7 +317,7 @@ impl Session {
     /// The escape sequence blob that reproduces the current screen.
     fn repaint(&self) -> Option<Vec<u8>> {
         match &self.backend {
-            Backend::Pty(pty) => Some(pty.parser.lock().unwrap().screen().contents_formatted()),
+            Backend::Pty(pty) => Some(screen_bytes(pty.parser.lock().unwrap().screen())),
             Backend::Legacy(_) => None,
         }
     }
@@ -386,17 +333,474 @@ impl Session {
         }
     }
 
-    fn kill(&self) {
-        // A kept session has no program left; killing it removes the session.
-        if let Some(code) = self.exit_code() {
-            log("kept session killed");
-            self.leave(code);
+    fn facts(&self) -> PaneFacts {
+        let (cols, rows) = self.size();
+        PaneFacts {
+            id: self.id,
+            cols,
+            rows,
+            exited: self.exit_code(),
+            command: self.command.clone(),
+            // A window has one pane.
+            active: true,
+        }
+    }
+}
+
+/// The escape sequences that make a terminal show `screen` whatever it
+/// showed before: which of its two buffers, the contents, and the input
+/// modes the program asked for.
+fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
+    const ALTERNATE_BUFFER: &[u8] = b"\x1b[?1049h";
+    const MAIN_BUFFER: &[u8] = b"\x1b[?1049l";
+    let mut bytes = if screen.alternate_screen() {
+        ALTERNATE_BUFFER.to_vec()
+    } else {
+        MAIN_BUFFER.to_vec()
+    };
+    bytes.extend(screen.state_formatted());
+    bytes
+}
+
+/// A window of a session. It holds one pane.
+struct Window {
+    id: u32,
+    index: u32,
+    /// `None` while the window is named after its program.
+    name: Mutex<Option<String>>,
+    pane: Arc<Pane>,
+}
+
+impl Window {
+    fn name(&self) -> String {
+        let given = self.name.lock().unwrap().clone();
+        given.unwrap_or_else(|| crate::tmux::window_name(&self.pane.command))
+    }
+}
+
+/// A session's windows, in index order.
+#[derive(Default)]
+struct Windows {
+    list: Vec<Arc<Window>>,
+    /// The id of the window the session shows.
+    current: u32,
+    /// The id of the window that was current before it.
+    last: Option<u32>,
+}
+
+impl Windows {
+    fn by_id(&self, id: u32) -> Option<&Arc<Window>> {
+        self.list.iter().find(|window| window.id == id)
+    }
+
+    fn lowest_free_index(&self) -> u32 {
+        (0..)
+            .find(|index| self.list.iter().all(|window| window.index != *index))
+            .expect("fewer windows than indexes")
+    }
+
+    /// Makes `id` current and remembers the window that was.
+    fn make_current(&mut self, id: u32) {
+        if self.current != id {
+            self.last = Some(self.current);
+            self.current = id;
+        }
+    }
+
+    /// Takes a window out, and returns the one that becomes current in its
+    /// place when it was: tmux's choice, the last one, else the one before
+    /// it, else the one after.
+    fn remove(&mut self, id: u32) -> Option<(Arc<Window>, Option<Arc<Window>>)> {
+        let at = self.list.iter().position(|window| window.id == id)?;
+        let removed = self.list.remove(at);
+        if self.last == Some(id) {
+            self.last = None;
+        }
+        if self.current != id || self.list.is_empty() {
+            return Some((removed, None));
+        }
+        let heir = self
+            .last
+            .take()
+            .and_then(|last| self.by_id(last).cloned())
+            .unwrap_or_else(|| self.list[at.saturating_sub(1)].clone());
+        self.current = heir.id;
+        Some((removed, Some(heir)))
+    }
+}
+
+struct Session {
+    name: String,
+    id: u32,
+    home: Home,
+    /// Where a window's program starts when its command names no directory:
+    /// where the session was started.
+    directory: String,
+    windows: Mutex<Windows>,
+    /// The id of the pane attached clients are shown.
+    shown: AtomicU32,
+    /// The size of the terminal of the client that attached or resized last.
+    view: Mutex<Option<(u16, u16)>>,
+    clients: Mutex<Vec<Client>>,
+    next_client_id: AtomicU64,
+    /// Every connection being served, attached or not.
+    conns: Mutex<Vec<Weak<PipeConn>>>,
+    /// The session is being killed: its windows go without one of them
+    /// being shown in place of another.
+    dying: AtomicBool,
+}
+
+/// Where a session lives, which decides what its end takes with it.
+enum Home {
+    /// A process of its own, which ends when the session does: a console
+    /// handed over by Windows when the server could not be reached.
+    Process,
+    /// The server, which goes on for its other sessions.
+    Server {
+        hub: Arc<Hub>,
+        /// Closes the session's pipe listener.
+        door: ListenerCloser,
+    },
+}
+
+impl Home {
+    /// What `TMUX` names as the socket: the pipe of whatever holds the
+    /// session.
+    fn socket(&self, session_name: &str) -> Result<String> {
+        match self {
+            Home::Process => session::pipe_path(session_name),
+            Home::Server { .. } => session::server_pipe_path(),
+        }
+    }
+
+    /// The ids of a new window and of its pane: no other has them for as
+    /// long as the process runs.
+    fn next_window_and_pane(&self) -> (u32, u32) {
+        static LONE_WINDOW: AtomicU32 = AtomicU32::new(0);
+        static LONE_PANE: AtomicU32 = AtomicU32::new(0);
+        let (window, pane) = match self {
+            Home::Process => (&LONE_WINDOW, &LONE_PANE),
+            Home::Server { hub, .. } => (&hub.next_window, &hub.next_pane),
+        };
+        (
+            window.fetch_add(1, Ordering::SeqCst),
+            pane.fetch_add(1, Ordering::SeqCst),
+        )
+    }
+}
+
+impl Session {
+    /// A session with no window yet. It is not one until it has its first.
+    fn new(name: String, id: u32, directory: String, home: Home) -> Arc<Session> {
+        Arc::new(Session {
+            name,
+            id,
+            home,
+            directory,
+            windows: Mutex::new(Windows::default()),
+            shown: AtomicU32::new(0),
+            view: Mutex::new(None),
+            clients: Mutex::new(Vec::new()),
+            next_client_id: AtomicU64::new(1),
+            conns: Mutex::new(Vec::new()),
+            dying: AtomicBool::new(false),
+        })
+    }
+
+    /// Adds a window whose pane `start` makes. The first window is the
+    /// current one.
+    fn open_window(
+        self: &Arc<Self>,
+        name: Option<String>,
+        index: Option<u32>,
+        start: impl FnOnce(Seat) -> Result<Arc<Pane>>,
+    ) -> Result<Arc<Window>> {
+        // Held until the window is listed: a program that ends at once must
+        // find its window there to remove it.
+        let mut windows = self.windows.lock().unwrap();
+        let index = match index {
+            Some(index) if windows.list.iter().any(|window| window.index == index) => {
+                anyhow::bail!("index {index} in use")
+            }
+            Some(index) => index,
+            None => windows.lowest_free_index(),
+        };
+        let (window_id, pane_id) = self.home.next_window_and_pane();
+        let pane = start(Seat {
+            ids: Ids {
+                server_pid: std::process::id(),
+                session: self.id,
+                window: window_id,
+                pane: pane_id,
+            },
+            session: Arc::downgrade(self),
+            session_name: self.name.clone(),
+            socket: self.home.socket(&self.name)?,
+        })?;
+        let window = Arc::new(Window {
+            id: window_id,
+            index,
+            name: Mutex::new(name),
+            pane,
+        });
+        log(&format!(
+            "session {} has window @{window_id} at {index} with pane %{pane_id}",
+            self.name
+        ));
+        if windows.list.is_empty() {
+            windows.current = window_id;
+            self.shown.store(pane_id, Ordering::SeqCst);
+        }
+        let at = windows
+            .list
+            .iter()
+            .position(|listed| listed.index > index)
+            .unwrap_or(windows.list.len());
+        windows.list.insert(at, window.clone());
+        Ok(window)
+    }
+
+    /// Opens the window a client asked for and returns its id and its
+    /// pane's.
+    fn new_window(self: &Arc<Self>, request: NewWindow) -> Result<(u32, u32)> {
+        let command = if request.command.is_empty() {
+            vec![crate::launch::default_shell()]
+        } else {
+            request.command
+        };
+        let directory = if request.directory.is_empty() {
+            self.directory.clone()
+        } else {
+            request.directory
+        };
+        // The size of the window beside it, which is the attached terminal's.
+        let (cols, rows) = self.current_pane().map_or((0, 0), |pane| pane.size());
+        let name = (!request.name.is_empty()).then_some(request.name);
+        let window = self.open_window(name, request.index, |seat| {
+            start_pane(
+                &Program {
+                    command: &command,
+                    cols,
+                    rows,
+                    directory: &directory,
+                    legacy: None,
+                    policy: ExitPolicy::default(),
+                },
+                seat,
+            )
+        })?;
+        if request.select {
+            self.select_window(window.id);
+        }
+        Ok((window.id, window.pane.id))
+    }
+
+    fn current_pane(&self) -> Option<Arc<Pane>> {
+        let windows = self.windows.lock().unwrap();
+        windows
+            .by_id(windows.current)
+            .map(|window| window.pane.clone())
+    }
+
+    fn pane(&self, id: u32) -> Option<Arc<Pane>> {
+        let windows = self.windows.lock().unwrap();
+        windows
+            .list
+            .iter()
+            .map(|window| &window.pane)
+            .find(|pane| pane.id == id)
+            .cloned()
+    }
+
+    fn panes(&self) -> Vec<Arc<Pane>> {
+        let windows = self.windows.lock().unwrap();
+        windows
+            .list
+            .iter()
+            .map(|window| window.pane.clone())
+            .collect()
+    }
+
+    fn window_count(&self) -> usize {
+        self.windows.lock().unwrap().list.len()
+    }
+
+    /// Makes a window the current one. False when the session has none with
+    /// that id.
+    fn select_window(&self, id: u32) -> bool {
+        let pane = {
+            let mut windows = self.windows.lock().unwrap();
+            let Some(pane) = windows.by_id(id).map(|window| window.pane.clone()) else {
+                return false;
+            };
+            windows.make_current(id);
+            pane
+        };
+        self.show(&pane);
+        true
+    }
+
+    fn rename_window(&self, id: u32, name: String) -> bool {
+        let windows = self.windows.lock().unwrap();
+        let Some(window) = windows.by_id(id) else {
+            return false;
+        };
+        *window.name.lock().unwrap() = Some(name);
+        true
+    }
+
+    /// Puts a pane in front of the attached clients, at their size.
+    fn show(&self, pane: &Pane) {
+        if self.shown.swap(pane.id, Ordering::SeqCst) == pane.id || self.client_count() == 0 {
             return;
         }
-        self.killed.store(true, Ordering::SeqCst);
-        match &self.backend {
-            Backend::Pty(pty) => pty.control.lock().unwrap().kill(),
-            Backend::Legacy(legacy) => legacy.kill(),
+        if let Some((cols, rows)) = *self.view.lock().unwrap() {
+            pane.resize(cols, rows);
+        }
+        match &pane.backend {
+            // Under the model's lock, so the pump sends nothing of this
+            // pane's between what the screen holds and the screen itself.
+            Backend::Pty(pty) => {
+                let parser = pty.parser.lock().unwrap();
+                self.broadcast(&ServerMsg::Repaint(screen_bytes(parser.screen())));
+            }
+            Backend::Legacy(_) => {
+                self.broadcast(&ServerMsg::Repaint(
+                    LEGACY_WINDOW_NOTICE.as_bytes().to_vec(),
+                ));
+            }
+        }
+    }
+
+    /// A pane's program has ended. Its window ends with it, unless it failed
+    /// in a pane that keeps failures: that one stays, holding the final
+    /// screen.
+    fn pane_ended(&self, pane: &Arc<Pane>, code: i32) {
+        if !pane.keeps(code) {
+            self.close_window(pane.window, code);
+            return;
+        }
+        log(&format!(
+            "program failed with code {code}; keeping pane %{}",
+            pane.id
+        ));
+        *pane.exited.lock().unwrap() = Some(code);
+        pane.release();
+        if self.window_count() == 1 {
+            // There is nothing left to drive: attached clients are told, and
+            // return to their shell.
+            self.broadcast(&ServerMsg::Exited(code));
+            self.clients.lock().unwrap().clear();
+        }
+    }
+
+    /// Takes a window out of the session. The session ends with its last.
+    fn close_window(&self, id: u32, code: i32) {
+        let is_only = {
+            let windows = self.windows.lock().unwrap();
+            windows.list.len() == 1 && windows.by_id(id).is_some()
+        };
+        if is_only && self.client_count() > 0 {
+            // While the session still lists its window: one with none would
+            // look gone to a command, yet hold its name.
+            self.broadcast(&ServerMsg::Exited(code));
+            // Let the per-client writer threads drain before the pipe
+            // disappears.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let (heir, left) = {
+            let mut windows = self.windows.lock().unwrap();
+            let Some((closed, heir)) = windows.remove(id) else {
+                return;
+            };
+            closed.pane.release();
+            (heir, windows.list.len())
+        };
+        log(&format!("session {} lost window @{id}", self.name));
+        if left == 0 {
+            self.leave(code);
+        } else if let Some(heir) = heir {
+            if !self.dying.load(Ordering::SeqCst) {
+                self.show(&heir.pane);
+            }
+        }
+    }
+
+    /// Ends a window and its program. False when the session has none with
+    /// that id.
+    fn kill_window(&self, id: u32) -> bool {
+        let pane = {
+            let windows = self.windows.lock().unwrap();
+            windows.by_id(id).map(|window| window.pane.clone())
+        };
+        match pane {
+            Some(pane) => {
+                self.end_pane(&pane);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn end_pane(&self, pane: &Arc<Pane>) {
+        // A kept pane has no program left; ending it removes its window.
+        match pane.exit_code() {
+            Some(code) => self.close_window(pane.window, code),
+            None => pane.kill_program(),
+        }
+    }
+
+    /// Ends every window, and with the last of them the session.
+    fn kill(&self) {
+        self.dying.store(true, Ordering::SeqCst);
+        for pane in self.panes() {
+            self.end_pane(&pane);
+        }
+    }
+
+    /// The session is over: there is nothing left to run, show or keep.
+    fn leave(&self, code: i32) {
+        let Home::Server { hub, door } = &self.home else {
+            std::process::exit(code);
+        };
+        log(&format!("session {} ended with code {code}", self.name));
+        door.close();
+        self.clients.lock().unwrap().clear();
+        // The session's name stays listed while a connection to it is open.
+        for conn in self.conns.lock().unwrap().drain(..) {
+            if let Some(conn) = conn.upgrade() {
+                conn.hang_up();
+            }
+        }
+        hub.forget(&self.name);
+    }
+
+    /// Notes a connection so the session's end can close it.
+    fn remember(&self, conn: &Arc<PipeConn>) {
+        let mut conns = self.conns.lock().unwrap();
+        conns.retain(|known| known.strong_count() > 0);
+        conns.push(Arc::downgrade(conn));
+    }
+
+    /// Queues a message for every attached client.
+    ///
+    /// Never blocks: each client owns a bounded queue drained by its own
+    /// writer thread. A client that fills its queue is dropped, because one
+    /// unresponsive terminal must not be able to freeze the session.
+    fn broadcast(&self, msg: &ServerMsg) {
+        let mut dead = Vec::new();
+        {
+            let clients = self.clients.lock().unwrap();
+            for client in clients.iter() {
+                if client.outbound.try_send(msg.clone()).is_err() {
+                    dead.push(client.id);
+                }
+            }
+        }
+        if !dead.is_empty() {
+            log(&format!("dropping unresponsive clients: {dead:?}"));
+            let mut clients = self.clients.lock().unwrap();
+            clients.retain(|c| !dead.contains(&c.id));
         }
     }
 
@@ -434,6 +838,27 @@ impl Session {
     fn client_count(&self) -> u32 {
         self.clients.lock().unwrap().len() as u32
     }
+
+    fn tree(&self) -> Tree {
+        let windows = self.windows.lock().unwrap();
+        Tree {
+            server_pid: std::process::id(),
+            session: self.id,
+            clients: self.client_count(),
+            windows: windows
+                .list
+                .iter()
+                .map(|window| WindowFacts {
+                    id: window.id,
+                    index: window.index,
+                    name: window.name(),
+                    current: window.id == windows.current,
+                    last: windows.last == Some(window.id),
+                    panes: vec![window.pane.facts()],
+                })
+                .collect(),
+        }
+    }
 }
 
 /// The server: one process that holds every session started through it, as
@@ -456,7 +881,9 @@ impl Hub {
         // Claim the name first, as `run` does.
         let listener = bind(&request.name)?;
         let name = request.name.clone();
-        self.host(name, listener, |ids, home| start(&request, ids, home))
+        self.host(name, listener, request.directory.clone(), |seat| {
+            start_pane(&Program::of(&request), seat)
+        })
     }
 
     /// Takes over a console Windows handed to another wmux process, and
@@ -468,47 +895,42 @@ impl Hub {
         let (name, listener) = handoff::claim_name(&handoff.session_base())?;
         let (pty, command) = handoff.into_pty()?;
         let (cols, rows) = handoff::HANDOFF_SIZE;
-        self.host(name.clone(), listener, |ids, home| {
-            Ok(start_foreign(
+        self.host(name.clone(), listener, String::new(), |seat| {
+            Ok(foreign_pane(
                 pty,
                 cols,
                 rows,
                 command,
                 handoff::HANDOFF_POLICY,
-                ids,
-                home,
+                seat,
             ))
         })?;
         Ok(name)
     }
 
-    /// Gives a session its ids and its place in the server, starts it with
-    /// `start`, lists it and serves it on its own pipe.
+    /// Gives a session its id and its place in the server, starts its first
+    /// window's pane with `start`, lists it and serves it on its own pipe.
     fn host(
         self: &Arc<Self>,
         name: String,
         listener: PipeListener,
-        start: impl FnOnce(Ids, Home) -> Result<Arc<Session>>,
+        directory: String,
+        start: impl FnOnce(Seat) -> Result<Arc<Pane>>,
     ) -> Result<()> {
         // Held until the session is listed: a program that ends at once must
         // find its session there to remove it.
         let mut sessions = self.sessions.lock().unwrap();
-        let ids = Ids {
-            server_pid: std::process::id(),
-            session: self.next_session.fetch_add(1, Ordering::SeqCst),
-            window: self.next_window.fetch_add(1, Ordering::SeqCst),
-            pane: self.next_pane.fetch_add(1, Ordering::SeqCst),
-        };
-        let home = Home::Server {
-            hub: self.clone(),
-            name: name.clone(),
-            door: listener.closer(),
-        };
-        let sess = start(ids, home)?;
-        log(&format!(
-            "session {name} is ${} with pane %{}",
-            ids.session, ids.pane
-        ));
+        let sess = Session::new(
+            name.clone(),
+            self.next_session.fetch_add(1, Ordering::SeqCst),
+            directory,
+            Home::Server {
+                hub: self.clone(),
+                door: listener.closer(),
+            },
+        );
+        sess.open_window(None, None, start)?;
+        log(&format!("session {name} is ${}", sess.id));
         sessions.push((name, sess.clone()));
         drop(sessions);
         std::thread::spawn(move || {
@@ -638,31 +1060,47 @@ pub fn run(
     // now rather than after spawning a shell nobody can reach.
     let listener = bind(name)?;
 
-    let cols = cols.max(1);
-    let rows = rows.max(1);
-
     let legacy = match mode {
         Mode::Pty => None,
         Mode::Legacy { history } => Some(history),
     };
-    let request = NewSession {
-        name: name.to_string(),
+    let program = Program {
+        command,
         cols,
         rows,
-        keep_failed: policy.keep_failed,
-        directory: String::new(),
-        command: command.to_vec(),
+        directory: "",
         legacy,
+        policy,
     };
-    let sess = start(&request, Ids::of_this_process(), Home::Process)?;
+    let sess = Session::new(name.to_string(), 0, String::new(), Home::Process);
+    sess.open_window(None, None, |seat| start_pane(&program, seat))?;
     serve(listener, sess)
 }
 
-/// Starts `request`'s program in the kind of console it asks for.
-fn start(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>> {
-    match request.legacy {
-        Some(history) => start_legacy(request, history, ids, home),
-        None => start_pty(request, ids, home),
+impl<'a> Program<'a> {
+    /// The program a new session asks for.
+    fn of(request: &'a NewSession) -> Program<'a> {
+        Program {
+            command: &request.command,
+            cols: request.cols,
+            rows: request.rows,
+            directory: &request.directory,
+            legacy: request.legacy,
+            policy: ExitPolicy {
+                keep_failed: request.keep_failed,
+            },
+        }
+    }
+}
+
+/// Starts a program in the kind of console it asks for.
+fn start_pane(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
+    if program.command.is_empty() {
+        anyhow::bail!("no program was named");
+    }
+    match program.legacy {
+        Some(history) => start_legacy(program, history, seat),
+        None => start_pty(program, seat),
     }
 }
 
@@ -679,34 +1117,29 @@ pub(crate) struct ForeignPty {
 /// handoff, where OpenConsole owns the console and wmux gets its pipes.
 pub(crate) fn run_foreign(
     listener: PipeListener,
+    name: &str,
     pty: ForeignPty,
     cols: u16,
     rows: u16,
     command: String,
     policy: ExitPolicy,
 ) -> Result<()> {
-    let sess = start_foreign(
-        pty,
-        cols,
-        rows,
-        command,
-        policy,
-        Ids::of_this_process(),
-        Home::Process,
-    );
+    let sess = Session::new(name.to_string(), 0, String::new(), Home::Process);
+    sess.open_window(None, None, |seat| {
+        Ok(foreign_pane(pty, cols, rows, command, policy, seat))
+    })?;
     serve(listener, sess)
 }
 
-/// Makes a session of a pseudoconsole that was created elsewhere.
-fn start_foreign(
+/// Makes a pane of a pseudoconsole that was created elsewhere.
+fn foreign_pane(
     pty: ForeignPty,
     cols: u16,
     rows: u16,
     command: String,
     policy: ExitPolicy,
-    ids: Ids,
-    home: Home,
-) -> Arc<Session> {
+    seat: Seat,
+) -> Arc<Pane> {
     let cols = cols.max(1);
     let rows = rows.max(1);
     let mut control = pty.control;
@@ -715,7 +1148,8 @@ fn start_foreign(
     if let Err(e) = control.resize(cols, rows) {
         log(&format!("initial resize to {cols}x{rows} failed: {e:#}"));
     }
-    let sess = Session::new(
+    let pane = Pane::new(
+        seat,
         Backend::Pty(Box::new(Pty {
             parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
             writer: Mutex::new(pty.writer),
@@ -724,11 +1158,9 @@ fn start_foreign(
         })),
         command,
         policy,
-        ids,
-        home,
     );
-    let pump = spawn_pty_pump(sess.clone(), pty.reader);
-    let reaper = sess.clone();
+    let pump = spawn_pty_pump(pane.clone(), pty.reader);
+    let reaper = pane.clone();
     let wait = pty.wait;
     std::thread::spawn(move || {
         let code = wait();
@@ -742,7 +1174,7 @@ fn start_foreign(
         }
         reaper.finish(code);
     });
-    sess
+    pane
 }
 
 /// Claims a session name by creating its pipe.
@@ -778,14 +1210,10 @@ fn serve(mut listener: PipeListener, sess: Arc<Session>) -> Result<()> {
     }
 }
 
-/// Starts `request`'s program in a pseudoconsole of its own.
-fn start_pty(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>> {
-    let name = request.name.as_str();
-    let command = request.command.as_slice();
-    let (cols, rows) = (request.cols.max(1), request.rows.max(1));
-    let policy = ExitPolicy {
-        keep_failed: request.keep_failed,
-    };
+/// Starts a program in a pseudoconsole of its own.
+fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
+    let command = program.command;
+    let (cols, rows) = (program.cols.max(1), program.rows.max(1));
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -800,16 +1228,16 @@ fn start_pty(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>>
     for arg in &command[1..] {
         builder.arg(arg);
     }
-    if !request.directory.is_empty() {
-        builder.cwd(&request.directory);
+    if !program.directory.is_empty() {
+        builder.cwd(program.directory);
     } else if let Ok(cwd) = std::env::current_dir() {
         builder.cwd(cwd);
     }
     // Let programs inside the session know they are hosted by wmux, and give
     // them a terminal type that implies VT support.
-    builder.env(session::SESSION_ENV, name);
+    builder.env(session::SESSION_ENV, &seat.session_name);
     builder.env("TERM", "xterm-256color");
-    for (variable, value) in crate::tmux::session_environment(&home.socket(name)?, ids) {
+    for (variable, value) in crate::tmux::session_environment(&seat.socket, seat.ids) {
         builder.env(variable, value);
     }
 
@@ -831,7 +1259,8 @@ fn start_pty(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>>
         .take_writer()
         .context("failed to take the pty writer")?;
 
-    let sess = Session::new(
+    let pane = Pane::new(
+        seat,
         Backend::Pty(Box::new(Pty {
             parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
             writer: Mutex::new(writer),
@@ -842,43 +1271,37 @@ fn start_pty(request: &NewSession, ids: Ids, home: Home) -> Result<Arc<Session>>
             size: Mutex::new((cols, rows)),
         })),
         command.join(" "),
-        policy,
-        ids,
-        home,
+        program.policy,
     );
 
-    spawn_pty_pump(sess.clone(), reader);
-    spawn_child_reaper(sess.clone(), child);
-    Ok(sess)
+    spawn_pty_pump(pane.clone(), reader);
+    spawn_child_reaper(pane.clone(), child);
+    Ok(pane)
 }
 
-/// Starts `request`'s program in a hidden console of its own, with `history`
-/// rows of scrollback.
-fn start_legacy(request: &NewSession, history: u16, ids: Ids, home: Home) -> Result<Arc<Session>> {
-    let name = request.name.as_str();
-    let mut environment = vec![(session::SESSION_ENV.to_string(), name.to_string())];
-    for (variable, value) in crate::tmux::session_environment(&home.socket(name)?, ids) {
+/// Starts a program in a hidden console of its own, with `history` rows of
+/// scrollback.
+fn start_legacy(program: &Program, history: u16, seat: Seat) -> Result<Arc<Pane>> {
+    let mut environment = vec![(session::SESSION_ENV.to_string(), seat.session_name.clone())];
+    for (variable, value) in crate::tmux::session_environment(&seat.socket, seat.ids) {
         environment.push((variable.to_string(), value));
     }
     let legacy = Legacy::spawn(&ConsoleStart {
-        command: &request.command,
-        cols: request.cols.max(1),
-        rows: request.rows.max(1),
+        command: program.command,
+        cols: program.cols.max(1),
+        rows: program.rows.max(1),
         history,
-        directory: &request.directory,
+        directory: program.directory,
         environment: &environment,
     })?;
-    let sess = Session::new(
+    let pane = Pane::new(
+        seat,
         Backend::Legacy(legacy),
-        format!("[legacy] {}", request.command.join(" ")),
-        ExitPolicy {
-            keep_failed: request.keep_failed,
-        },
-        ids,
-        home,
+        format!("[legacy] {}", program.command.join(" ")),
+        program.policy,
     );
 
-    let reaper = sess.clone();
+    let reaper = pane.clone();
     std::thread::spawn(move || {
         let Backend::Legacy(legacy) = &reaper.backend else {
             unreachable!()
@@ -887,16 +1310,17 @@ fn start_legacy(request: &NewSession, history: u16, ids: Ids, home: Home) -> Res
         log(&format!("legacy program exited with code {code}"));
         reaper.finish(code);
     });
-    Ok(sess)
+    Ok(pane)
 }
 
-/// Streams pty output into the terminal model and out to attached clients.
+/// Streams pty output into the terminal model and out to the clients
+/// attached to the session, while the pane is the one it shows.
 fn spawn_pty_pump(
-    sess: Arc<Session>,
+    pane: Arc<Pane>,
     mut reader: Box<dyn Read + Send>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let Backend::Pty(pty) = &sess.backend else {
+        let Backend::Pty(pty) = &pane.backend else {
             return;
         };
         let mut buf = vec![0u8; PTY_CHUNK];
@@ -905,10 +1329,16 @@ fn spawn_pty_pump(
                 Ok(0) => break,
                 Ok(n) => {
                     let chunk = &buf[..n];
-                    // Update the model first so a client attaching right now
-                    // cannot observe a screen that is behind the live stream.
-                    pty.parser.lock().unwrap().process(chunk);
-                    sess.broadcast(&ServerMsg::Output(chunk.to_vec()));
+                    // The model first, and held while the chunk goes out, so
+                    // a client attaching or a window being selected right now
+                    // cannot see a screen that is behind the live stream.
+                    let mut parser = pty.parser.lock().unwrap();
+                    parser.process(chunk);
+                    if let Some(sess) = pane.session.upgrade() {
+                        if sess.shown.load(Ordering::SeqCst) == pane.id {
+                            sess.broadcast(&ServerMsg::Output(chunk.to_vec()));
+                        }
+                    }
                 }
                 Err(e) => {
                     log(&format!("pty read failed: {e}"));
@@ -919,8 +1349,8 @@ fn spawn_pty_pump(
     })
 }
 
-/// Waits for the child and tears the session down when it exits.
-fn spawn_child_reaper(sess: Arc<Session>, mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+/// Waits for the child and takes its pane down when it exits.
+fn spawn_child_reaper(pane: Arc<Pane>, mut child: Box<dyn portable_pty::Child + Send + Sync>) {
     std::thread::spawn(move || {
         let code = match child.wait() {
             Ok(status) => status.exit_code() as i32,
@@ -929,13 +1359,13 @@ fn spawn_child_reaper(sess: Arc<Session>, mut child: Box<dyn portable_pty::Child
                 -1
             }
         };
-        if sess.keeps(code) {
+        if pane.keeps(code) {
             // ConPTY can still be rendering the program's last output; a kept
-            // session exists to show it. The pipe never reaches EOF here (the
+            // pane exists to show it. The pipe never reaches EOF here (the
             // pty stays open), so there is nothing better to wait on.
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        sess.finish(code);
+        pane.finish(code);
     });
 }
 
@@ -943,6 +1373,8 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
     let conn = Arc::new(conn);
     sess.remember(&conn);
     let mut attached: Option<u64> = None;
+    // The pane the client named for its requests, if it named one.
+    let mut addressed: Option<Arc<Pane>> = None;
 
     let result = (|| -> Result<()> {
         loop {
@@ -951,33 +1383,57 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                 // Peer closed: treat as an implicit detach.
                 Err(_) => return Ok(()),
             };
+            // The session can lose its last window while a request is on its
+            // way.
+            let Some(pane) = addressed.clone().or_else(|| sess.current_pane()) else {
+                return Ok(());
+            };
             match msg {
+                ClientMsg::Pane(id) => match sess.pane(id) {
+                    Some(pane) => addressed = Some(pane),
+                    None => {
+                        ServerMsg::Error(format!("can't find pane: %{id}"))
+                            .write_to(&mut &*conn)?;
+                        return Ok(());
+                    }
+                },
                 ClientMsg::Attach { cols, rows } => {
-                    let Some(screen) = sess.repaint() else {
+                    if pane.repaint().is_none() {
                         ServerMsg::Error(LEGACY_ATTACH_UNSUPPORTED.into()).write_to(&mut &*conn)?;
                         return Ok(());
-                    };
-                    sess.resize(cols, rows);
+                    }
+                    *sess.view.lock().unwrap() = Some((cols, rows));
+                    pane.resize(cols, rows);
                     // Repaint after the resize, and before registering, so the
                     // client sees exactly one copy of the current screen and
                     // then only subsequent output.
-                    let screen = sess.repaint().unwrap_or(screen);
+                    let screen = pane.repaint().unwrap_or_default();
                     ServerMsg::Repaint(screen).write_to(&mut &*conn)?;
                     // A kept session shows its last screen and how it ended,
                     // then lets the client go: there is nothing left to drive.
-                    if let Some(code) = sess.exit_code() {
+                    if let Some(code) = pane.exit_code().filter(|_| sess.window_count() == 1) {
                         ServerMsg::Exited(code).write_to(&mut &*conn)?;
                         return Ok(());
                     }
                     attached = Some(sess.attach(conn.clone()));
                 }
-                ClientMsg::Input(bytes) => sess.input(&bytes)?,
+                ClientMsg::Input(bytes) => match pane.input(&bytes) {
+                    // Typed at a window whose program has ended: the client
+                    // is still attached to the session.
+                    Err(e) if attached.is_some() => log(&format!("input dropped: {e:#}")),
+                    sent => sent?,
+                },
                 ClientMsg::Keys(keys) => {
-                    if let Err(e) = sess.keys(&keys) {
+                    if let Err(e) = pane.keys(&keys) {
                         log(&format!("sending keys failed: {e:#}"));
                     }
                 }
-                ClientMsg::Resize { cols, rows } => sess.resize(cols, rows),
+                ClientMsg::Resize { cols, rows } => {
+                    if addressed.is_none() {
+                        *sess.view.lock().unwrap() = Some((cols, rows));
+                    }
+                    pane.resize(cols, rows);
+                }
                 ClientMsg::Detach => return Ok(()),
                 ClientMsg::Kill => {
                     sess.kill();
@@ -993,11 +1449,11 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     sess.clients.lock().unwrap().clear();
                 }
                 ClientMsg::Capture => {
-                    let text = sess.capture_text();
+                    let text = pane.capture_text();
                     ServerMsg::CaptureReply(text).write_to(&mut &*conn)?;
                 }
                 ClientMsg::Snapshot { scrollback } => {
-                    let reply = match sess.snapshot(scrollback as usize) {
+                    let reply = match pane.snapshot(scrollback as usize) {
                         Ok(snap) => ServerMsg::Snapshot(snap),
                         Err(e) => ServerMsg::Error(format!("{e:#}")),
                     };
@@ -1007,16 +1463,38 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     ServerMsg::ClientsReply(sess.client_pids()).write_to(&mut &*conn)?;
                 }
                 ClientMsg::Info => {
-                    let (cols, rows) = sess.size();
+                    let (cols, rows) = pane.size();
                     ServerMsg::InfoReply {
                         cols,
                         rows,
                         clients: sess.client_count(),
-                        exited: sess.exit_code(),
-                        command: sess.command.clone(),
-                        ids: sess.ids,
+                        exited: pane.exit_code(),
+                        command: pane.command.clone(),
+                        ids: Ids {
+                            server_pid: std::process::id(),
+                            session: sess.id,
+                            window: pane.window,
+                            pane: pane.id,
+                        },
                     }
                     .write_to(&mut &*conn)?;
+                }
+                ClientMsg::Tree => ServerMsg::Tree(sess.tree()).write_to(&mut &*conn)?,
+                ClientMsg::NewWindow(request) => {
+                    let reply = match sess.new_window(request) {
+                        Ok((window, pane)) => ServerMsg::Opened { window, pane },
+                        Err(e) => ServerMsg::Error(format!("create window failed: {e:#}")),
+                    };
+                    reply.write_to(&mut &*conn)?;
+                }
+                ClientMsg::SelectWindow(id) => {
+                    done_if(sess.select_window(id), id).write_to(&mut &*conn)?;
+                }
+                ClientMsg::KillWindow(id) => {
+                    done_if(sess.kill_window(id), id).write_to(&mut &*conn)?;
+                }
+                ClientMsg::RenameWindow { window, name } => {
+                    done_if(sess.rename_window(window, name), window).write_to(&mut &*conn)?;
                 }
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
@@ -1030,6 +1508,16 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
         sess.detach(id);
     }
     result
+}
+
+/// The reply to a request about the window with this id: done, or tmux's
+/// words for a window that is not there.
+fn done_if(found: bool, window: u32) -> ServerMsg {
+    if found {
+        ServerMsg::Done
+    } else {
+        ServerMsg::Error(format!("can't find window: @{window}"))
+    }
 }
 
 /// Appends a line to `%LOCALAPPDATA%\wmux\wmux.log` when `WMUX_LOG` is set.
