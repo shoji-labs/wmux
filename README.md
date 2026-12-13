@@ -35,7 +35,7 @@ is the entire trick.
 
 ## What it does not do yet
 
-No status line, no copy mode, no `.tmux.conf`, and of tmux's pane commands
+No copy mode, no `.tmux.conf`, and of tmux's pane commands
 only the ones listed below: no resizing a pane, no layouts, no zoom.
 
 wmux is to be tmux for Windows, so these are what comes next, not what is

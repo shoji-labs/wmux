@@ -69,6 +69,8 @@ features = [
     "Win32_Storage_Packaging_Appx",
     # AllocConsoleWithOptions is 24H2+ and looked up at runtime.
     "Win32_System_LibraryLoader",
+    # The clock on the status line.
+    "Win32_System_SystemInformation",
 ]
 
 [profile.release]

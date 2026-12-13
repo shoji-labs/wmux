@@ -20,8 +20,9 @@ A window of several panes is drawn: each pane's output goes through its
 viewport (`src/viewport.rs`, ShojiTty's proxy in `wmux-panes.dll`), which
 puts it inside the pane's rectangle, and wmux draws the lines between. A
 window of one pane is not: the client gets that pane's raw output, and a
-repaint from its model when the window is selected. There is no status line
-yet. tmux's command names, targets and formats work against that
+repaint from its model when the window is selected. The status line
+(`src/status.rs`) takes the terminal's bottom row; a scrolling region keeps
+that output above it. tmux's command names, targets and formats work against that
 (`src/tmux.rs`, `src/target.rs`, `src/format.rs`). A default-terminal handoff
 reaches the server too:
 the `com-server` process Windows starts duplicates the console's handles into
@@ -32,14 +33,14 @@ process inside each hidden console reads and drives it for the server, over a
 pipe (`src/legacy.rs`).
 
 Where it is going, in order: the rest of the pane commands (`resize-pane`,
-layouts, zoom, `swap-pane`, `confirm-before` for `prefix x`); the status
-line, options and `.tmux.conf`, at which point every window is drawn; copy
-mode.
+layouts, zoom, `swap-pane`, `confirm-before` for `prefix x`); the mouse,
+options and `.tmux.conf`; copy mode.
 
 Differences from tmux that are deliberate:
 
-- A window of one pane is not drawn by wmux; see above. It ends with the
-  status line.
+- A window of one pane is not drawn by wmux; see above. wmux redraws the
+  status line after output that erases the display or sets a scrolling
+  region.
 - The server moves to the user's profile directory when it starts. A Windows
   process keeps its current directory from being removed or renamed.
 - A session's pipe, not only the server's, is a way in: each session listens

@@ -34,6 +34,7 @@ use crate::protocol::{
 };
 use crate::session;
 use crate::snapshot::{cells, Snapshot};
+use crate::status::{Clock, StatusLine, WindowTab, STATUS_ROWS};
 use crate::viewport::{Showing, Viewport};
 
 /// How much scrollback the session model retains, in lines.
@@ -332,10 +333,14 @@ impl Pane {
             if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
                 viewport.output(chunk, Showing::Hidden);
             }
-            let out = match switched {
+            let disturbed = switched.is_some() || crate::status::disturbed_by(chunk);
+            let mut out = match switched {
                 Some(screen) => screen,
                 None => without_buffer_switches(chunk).into_owned(),
             };
+            if disturbed {
+                out.extend(sess.status_drawn());
+            }
             sess.broadcast(&ServerMsg::Output(out));
             return;
         }
@@ -372,6 +377,9 @@ impl Pane {
             if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
                 drawn.terminal.extend(viewport.redraw(screen));
             }
+        }
+        if crate::status::disturbed_by(&drawn.terminal) {
+            drawn.terminal.extend(sess.status_drawn());
         }
         if showing == Showing::Shown || left_alternate {
             if let Some(active) = &shown.active {
@@ -915,7 +923,7 @@ impl Home {
 impl Session {
     /// A session with no window yet. It is not one until it has its first.
     fn new(name: String, id: u32, directory: String, home: Home) -> Arc<Session> {
-        Arc::new(Session {
+        let session = Arc::new(Session {
             name,
             id,
             home,
@@ -927,7 +935,48 @@ impl Session {
             next_client_id: AtomicU64::new(1),
             conns: Mutex::new(Vec::new()),
             dying: AtomicBool::new(false),
-        })
+        });
+        spawn_status_clock(Arc::downgrade(&session));
+        session
+    }
+
+    /// What the status line shows now.
+    fn status_line(&self) -> StatusLine {
+        let (windows, current, last) = {
+            let windows = self.windows.lock().unwrap();
+            (windows.list.clone(), windows.current, windows.last)
+        };
+        StatusLine {
+            session: self.name.clone(),
+            windows: windows
+                .iter()
+                .map(|window| WindowTab {
+                    index: window.index,
+                    name: window.name(),
+                    current: window.id == current,
+                    last: Some(window.id) == last,
+                })
+                .collect(),
+            title: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            clock: Clock::now(),
+        }
+    }
+
+    /// The escape sequences that draw the status line on the attached
+    /// terminal. Nothing until a client has said how big its terminal is.
+    fn status_drawn(&self) -> Vec<u8> {
+        match *self.view.lock().unwrap() {
+            Some((cols, rows)) => self.status_line().drawn(cols, rows),
+            None => Vec::new(),
+        }
+    }
+
+    /// Draws the status line again on the attached terminals.
+    fn show_status(&self) {
+        let _shown = self.screen.lock().unwrap();
+        if self.client_count() > 0 {
+            self.broadcast(&ServerMsg::Output(self.status_drawn()));
+        }
     }
 
     /// Adds a window whose pane `start` makes. The first window is the
@@ -1015,6 +1064,8 @@ impl Session {
         })?;
         if request.select {
             self.select_window(window.id);
+        } else {
+            self.show_status();
         }
         let pane = window.active_pane().id;
         Ok((window.id, pane))
@@ -1203,11 +1254,14 @@ impl Session {
     }
 
     fn rename_window(&self, id: u32, name: String) -> bool {
-        let windows = self.windows.lock().unwrap();
-        let Some(window) = windows.by_id(id) else {
-            return false;
-        };
-        *window.name.lock().unwrap() = Some(name);
+        {
+            let windows = self.windows.lock().unwrap();
+            let Some(window) = windows.by_id(id) else {
+                return false;
+            };
+            *window.name.lock().unwrap() = Some(name);
+        }
+        self.show_status();
         true
     }
 
@@ -1222,13 +1276,19 @@ impl Session {
     }
 
     /// The attached terminal changed size. A window of one pane needs no
-    /// repaint: its console redraws itself at the new size.
+    /// repaint, only its status line: its console redraws itself at the new
+    /// size.
     fn resized(&self, cols: u16, rows: u16) {
         *self.view.lock().unwrap() = Some((cols, rows));
         let mut shown = self.screen.lock().unwrap();
         let screen = self.paint(&mut shown);
-        if shown.shared && self.client_count() > 0 {
+        if self.client_count() == 0 {
+            return;
+        }
+        if shown.shared {
             self.broadcast(&ServerMsg::Repaint(screen));
+        } else {
+            self.broadcast(&ServerMsg::Output(self.status_drawn()));
         }
     }
 
@@ -1241,14 +1301,15 @@ impl Session {
         };
         let view = *self.view.lock().unwrap();
         let mut panes = window.panes.lock().unwrap();
-        if let Some((cols, rows)) = view {
-            panes.resize(cols, rows);
+        // The window takes the terminal less the status line.
+        if let Some((cols, rows)) = view.filter(|(_, rows)| *rows > STATUS_ROWS) {
+            panes.resize(cols, rows - STATUS_ROWS);
         }
         shown.window = window.id;
         shown.shared = panes.list.len() > 1;
         if !shown.shared {
             shown.active = None;
-            return match &panes.list[0].backend {
+            let mut screen = match &panes.list[0].backend {
                 // `shown` is held, as the pump holds it while a chunk goes
                 // out: nothing of this pane's lands between read and draw.
                 Backend::Pty(pty) => pty
@@ -1256,6 +1317,9 @@ impl Session {
                     .unwrap_or_default(),
                 Backend::Legacy(_) => LEGACY_WINDOW_NOTICE.as_bytes().to_vec(),
             };
+            drop(panes);
+            screen.extend(self.status_drawn());
+            return screen;
         }
         let active = panes.active();
         let mut screen = SHARED_SCREEN.to_vec();
@@ -1263,6 +1327,8 @@ impl Session {
         for pane in &panes.list {
             screen.extend(pane.drawn_in_place());
         }
+        drop(panes);
+        screen.extend(self.status_drawn());
         screen.extend(active.cursor());
         shown.active = Some(active);
         screen
@@ -1930,6 +1996,21 @@ fn start_legacy(program: &Program, history: u16, seat: Seat) -> Result<Arc<Pane>
     Ok(pane)
 }
 
+/// Keeps the clock on a session's status line current, for as long as the
+/// session lasts.
+fn spawn_status_clock(session: Weak<Session>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(crate::status::CLOCK_INTERVAL);
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        if session.dying.load(Ordering::SeqCst) {
+            return;
+        }
+        session.show_status();
+    });
+}
+
 /// Streams pty output into the terminal model and out to the clients
 /// attached to the session, while the pane's window is the one it shows.
 fn spawn_pty_pump(
@@ -2045,7 +2126,10 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     }
                 }
                 ClientMsg::Resize { cols, rows } => match &addressed {
-                    None => sess.resized(cols, rows),
+                    None if attached.is_some() => sess.resized(cols, rows),
+                    // Asked for a window of this size, as `resize-window`: a
+                    // terminal that size and its status line.
+                    None => sess.resized(cols, rows.saturating_add(STATUS_ROWS)),
                     Some(pane) => sess.resize_window_of(pane, cols, rows),
                 },
                 ClientMsg::Detach => return Ok(()),

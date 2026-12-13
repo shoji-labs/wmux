@@ -36,6 +36,7 @@ pub mod run;
 pub mod server;
 pub mod session;
 pub mod snapshot;
+pub mod status;
 pub mod target;
 pub mod tmux;
 pub mod viewport;
