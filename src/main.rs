@@ -4,7 +4,7 @@
 //! holds windows, as tmux's does.
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use wmux::{client, console, default_host, launch, protocol, run, server, session, target, tmux};
 
 /// Default screen for `wmux new -d`. A legacy console that cannot be this
@@ -36,8 +36,10 @@ struct Cli {
     #[arg(short = 'L', value_name = "SOCKET")]
     socket: Option<String>,
 
+    /// None prints the usage and succeeds: winget validates an installed
+    /// command-line tool by running it bare, and fails it on a non-zero exit.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -644,7 +646,11 @@ fn run() -> Result<()> {
     }
     let cli = Cli::parse();
     use_socket(cli.socket)?;
-    match cli.command {
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        return Ok(());
+    };
+    match command {
         Command::New {
             name,
             detached,

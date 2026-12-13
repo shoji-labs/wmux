@@ -1725,3 +1725,18 @@ fn an_attached_client_is_shown_every_pane_in_its_place() {
     assert!(!screen.contains(BORDER), "{screen}");
     assert!(screen.contains(&left_marker), "{screen}");
 }
+
+/// winget validates an installed command-line tool by running it with no
+/// arguments, and fails the package on a non-zero exit.
+#[test]
+fn bare_wmux_prints_its_usage_and_succeeds() {
+    let usage_heading = "Usage:";
+    let output = Command::new(wmux_exe())
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run wmux");
+
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "exit status {}", output.status);
+    assert!(printed.contains(usage_heading), "stdout: {printed}");
+}
