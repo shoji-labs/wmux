@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/shoji-labs/wmux/compare/v0.13.4...v0.14.0) (2026-12-13)
+
+
+### Features
+
+* development builds use a server of their own ([#59](https://github.com/shoji-labs/wmux/issues/59)) ([cde476d](https://github.com/shoji-labs/wmux/commit/cde476d39a2ec70e2f3fdaf447a59f0de7457320))
+
 ## [0.13.4](https://github.com/shoji-labs/wmux/compare/v0.13.3...v0.13.4) (2026-12-13)
 
 
