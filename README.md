@@ -48,7 +48,7 @@ winget install HomeOps.wmux
 ```
 
 Native builds exist for x64 and ARM64 Windows; winget picks the right one.
-They are also attached to each [GitHub release](https://github.com/HomeOps/wmux/releases)
+They are also attached to each [GitHub release](https://github.com/shoji-labs/wmux/releases)
 as `wmux-<version>-x64.zip` and `wmux-<version>-arm64.zip`.
 
 Or build from source (requires Rust 1.77+):

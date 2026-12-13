@@ -149,7 +149,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           description: wmux terminal session persistence for Windows
-          description-url: https://github.com/HomeOps/wmux
+          description-url: https://github.com/shoji-labs/wmux
 
       - name: Verify signature
         if: steps.signing.outputs.ready == 'true'
