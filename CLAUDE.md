@@ -10,6 +10,15 @@ process owns a ConPTY; clients attach and detach over a named pipe.
 command, target, format or key binding behaves as tmux's does wherever
 Windows allows; a difference from tmux is a bug unless this file says why.
 
+**Console UI output and input go through ShojiTty** (decided 2026-12-13).
+Whatever draws on, or reads from, the attached terminal (panes, borders, the
+status line, mouse and keys, focus) is ShojiTty's: its controls, its UI
+thread, its input parser, hosted in `wmux-panes.dll`. Rust keeps the
+sessions, the ConPTYs, the pipes, the screen model for reattach and
+`capture-pane`, and the tmux commands. Do not write a renderer, a control
+or an input decoder in Rust; when ShojiTty lacks one, add it to ShojiTty
+and release it.
+
 Where it stands: one server process (`wmux server`, the `Hub` in
 `src/server.rs`) holds every ConPTY session and gives each session, window
 and pane its id. A session holds windows (`new-window`, `select-window`,
