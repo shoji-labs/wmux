@@ -140,7 +140,9 @@ impl WindowTab {
             (false, true) => '-',
             (false, false) => ' ',
         };
-        format!("{}:{}{flag}", self.index, self.name).trim_end().to_string()
+        format!("{}:{}{flag}", self.index, self.name)
+            .trim_end()
+            .to_string()
     }
 }
 
@@ -195,7 +197,10 @@ mod tests {
     #[test]
     fn the_line_reads_as_tmuxs_default() {
         const WIDE: u16 = 80;
-        let status = line(vec![tab(0, "pwsh", false, true), tab(1, "vim", true, false)]);
+        let status = line(vec![
+            tab(0, "pwsh", false, true),
+            tab(1, "vim", true, false),
+        ]);
         let text = status.text(WIDE);
         let right = "\"ATLAS\" 09:05 03-Dec-26";
         assert_eq!(text.chars().count(), usize::from(WIDE));
@@ -206,7 +211,10 @@ mod tests {
     #[test]
     fn a_window_neither_current_nor_last_has_no_flag() {
         const WIDE: u16 = 80;
-        let status = line(vec![tab(0, "pwsh", true, false), tab(2, "git", false, false)]);
+        let status = line(vec![
+            tab(0, "pwsh", true, false),
+            tab(2, "git", false, false),
+        ]);
         assert!(status.text(WIDE).starts_with("[work] 0:pwsh* 2:git "));
     }
 
@@ -233,8 +241,8 @@ mod tests {
     fn the_line_is_drawn_on_the_last_row_below_the_scrolling_region() {
         const COLS: u16 = 40;
         const ROWS: u16 = 12;
-        let drawn = String::from_utf8(line(vec![tab(0, "pwsh", true, false)]).drawn(COLS, ROWS))
-            .unwrap();
+        let drawn =
+            String::from_utf8(line(vec![tab(0, "pwsh", true, false)]).drawn(COLS, ROWS)).unwrap();
         let region = format!("\x1b[1;{}r", ROWS - STATUS_ROWS);
         let last_row = format!("\x1b[{ROWS};1H");
         assert!(drawn.starts_with("\x1b7"));
@@ -265,7 +273,12 @@ mod tests {
 
     #[test]
     fn ordinary_output_leaves_the_line_alone() {
-        for chunk in [&b"hello\r\n"[..], b"\x1b[2K", b"\x1b[31mred\x1b[0m", b"\x1b[5;1H"] {
+        for chunk in [
+            &b"hello\r\n"[..],
+            b"\x1b[2K",
+            b"\x1b[31mred\x1b[0m",
+            b"\x1b[5;1H",
+        ] {
             assert!(!disturbed_by(chunk), "{chunk:?}");
         }
     }
