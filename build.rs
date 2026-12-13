@@ -151,12 +151,20 @@ fn publish_panes() -> Result<(), String> {
         return Err(last.into_iter().rev().collect::<Vec<_>>().join(" | "));
     }
 
-    // OUT_DIR is target/[<triple>/]<profile>/build/<package>/out.
+    // OUT_DIR is under target/[<triple>/]<profile>/build; how far under
+    // depends on cargo's version.
     let beside_the_exe = out
         .ancestors()
-        .nth(3)
+        .find(|above| above.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
         .ok_or("OUT_DIR is not where cargo puts it")?;
     std::fs::copy(published.join(LIBRARY), beside_the_exe.join(LIBRARY))
         .map_err(|e| format!("{LIBRARY} could not be copied: {e}"))?;
+    // A test binary is not beside the executable; where, again, depends on
+    // cargo's version. The unit tests load the library from here.
+    println!(
+        "cargo:rustc-env=WMUX_PANES_BUILT={}",
+        published.join(LIBRARY).display()
+    );
     Ok(())
 }

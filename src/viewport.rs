@@ -121,20 +121,22 @@ impl Library {
     }
 
     /// Beside the executable: the real one, when it was started through a
-    /// link (winget's). A test binary is one directory below the build's.
+    /// link (winget's).
     fn path() -> Result<std::path::PathBuf, String> {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .map_err(|e| format!("could not tell where wmux.exe is: {e}"))?;
         let beside = exe.parent().unwrap_or(std::path::Path::new("."));
-        let mut places = vec![beside.join(LIBRARY)];
-        if beside.file_name().is_some_and(|name| name == "deps") {
-            places.extend(beside.parent().map(|above| above.join(LIBRARY)));
-        }
-        places
-            .iter()
+        // A test binary is not beside the executable: the build says where
+        // it published the library.
+        let built = if cfg!(test) {
+            option_env!("WMUX_PANES_BUILT").map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        std::iter::once(beside.join(LIBRARY))
+            .chain(built)
             .find(|place| place.is_file())
-            .cloned()
             .ok_or_else(|| format!("{LIBRARY} is not beside {}", exe.display()))
     }
 }
