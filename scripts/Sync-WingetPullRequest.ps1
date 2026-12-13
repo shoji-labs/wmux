@@ -33,7 +33,7 @@ function Set-ReleaseState($Release, [string] $State) {
 
 $waiting = @(Get-WingetRelease -Repository $Repository | Where-Object { $_.Winget.State -in 'pending', 'validated' })
 foreach ($release in $waiting) {
-    $pullRequest = gh pr view $release.Winget.Url --json state,labels | ConvertFrom-Json
+    $pullRequest = gh pr view $release.Winget.Url --json 'state,labels' | ConvertFrom-Json
     $isValidated = $pullRequest.labels.name -contains $ValidatedLabel
     Write-Verbose "$($release.Tag): $($release.Winget.Url) is $($pullRequest.state), validated: $isValidated"
 

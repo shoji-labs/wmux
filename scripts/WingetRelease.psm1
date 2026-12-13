@@ -89,7 +89,7 @@ function Get-WingetRelease {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string] $Repository)
 
-    $releases = gh release list --repo $Repository --limit 100 --json tagName,isDraft,isPrerelease | ConvertFrom-Json
+    $releases = gh release list --repo $Repository --limit 100 --json 'tagName,isDraft,isPrerelease' | ConvertFrom-Json
     foreach ($release in $releases | Where-Object { -not $_.isDraft }) {
         $notes = (gh release view $release.tagName --repo $Repository --json body --jq .body) -join "`n"
         [pscustomobject]@{
