@@ -59,10 +59,22 @@ pub const SOCKET_ENV: &str = "WMUX_SOCKET";
 /// The socket every command uses unless told otherwise.
 pub const DEFAULT_SOCKET: &str = "default";
 
-/// The socket this process was told to use, when it is not the default.
+/// The socket a command uses when neither `-L` nor `WMUX_SOCKET` names one:
+/// the installed server's for a release build, and a server of its own for
+/// any other, so a development build never reaches the installed wmux's
+/// sessions. `-L default` still does.
+#[cfg(wmux_release)]
+pub const BUILD_SOCKET: &str = DEFAULT_SOCKET;
+#[cfg(not(wmux_release))]
+pub const BUILD_SOCKET: &str = "development";
+
+/// The socket this process uses, when it is not the default.
 pub fn socket() -> Option<String> {
-    let socket = std::env::var(SOCKET_ENV).ok()?;
-    let socket = socket.trim();
+    let named = std::env::var(SOCKET_ENV).ok();
+    let socket = match named.as_deref().map(str::trim) {
+        Some(named) if !named.is_empty() => named,
+        _ => BUILD_SOCKET,
+    };
     (socket != DEFAULT_SOCKET && validate_name(socket).is_ok()).then(|| socket.to_string())
 }
 
@@ -275,6 +287,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(wmux_release))]
+    fn a_development_build_has_a_server_of_its_own() {
+        const DEVELOPMENT_SOCKET: &str = "development";
+        assert_eq!(BUILD_SOCKET, DEVELOPMENT_SOCKET);
+        assert_ne!(BUILD_SOCKET, DEFAULT_SOCKET);
+        assert!(validate_name(BUILD_SOCKET).is_ok());
+    }
+
+    #[test]
     fn empty_name_is_rejected() {
         assert!(validate_name("").is_err());
     }
@@ -296,9 +317,13 @@ mod tests {
 
     #[test]
     fn pipe_path_embeds_sid_and_name() {
+        const SESSION: &str = "build";
+        let server = socket()
+            .map(|socket| format!("{socket}."))
+            .unwrap_or_default();
         assert_eq!(
-            pipe_path_for(SID, "build"),
-            format!(r"\\.\pipe\wmux.{SID}.build")
+            pipe_path_for(SID, SESSION),
+            format!(r"\\.\pipe\wmux.{SID}.{server}{SESSION}")
         );
     }
 

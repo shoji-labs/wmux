@@ -313,7 +313,11 @@ see, so wmux registers only its own class.
 `WMUX_RELEASE_BUILD`, set by the release workflow, selects it in `build.rs`;
 every other build (`cargo build`, tests) uses `{ED06AC38-…}`. A development
 build's `default-host enable`, or a `com-server` it runs, so never takes the
-installed release's console windows.
+installed release's console windows. The same switch picks the server: a
+release build uses the default one, every other build a server named
+`development` (`session::BUILD_SOCKET`), so local builds and their tests
+never see the installed release's sessions. `-L` or `WMUX_SOCKET` still
+names any server, `-L default` included.
 
 **In `ITerminalHandoff3`, `in` and `out` are `[out]`.** The terminal creates
 the pipes and returns OpenConsole's ends; COM closes ours after duplicating

@@ -31,7 +31,9 @@ const DETACHED_SIZE: console::Size = console::Size {
 struct Cli {
     /// Use the server of this name instead of the default one, as tmux's -L
     /// does. Sessions of one server are invisible to another. WMUX_SOCKET
-    /// sets it for every command. Goes before the command, as in tmux:
+    /// sets it for every command. A build not made by the release pipeline
+    /// uses a server named `development` unless told otherwise, and
+    /// `-L default` reaches the installed one. Goes before the command, as in tmux:
     /// after it, -L is the command's own (`select-pane -L`).
     #[arg(short = 'L', value_name = "SOCKET")]
     socket: Option<String>,
@@ -1007,7 +1009,9 @@ fn use_socket(named: Option<String>) -> Result<()> {
         Some(socket) => socket,
         None => match std::env::var(session::SOCKET_ENV) {
             Ok(socket) if !socket.trim().is_empty() => socket.trim().to_string(),
-            _ => return Ok(()),
+            _ if session::BUILD_SOCKET == session::DEFAULT_SOCKET => return Ok(()),
+            // The build's own server, named so the sessions' programs inherit it.
+            _ => session::BUILD_SOCKET.to_string(),
         },
     };
     session::validate_name(&socket).context("the server name given by -L or WMUX_SOCKET")?;
