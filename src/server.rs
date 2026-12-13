@@ -25,13 +25,16 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
+use crate::layout::{Direction, Layout, Rect, Split};
 use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{
-    Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, ServerMsg, Tree, WindowFacts,
+    Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg, SplitWindow,
+    Tree, WindowFacts,
 };
 use crate::session;
 use crate::snapshot::Snapshot;
+use crate::viewport::{Showing, Viewport};
 
 /// How much scrollback the session model retains, in lines.
 const SCROLLBACK_LINES: usize = 10_000;
@@ -168,7 +171,17 @@ struct Pane {
     exited: Mutex<Option<i32>>,
     /// wmux ended the program, so its exit code is ours, not a failure.
     killed: AtomicBool,
+    /// The pane as an attached terminal is shown it beside others. `None`
+    /// for a console that is not a pseudoconsole, or without the library
+    /// that draws panes: such a pane has its window to itself.
+    viewport: Mutex<Option<Viewport>>,
+    /// When the pane last became the active one of its window: of the panes
+    /// beside another, `select-pane -L` and the like pick the latest.
+    active_at: AtomicU64,
 }
+
+/// Counts the times a pane became active, across the server.
+static ACTIVE_CLOCK: AtomicU64 = AtomicU64::new(1);
 
 /// Where a new pane goes: its ids and the session it is told it is in.
 struct Seat {
@@ -193,6 +206,18 @@ struct Program<'a> {
 
 impl Pane {
     fn new(seat: Seat, backend: Backend, command: String, policy: ExitPolicy) -> Arc<Pane> {
+        let viewport = match &backend {
+            Backend::Pty(pty) => {
+                let (cols, rows) = *pty.size.lock().unwrap();
+                Viewport::new(Rect {
+                    left: 0,
+                    top: 0,
+                    cols,
+                    rows,
+                })
+            }
+            Backend::Legacy(_) => None,
+        };
         Arc::new(Pane {
             id: seat.ids.pane,
             window: seat.ids.window,
@@ -202,7 +227,118 @@ impl Pane {
             policy,
             exited: Mutex::new(None),
             killed: AtomicBool::new(false),
+            viewport: Mutex::new(viewport),
+            active_at: AtomicU64::new(0),
         })
+    }
+
+    /// The program wrote `chunk`: into the model, and out to the attached
+    /// clients when the pane's window is the one they are shown.
+    fn wrote(&self, sess: &Session, pty: &Pty, chunk: &[u8]) {
+        // What the terminals hold first, then the model, and both held
+        // while the chunk goes out: a client attaching or a window being
+        // selected right now cannot see a screen that is behind the stream.
+        let shown = sess.screen.lock().unwrap();
+        let mut parser = pty.parser.lock().unwrap();
+        let was_alternate = parser.screen().alternate_screen();
+        parser.process(chunk);
+        let left_alternate = was_alternate && !parser.screen().alternate_screen();
+
+        let on_terminals = shown.window == self.window && sess.client_count() > 0;
+        if on_terminals && !shown.shared {
+            // The pane has the terminal to itself, and the terminal answers
+            // what the program asks of it.
+            if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
+                viewport.output(chunk, Showing::Hidden);
+            }
+            sess.broadcast(&ServerMsg::Output(chunk.to_vec()));
+            return;
+        }
+        let focused = shown
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == self.id);
+        let showing = match (on_terminals, focused) {
+            (false, _) => Showing::Hidden,
+            (true, true) => Showing::Focused,
+            (true, false) => Showing::Shown,
+        };
+        let Some(mut drawn) = self
+            .viewport
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|viewport| viewport.output(chunk, showing))
+        else {
+            return;
+        };
+        if !drawn.replies.is_empty() {
+            // No terminal answers for a pane that has none to itself.
+            use std::io::Write;
+            let mut writer = pty.writer.lock().unwrap();
+            let _ = writer
+                .write_all(&drawn.replies)
+                .and_then(|()| writer.flush());
+        }
+        if showing == Showing::Hidden {
+            return;
+        }
+        if left_alternate {
+            // The viewport keeps no cells, so what the program's other
+            // screen covered comes back from the model.
+            if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
+                drawn
+                    .terminal
+                    .extend(viewport.redraw(&parser.screen().contents_formatted()));
+            }
+        }
+        if showing == Showing::Shown || left_alternate {
+            if let Some(active) = &shown.active {
+                drawn.terminal.extend(active.cursor());
+            }
+        }
+        sess.broadcast(&ServerMsg::Output(drawn.terminal));
+    }
+
+    /// Notes that the pane has become the active one of its window.
+    fn activated(&self) {
+        self.active_at.store(
+            ACTIVE_CLOCK.fetch_add(1, Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Gives the pane its place in its window: the size of its console and
+    /// where an attached terminal shows it.
+    fn place(&self, rect: Rect) {
+        self.resize(rect.cols, rect.rows);
+        if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
+            viewport.place(rect);
+        }
+    }
+
+    /// The escape sequences that draw the pane's screen in its place beside
+    /// the others.
+    fn drawn_in_place(&self) -> Vec<u8> {
+        let Backend::Pty(pty) = &self.backend else {
+            return Vec::new();
+        };
+        // Under the model's lock, so the pump sends nothing of this pane's
+        // between what the screen holds and the screen itself.
+        let parser = pty.parser.lock().unwrap();
+        let screen = parser.screen().contents_formatted();
+        match self.viewport.lock().unwrap().as_mut() {
+            Some(viewport) => viewport.redraw(&screen),
+            None => Vec::new(),
+        }
+    }
+
+    /// The escape sequences that put the terminal's cursor on the pane's.
+    fn cursor(&self) -> Vec<u8> {
+        match self.viewport.lock().unwrap().as_mut() {
+            Some(viewport) => viewport.cursor(),
+            None => Vec::new(),
+        }
     }
 
     fn exit_code(&self) -> Option<i32> {
@@ -314,14 +450,6 @@ impl Pane {
         }
     }
 
-    /// The escape sequence blob that reproduces the current screen.
-    fn repaint(&self) -> Option<Vec<u8>> {
-        match &self.backend {
-            Backend::Pty(pty) => Some(screen_bytes(pty.parser.lock().unwrap().screen())),
-            Backend::Legacy(_) => None,
-        }
-    }
-
     /// The visible screen as plain text, for callers with no terminal.
     fn capture_text(&self) -> String {
         match &self.backend {
@@ -333,7 +461,7 @@ impl Pane {
         }
     }
 
-    fn facts(&self) -> PaneFacts {
+    fn facts(&self, place: Rect, active: bool, last: bool) -> PaneFacts {
         let (cols, rows) = self.size();
         PaneFacts {
             id: self.id,
@@ -341,8 +469,10 @@ impl Pane {
             rows,
             exited: self.exit_code(),
             command: self.command.clone(),
-            // A window has one pane.
-            active: true,
+            active,
+            left: place.left,
+            top: place.top,
+            last,
         }
     }
 }
@@ -362,20 +492,196 @@ fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
     bytes
 }
 
-/// A window of a session. It holds one pane.
+/// What an attached terminal is put into before panes are drawn on it side
+/// by side: its other buffer, erased, and out of the modes a program that had
+/// the whole terminal may have left it in (mouse reports would carry the
+/// terminal's coordinates, not a pane's).
+const SHARED_SCREEN: &[u8] =
+    b"\x1b[?1049h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[H\x1b[2J";
+
+/// A window of a session.
 struct Window {
     id: u32,
     index: u32,
     /// `None` while the window is named after its program.
     name: Mutex<Option<String>>,
-    pane: Arc<Pane>,
+    panes: Mutex<Panes>,
+}
+
+/// A window's panes and how it is divided among them.
+struct Panes {
+    /// In the order of the layout, which is the order of their indexes.
+    list: Vec<Arc<Pane>>,
+    layout: Layout,
+    /// The id of the pane that takes the keys.
+    active: u32,
+    /// The id of the pane that was active before it.
+    last: Option<u32>,
+}
+
+impl Panes {
+    fn of_one(pane: Arc<Pane>) -> Panes {
+        let (cols, rows) = pane.size();
+        pane.activated();
+        Panes {
+            layout: Layout::of_one_pane(pane.id, cols, rows),
+            active: pane.id,
+            last: None,
+            list: vec![pane],
+        }
+    }
+
+    fn by_id(&self, id: u32) -> Option<&Arc<Pane>> {
+        self.list.iter().find(|pane| pane.id == id)
+    }
+
+    fn active(&self) -> Arc<Pane> {
+        self.by_id(self.active).unwrap_or(&self.list[0]).clone()
+    }
+
+    /// Makes `id` the active pane and remembers the one that was.
+    fn activate(&mut self, id: u32) {
+        if self.active == id {
+            return;
+        }
+        self.last = Some(self.active);
+        self.active = id;
+        if let Some(pane) = self.by_id(id) {
+            pane.activated();
+        }
+    }
+
+    /// Gives every pane the place the layout has for it, and puts the list
+    /// in the layout's order.
+    fn lay_out(&mut self) {
+        let places = self.layout.panes();
+        self.list
+            .sort_by_key(|pane| places.iter().position(|(id, _)| *id == pane.id));
+        for (id, rect) in places {
+            if let Some(pane) = self.by_id(id) {
+                pane.place(rect);
+            }
+        }
+    }
+
+    /// Fits the window to a terminal of this size.
+    fn resize(&mut self, cols: u16, rows: u16) {
+        if self.layout.size() == (cols, rows) {
+            return;
+        }
+        if self.list.len() == 1 {
+            // A console that is no pseudoconsole decides its own size.
+            self.list[0].resize(cols, rows);
+            let (cols, rows) = self.list[0].size();
+            self.layout = Layout::of_one_pane(self.list[0].id, cols, rows);
+            self.list[0].place(self.layout.panes()[0].1);
+            return;
+        }
+        self.layout.resize(cols, rows);
+        self.lay_out();
+    }
+
+    /// Takes a pane out; the pane before it gets its space. When it was the
+    /// active one, tmux's choice takes its place: the last active, else the
+    /// one before it, else the one after.
+    fn remove(&mut self, id: u32) -> Option<Arc<Pane>> {
+        let at = self.list.iter().position(|pane| pane.id == id)?;
+        if !self.layout.close(id) {
+            return None;
+        }
+        let removed = self.list.remove(at);
+        if self.last == Some(id) {
+            self.last = None;
+        }
+        if self.active == id {
+            let heir = self
+                .last
+                .take()
+                .filter(|last| self.by_id(*last).is_some())
+                .unwrap_or(self.list[at.saturating_sub(1)].id);
+            self.active = heir;
+            if let Some(pane) = self.by_id(heir) {
+                pane.activated();
+            }
+        }
+        self.lay_out();
+        Some(removed)
+    }
+
+    /// The pane a step from `from` leads to.
+    fn step(&self, from: u32, step: PaneStep) -> Option<u32> {
+        let at = self.list.iter().position(|pane| pane.id == from)?;
+        let count = self.list.len();
+        let recency = |id: u32| {
+            self.by_id(id)
+                .map_or(0, |pane| pane.active_at.load(Ordering::SeqCst))
+        };
+        let beside = |direction| self.layout.neighbour(from, direction, &recency);
+        match step {
+            PaneStep::Next => Some(self.list[(at + 1) % count].id),
+            PaneStep::Previous => Some(self.list[(at + count - 1) % count].id),
+            PaneStep::Last => self.last.filter(|last| self.by_id(*last).is_some()),
+            PaneStep::Left => beside(Direction::Left),
+            PaneStep::Right => beside(Direction::Right),
+            PaneStep::Up => beside(Direction::Up),
+            PaneStep::Down => beside(Direction::Down),
+        }
+    }
+
+    fn facts(&self) -> Vec<PaneFacts> {
+        let places = self.layout.panes();
+        self.list
+            .iter()
+            .map(|pane| {
+                let place = places
+                    .iter()
+                    .find(|(id, _)| *id == pane.id)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_default();
+                pane.facts(place, pane.id == self.active, self.last == Some(pane.id))
+            })
+            .collect()
+    }
 }
 
 impl Window {
+    fn of_one(id: u32, index: u32, name: Option<String>, pane: Arc<Pane>) -> Window {
+        Window {
+            id,
+            index,
+            name: Mutex::new(name),
+            panes: Mutex::new(Panes::of_one(pane)),
+        }
+    }
+
+    /// The name given, else the name of the program in the active pane.
     fn name(&self) -> String {
         let given = self.name.lock().unwrap().clone();
-        given.unwrap_or_else(|| crate::tmux::window_name(&self.pane.command))
+        given.unwrap_or_else(|| crate::tmux::window_name(&self.active_pane().command))
     }
+
+    fn active_pane(&self) -> Arc<Pane> {
+        self.panes.lock().unwrap().active()
+    }
+
+    fn pane_list(&self) -> Vec<Arc<Pane>> {
+        self.panes.lock().unwrap().list.clone()
+    }
+}
+
+/// What the attached clients' terminals hold. The pump of every pane takes
+/// this lock before its pane's model, and so does whatever repaints, so
+/// output and repaints reach the clients in one order.
+#[derive(Default)]
+struct Shown {
+    /// The id of the window on the terminals.
+    window: u32,
+    /// Its panes are drawn side by side, each through its viewport. When
+    /// false the window's one pane has the terminal to itself and its
+    /// output goes out as the program wrote it.
+    shared: bool,
+    /// The active pane of a shared window, where the cursor belongs.
+    active: Option<Arc<Pane>>,
 }
 
 /// A session's windows, in index order.
@@ -437,8 +743,8 @@ struct Session {
     /// where the session was started.
     directory: String,
     windows: Mutex<Windows>,
-    /// The id of the pane attached clients are shown.
-    shown: AtomicU32,
+    /// What the attached clients' terminals hold.
+    screen: Mutex<Shown>,
     /// The size of the terminal of the client that attached or resized last.
     view: Mutex<Option<(u16, u16)>>,
     clients: Mutex<Vec<Client>>,
@@ -473,19 +779,25 @@ impl Home {
         }
     }
 
-    /// The ids of a new window and of its pane: no other has them for as
-    /// long as the process runs.
-    fn next_window_and_pane(&self) -> (u32, u32) {
+    /// The id of a new window: no other has it for as long as the process
+    /// runs.
+    fn next_window(&self) -> u32 {
         static LONE_WINDOW: AtomicU32 = AtomicU32::new(0);
+        match self {
+            Home::Process => &LONE_WINDOW,
+            Home::Server { hub, .. } => &hub.next_window,
+        }
+        .fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The id of a new pane, as lasting as a window's.
+    fn next_pane(&self) -> u32 {
         static LONE_PANE: AtomicU32 = AtomicU32::new(0);
-        let (window, pane) = match self {
-            Home::Process => (&LONE_WINDOW, &LONE_PANE),
-            Home::Server { hub, .. } => (&hub.next_window, &hub.next_pane),
-        };
-        (
-            window.fetch_add(1, Ordering::SeqCst),
-            pane.fetch_add(1, Ordering::SeqCst),
-        )
+        match self {
+            Home::Process => &LONE_PANE,
+            Home::Server { hub, .. } => &hub.next_pane,
+        }
+        .fetch_add(1, Ordering::SeqCst)
     }
 }
 
@@ -498,7 +810,7 @@ impl Session {
             home,
             directory,
             windows: Mutex::new(Windows::default()),
-            shown: AtomicU32::new(0),
+            screen: Mutex::new(Shown::default()),
             view: Mutex::new(None),
             clients: Mutex::new(Vec::new()),
             next_client_id: AtomicU64::new(1),
@@ -525,31 +837,15 @@ impl Session {
             Some(index) => index,
             None => windows.lowest_free_index(),
         };
-        let (window_id, pane_id) = self.home.next_window_and_pane();
-        let pane = start(Seat {
-            ids: Ids {
-                server_pid: std::process::id(),
-                session: self.id,
-                window: window_id,
-                pane: pane_id,
-            },
-            session: Arc::downgrade(self),
-            session_name: self.name.clone(),
-            socket: self.home.socket(&self.name)?,
-        })?;
-        let window = Arc::new(Window {
-            id: window_id,
-            index,
-            name: Mutex::new(name),
-            pane,
-        });
+        let (window_id, pane_id) = (self.home.next_window(), self.home.next_pane());
+        let pane = start(self.seat(window_id, pane_id)?)?;
+        let window = Arc::new(Window::of_one(window_id, index, name, pane));
         log(&format!(
             "session {} has window @{window_id} at {index} with pane %{pane_id}",
             self.name
         ));
         if windows.list.is_empty() {
             windows.current = window_id;
-            self.shown.store(pane_id, Ordering::SeqCst);
         }
         let at = windows
             .list
@@ -558,6 +854,21 @@ impl Session {
             .unwrap_or(windows.list.len());
         windows.list.insert(at, window.clone());
         Ok(window)
+    }
+
+    /// Where a new pane of this session goes.
+    fn seat(self: &Arc<Self>, window: u32, pane: u32) -> Result<Seat> {
+        Ok(Seat {
+            ids: Ids {
+                server_pid: std::process::id(),
+                session: self.id,
+                window,
+                pane,
+            },
+            session: Arc::downgrade(self),
+            session_name: self.name.clone(),
+            socket: self.home.socket(&self.name)?,
+        })
     }
 
     /// Opens the window a client asked for and returns its id and its
@@ -574,7 +885,9 @@ impl Session {
             request.directory
         };
         // The size of the window beside it, which is the attached terminal's.
-        let (cols, rows) = self.current_pane().map_or((0, 0), |pane| pane.size());
+        let (cols, rows) = self
+            .current_window()
+            .map_or((0, 0), |window| window.panes.lock().unwrap().layout.size());
         let name = (!request.name.is_empty()).then_some(request.name);
         let window = self.open_window(name, request.index, |seat| {
             start_pane(
@@ -592,51 +905,189 @@ impl Session {
         if request.select {
             self.select_window(window.id);
         }
-        Ok((window.id, window.pane.id))
+        let pane = window.active_pane().id;
+        Ok((window.id, pane))
     }
 
-    fn current_pane(&self) -> Option<Arc<Pane>> {
+    /// Divides a pane's place in two and starts a program in the new part;
+    /// returns the ids of the window and of the new pane.
+    fn split_window(self: &Arc<Self>, request: SplitWindow) -> Result<(u32, u32)> {
+        let target = self
+            .pane(request.pane)
+            .ok_or_else(|| anyhow::anyhow!("can't find pane: %{}", request.pane))?;
+        let window = self
+            .window(target.window)
+            .ok_or_else(|| anyhow::anyhow!("can't find window: @{}", target.window))?;
+        if let Some(reason) = crate::viewport::unavailable() {
+            anyhow::bail!("panes cannot be drawn: {reason}");
+        }
+        let command = if request.command.is_empty() {
+            vec![crate::launch::default_shell()]
+        } else {
+            request.command
+        };
+        let directory = if request.directory.is_empty() {
+            self.directory.clone()
+        } else {
+            request.directory
+        };
+        let split = if request.side_by_side {
+            Split::LeftRight
+        } else {
+            Split::TopBottom
+        };
+
+        // Held until the pane is listed: a program that ends at once must
+        // find its pane there to remove it.
+        let mut panes = window.panes.lock().unwrap();
+        if panes
+            .list
+            .iter()
+            .any(|pane| pane.viewport.lock().unwrap().is_none())
+        {
+            anyhow::bail!("a --legacy window cannot be split");
+        }
+        let new = self.home.next_pane();
+        panes
+            .layout
+            .split(target.id, new, split, request.before, request.size)
+            .map_err(|_| anyhow::anyhow!("pane too small"))?;
+        let place = panes.layout.rect(new).unwrap_or_default();
+        let started = self.seat(window.id, new).and_then(|seat| {
+            start_pane(
+                &Program {
+                    command: &command,
+                    cols: place.cols,
+                    rows: place.rows,
+                    directory: &directory,
+                    legacy: None,
+                    policy: ExitPolicy::default(),
+                },
+                seat,
+            )
+        });
+        let pane = match started {
+            Ok(pane) => pane,
+            Err(e) => {
+                panes.layout.close(new);
+                return Err(e);
+            }
+        };
+        log(&format!(
+            "window @{} of session {} has pane %{new}",
+            window.id, self.name
+        ));
+        panes.list.push(pane);
+        panes.lay_out();
+        if request.select {
+            panes.activate(new);
+        }
+        drop(panes);
+        self.redraw();
+        Ok((window.id, new))
+    }
+
+    fn window(&self, id: u32) -> Option<Arc<Window>> {
+        self.windows.lock().unwrap().by_id(id).cloned()
+    }
+
+    fn current_window(&self) -> Option<Arc<Window>> {
         let windows = self.windows.lock().unwrap();
-        windows
-            .by_id(windows.current)
-            .map(|window| window.pane.clone())
+        windows.by_id(windows.current).cloned()
+    }
+
+    /// The pane that takes the keys: the active one of the current window.
+    fn current_pane(&self) -> Option<Arc<Pane>> {
+        self.current_window().map(|window| window.active_pane())
     }
 
     fn pane(&self, id: u32) -> Option<Arc<Pane>> {
-        let windows = self.windows.lock().unwrap();
-        windows
-            .list
-            .iter()
-            .map(|window| &window.pane)
-            .find(|pane| pane.id == id)
-            .cloned()
+        self.panes().into_iter().find(|pane| pane.id == id)
     }
 
     fn panes(&self) -> Vec<Arc<Pane>> {
-        let windows = self.windows.lock().unwrap();
+        let windows: Vec<Arc<Window>> = self.windows.lock().unwrap().list.clone();
         windows
-            .list
             .iter()
-            .map(|window| window.pane.clone())
+            .flat_map(|window| window.pane_list())
             .collect()
     }
 
-    fn window_count(&self) -> usize {
-        self.windows.lock().unwrap().list.len()
+    /// Resizes the window a pane has to itself, for a client that named the
+    /// pane. A window of several panes is the size of the attached terminal.
+    fn resize_window_of(&self, pane: &Pane, cols: u16, rows: u16) {
+        let Some(window) = self.window(pane.window) else {
+            return;
+        };
+        let mut panes = window.panes.lock().unwrap();
+        if panes.list.len() == 1 {
+            panes.resize(cols, rows);
+        } else {
+            log(&format!(
+                "pane %{} shares its window; not resized to {cols}x{rows}",
+                pane.id
+            ));
+        }
+    }
+
+    /// How many panes the session has in all its windows.
+    fn pane_count(&self) -> usize {
+        self.panes().len()
+    }
+
+    /// Makes a pane the active one of its window. False when the session
+    /// has none with that id.
+    fn select_pane(&self, id: u32) -> bool {
+        let Some(window) = self.pane(id).and_then(|pane| self.window(pane.window)) else {
+            return false;
+        };
+        window.panes.lock().unwrap().activate(id);
+        self.redraw();
+        true
+    }
+
+    /// Makes active the pane a step from `from` leads to. A step that
+    /// leads nowhere is nothing, as in tmux, but for the last pane.
+    fn step_pane(&self, from: u32, step: PaneStep) -> std::result::Result<(), String> {
+        let missing = || format!("can't find pane: %{from}");
+        let window = self
+            .pane(from)
+            .and_then(|pane| self.window(pane.window))
+            .ok_or_else(missing)?;
+        let to = window.panes.lock().unwrap().step(from, step);
+        match to {
+            Some(to) => {
+                self.select_pane(to);
+                Ok(())
+            }
+            None if step == PaneStep::Last => Err("no last pane".into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends a pane's program, and with it the pane. False when the session
+    /// has none with that id.
+    fn kill_pane(&self, id: u32) -> bool {
+        match self.pane(id) {
+            Some(pane) => {
+                self.end_pane(&pane);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Makes a window the current one. False when the session has none with
     /// that id.
     fn select_window(&self, id: u32) -> bool {
-        let pane = {
+        {
             let mut windows = self.windows.lock().unwrap();
-            let Some(pane) = windows.by_id(id).map(|window| window.pane.clone()) else {
+            if windows.by_id(id).is_none() {
                 return false;
-            };
+            }
             windows.make_current(id);
-            pane
-        };
-        self.show(&pane);
+        }
+        self.redraw();
         true
     }
 
@@ -649,35 +1100,67 @@ impl Session {
         true
     }
 
-    /// Puts a pane in front of the attached clients, at their size.
-    fn show(&self, pane: &Pane) {
-        if self.shown.swap(pane.id, Ordering::SeqCst) == pane.id || self.client_count() == 0 {
-            return;
-        }
-        if let Some((cols, rows)) = *self.view.lock().unwrap() {
-            pane.resize(cols, rows);
-        }
-        match &pane.backend {
-            // Under the model's lock, so the pump sends nothing of this
-            // pane's between what the screen holds and the screen itself.
-            Backend::Pty(pty) => {
-                let parser = pty.parser.lock().unwrap();
-                self.broadcast(&ServerMsg::Repaint(screen_bytes(parser.screen())));
-            }
-            Backend::Legacy(_) => {
-                self.broadcast(&ServerMsg::Repaint(
-                    LEGACY_WINDOW_NOTICE.as_bytes().to_vec(),
-                ));
-            }
+    /// Puts the current window in front of the attached clients, at their
+    /// size, whatever their terminals held.
+    fn redraw(&self) {
+        let mut shown = self.screen.lock().unwrap();
+        let screen = self.paint(&mut shown);
+        if self.client_count() > 0 {
+            self.broadcast(&ServerMsg::Repaint(screen));
         }
     }
 
-    /// A pane's program has ended. Its window ends with it, unless it failed
-    /// in a pane that keeps failures: that one stays, holding the final
-    /// screen.
+    /// The attached terminal changed size. A window of one pane needs no
+    /// repaint: its console redraws itself at the new size.
+    fn resized(&self, cols: u16, rows: u16) {
+        *self.view.lock().unwrap() = Some((cols, rows));
+        let mut shown = self.screen.lock().unwrap();
+        let screen = self.paint(&mut shown);
+        if shown.shared && self.client_count() > 0 {
+            self.broadcast(&ServerMsg::Repaint(screen));
+        }
+    }
+
+    /// The escape sequences that make a terminal show the current window
+    /// whatever it showed before, with the window fitted to the attached
+    /// terminal. `shown` is left saying what that is.
+    fn paint(&self, shown: &mut Shown) -> Vec<u8> {
+        let Some(window) = self.current_window() else {
+            return Vec::new();
+        };
+        let view = *self.view.lock().unwrap();
+        let mut panes = window.panes.lock().unwrap();
+        if let Some((cols, rows)) = view {
+            panes.resize(cols, rows);
+        }
+        shown.window = window.id;
+        shown.shared = panes.list.len() > 1;
+        if !shown.shared {
+            shown.active = None;
+            return match &panes.list[0].backend {
+                // Under the model's lock, so the pump sends nothing of this
+                // pane's between what the screen holds and the screen itself.
+                Backend::Pty(pty) => screen_bytes(pty.parser.lock().unwrap().screen()),
+                Backend::Legacy(_) => LEGACY_WINDOW_NOTICE.as_bytes().to_vec(),
+            };
+        }
+        let active = panes.active();
+        let mut screen = SHARED_SCREEN.to_vec();
+        screen.extend(panes.layout.borders(active.id));
+        for pane in &panes.list {
+            screen.extend(pane.drawn_in_place());
+        }
+        screen.extend(active.cursor());
+        shown.active = Some(active);
+        screen
+    }
+
+    /// A pane's program has ended. The pane goes, and with the last pane
+    /// its window, unless it failed in a pane that keeps failures: that one
+    /// stays, holding the final screen.
     fn pane_ended(&self, pane: &Arc<Pane>, code: i32) {
         if !pane.keeps(code) {
-            self.close_window(pane.window, code);
+            self.remove_pane(pane, code);
             return;
         }
         log(&format!(
@@ -686,11 +1169,36 @@ impl Session {
         ));
         *pane.exited.lock().unwrap() = Some(code);
         pane.release();
-        if self.window_count() == 1 {
+        if self.pane_count() == 1 {
             // There is nothing left to drive: attached clients are told, and
             // return to their shell.
             self.broadcast(&ServerMsg::Exited(code));
             self.clients.lock().unwrap().clear();
+        }
+    }
+
+    /// Takes a pane out of its window, and the window out of the session
+    /// when it was its last.
+    fn remove_pane(&self, pane: &Arc<Pane>, code: i32) {
+        let Some(window) = self.window(pane.window) else {
+            return;
+        };
+        {
+            let mut panes = window.panes.lock().unwrap();
+            if panes.list.len() > 1 {
+                if panes.remove(pane.id).is_none() {
+                    return;
+                }
+                pane.release();
+                log(&format!("window @{} lost pane %{}", window.id, pane.id));
+            } else {
+                drop(panes);
+                self.close_window(window.id, code);
+                return;
+            }
+        }
+        if !self.dying.load(Ordering::SeqCst) {
+            self.redraw();
         }
     }
 
@@ -713,39 +1221,35 @@ impl Session {
             let Some((closed, heir)) = windows.remove(id) else {
                 return;
             };
-            closed.pane.release();
+            for pane in closed.pane_list() {
+                pane.release();
+            }
             (heir, windows.list.len())
         };
         log(&format!("session {} lost window @{id}", self.name));
         if left == 0 {
             self.leave(code);
-        } else if let Some(heir) = heir {
-            if !self.dying.load(Ordering::SeqCst) {
-                self.show(&heir.pane);
-            }
+        } else if heir.is_some() && !self.dying.load(Ordering::SeqCst) {
+            self.redraw();
         }
     }
 
     /// Ends a window and its program. False when the session has none with
     /// that id.
     fn kill_window(&self, id: u32) -> bool {
-        let pane = {
-            let windows = self.windows.lock().unwrap();
-            windows.by_id(id).map(|window| window.pane.clone())
+        let Some(window) = self.window(id) else {
+            return false;
         };
-        match pane {
-            Some(pane) => {
-                self.end_pane(&pane);
-                true
-            }
-            None => false,
+        for pane in window.pane_list() {
+            self.end_pane(&pane);
         }
+        true
     }
 
     fn end_pane(&self, pane: &Arc<Pane>) {
-        // A kept pane has no program left; ending it removes its window.
+        // A kept pane has no program left; ending it removes the pane.
         match pane.exit_code() {
-            Some(code) => self.close_window(pane.window, code),
+            Some(code) => self.remove_pane(pane, code),
             None => pane.kill_program(),
         }
     }
@@ -854,7 +1358,7 @@ impl Session {
                     name: window.name(),
                     current: window.id == windows.current,
                     last: windows.last == Some(window.id),
-                    panes: vec![window.pane.facts()],
+                    panes: window.panes.lock().unwrap().facts(),
                 })
                 .collect(),
         }
@@ -1314,7 +1818,7 @@ fn start_legacy(program: &Program, history: u16, seat: Seat) -> Result<Arc<Pane>
 }
 
 /// Streams pty output into the terminal model and out to the clients
-/// attached to the session, while the pane is the one it shows.
+/// attached to the session, while the pane's window is the one it shows.
 fn spawn_pty_pump(
     pane: Arc<Pane>,
     mut reader: Box<dyn Read + Send>,
@@ -1328,17 +1832,11 @@ fn spawn_pty_pump(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let chunk = &buf[..n];
-                    // The model first, and held while the chunk goes out, so
-                    // a client attaching or a window being selected right now
-                    // cannot see a screen that is behind the live stream.
-                    let mut parser = pty.parser.lock().unwrap();
-                    parser.process(chunk);
-                    if let Some(sess) = pane.session.upgrade() {
-                        if sess.shown.load(Ordering::SeqCst) == pane.id {
-                            sess.broadcast(&ServerMsg::Output(chunk.to_vec()));
-                        }
-                    }
+                    let Some(sess) = pane.session.upgrade() else {
+                        pty.parser.lock().unwrap().process(&buf[..n]);
+                        continue;
+                    };
+                    pane.wrote(&sess, pty, &buf[..n]);
                 }
                 Err(e) => {
                     log(&format!("pty read failed: {e}"));
@@ -1398,20 +1896,25 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     }
                 },
                 ClientMsg::Attach { cols, rows } => {
-                    if pane.repaint().is_none() {
+                    if matches!(pane.backend, Backend::Legacy(_)) {
                         ServerMsg::Error(LEGACY_ATTACH_UNSUPPORTED.into()).write_to(&mut &*conn)?;
                         return Ok(());
                     }
-                    *sess.view.lock().unwrap() = Some((cols, rows));
-                    pane.resize(cols, rows);
-                    // Repaint after the resize, and before registering, so the
-                    // client sees exactly one copy of the current screen and
-                    // then only subsequent output.
-                    let screen = pane.repaint().unwrap_or_default();
+                    let fits =
+                        sess.view.lock().unwrap().replace((cols, rows)) == Some((cols, rows));
+                    // What the terminals hold stays held until the client is
+                    // registered: it sees exactly one copy of the current
+                    // screen and then only what follows it.
+                    let mut shown = sess.screen.lock().unwrap();
+                    let screen = sess.paint(&mut shown);
+                    if !fits && shown.shared {
+                        // The window was laid out anew for this terminal.
+                        sess.broadcast(&ServerMsg::Repaint(screen.clone()));
+                    }
                     ServerMsg::Repaint(screen).write_to(&mut &*conn)?;
                     // A kept session shows its last screen and how it ended,
                     // then lets the client go: there is nothing left to drive.
-                    if let Some(code) = pane.exit_code().filter(|_| sess.window_count() == 1) {
+                    if let Some(code) = pane.exit_code().filter(|_| sess.pane_count() == 1) {
                         ServerMsg::Exited(code).write_to(&mut &*conn)?;
                         return Ok(());
                     }
@@ -1428,12 +1931,10 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                         log(&format!("sending keys failed: {e:#}"));
                     }
                 }
-                ClientMsg::Resize { cols, rows } => {
-                    if addressed.is_none() {
-                        *sess.view.lock().unwrap() = Some((cols, rows));
-                    }
-                    pane.resize(cols, rows);
-                }
+                ClientMsg::Resize { cols, rows } => match &addressed {
+                    None => sess.resized(cols, rows),
+                    Some(pane) => sess.resize_window_of(pane, cols, rows),
+                },
                 ClientMsg::Detach => return Ok(()),
                 ClientMsg::Kill => {
                     sess.kill();
@@ -1496,6 +1997,26 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                 ClientMsg::RenameWindow { window, name } => {
                     done_if(sess.rename_window(window, name), window).write_to(&mut &*conn)?;
                 }
+                ClientMsg::SplitWindow(request) => {
+                    let reply = match sess.split_window(request) {
+                        Ok((window, pane)) => ServerMsg::Opened { window, pane },
+                        Err(e) => ServerMsg::Error(format!("create pane failed: {e:#}")),
+                    };
+                    reply.write_to(&mut &*conn)?;
+                }
+                ClientMsg::SelectPane(id) => {
+                    done_if_pane(sess.select_pane(id), id).write_to(&mut &*conn)?;
+                }
+                ClientMsg::StepPane { pane, step } => {
+                    let reply = match sess.step_pane(pane, step) {
+                        Ok(()) => ServerMsg::Done,
+                        Err(why) => ServerMsg::Error(why),
+                    };
+                    reply.write_to(&mut &*conn)?;
+                }
+                ClientMsg::KillPane(id) => {
+                    done_if_pane(sess.kill_pane(id), id).write_to(&mut &*conn)?;
+                }
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
                         .write_to(&mut &*conn)?;
@@ -1517,6 +2038,15 @@ fn done_if(found: bool, window: u32) -> ServerMsg {
         ServerMsg::Done
     } else {
         ServerMsg::Error(format!("can't find window: @{window}"))
+    }
+}
+
+/// The same for a pane.
+fn done_if_pane(found: bool, pane: u32) -> ServerMsg {
+    if found {
+        ServerMsg::Done
+    } else {
+        ServerMsg::Error(format!("can't find pane: %{pane}"))
     }
 }
 

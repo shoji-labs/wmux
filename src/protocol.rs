@@ -42,6 +42,10 @@ mod tag {
     pub const SELECT_WINDOW: u8 = 0x12;
     pub const KILL_WINDOW: u8 = 0x13;
     pub const RENAME_WINDOW: u8 = 0x14;
+    pub const SPLIT_WINDOW: u8 = 0x15;
+    pub const SELECT_PANE: u8 = 0x16;
+    pub const STEP_PANE: u8 = 0x17;
+    pub const KILL_PANE: u8 = 0x18;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -124,6 +128,125 @@ pub enum ClientMsg {
     KillWindow(u32),
     /// Names the window with this id.
     RenameWindow { window: u32, name: String },
+    /// Asks a session to divide a pane in two; answered with `Opened` or
+    /// `Error`.
+    SplitWindow(SplitWindow),
+    /// Makes the pane with this id the active one of its window.
+    SelectPane(u32),
+    /// Makes active the pane a step from this one leads to.
+    StepPane { pane: u32, step: PaneStep },
+    /// Ends the pane with this id, and its program.
+    KillPane(u32),
+}
+
+/// What a session needs to divide a pane in two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitWindow {
+    /// The id of the pane to divide.
+    pub pane: u32,
+    /// The new pane goes beside it (`-h`), not below it.
+    pub side_by_side: bool,
+    /// The new pane goes to the left of it or above it (`-b`).
+    pub before: bool,
+    /// Make the new pane the active one.
+    pub select: bool,
+    /// The size of the new pane (`-l`); half of the divided one when `None`.
+    pub size: Option<crate::layout::Size>,
+    /// Empty for the directory the session was started in.
+    pub directory: String,
+    /// The program and its arguments; empty for the default shell.
+    pub command: Vec<String>,
+}
+
+impl SplitWindow {
+    /// How the size is told on the wire: none, cells, or a percentage.
+    const NO_SIZE: u8 = 0;
+    const CELLS: u8 = 1;
+    const PERCENT: u8 = 2;
+
+    fn encode(&self) -> Vec<u8> {
+        use crate::layout::Size;
+        let mut out = self.pane.to_le_bytes().to_vec();
+        out.push(u8::from(self.side_by_side));
+        out.push(u8::from(self.before));
+        out.push(u8::from(self.select));
+        let (kind, amount) = match self.size {
+            None => (Self::NO_SIZE, 0),
+            Some(Size::Cells(cells)) => (Self::CELLS, cells),
+            Some(Size::Percent(percent)) => (Self::PERCENT, percent),
+        };
+        out.push(kind);
+        out.extend_from_slice(&amount.to_le_bytes());
+        put_text(&mut out, &self.directory);
+        put_words(&mut out, &self.command);
+        out
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<SplitWindow> {
+        use crate::layout::Size;
+        let mut fields = Fields(payload);
+        let pane = fields.u32()?;
+        let side_by_side = fields.flag()?;
+        let before = fields.flag()?;
+        let select = fields.flag()?;
+        let kind = fields.bytes(1)?[0];
+        let amount = fields.u16()?;
+        let size = match kind {
+            Self::NO_SIZE => None,
+            Self::CELLS => Some(Size::Cells(amount)),
+            Self::PERCENT => Some(Size::Percent(amount)),
+            other => return Err(bad(format!("unknown pane size kind {other}"))),
+        };
+        Ok(SplitWindow {
+            pane,
+            side_by_side,
+            before,
+            select,
+            size,
+            directory: fields.text()?,
+            command: fields.words()?,
+        })
+    }
+}
+
+/// From one pane of a window to another: beside it, or by the order tmux
+/// keeps them in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneStep {
+    Left,
+    Right,
+    Up,
+    Down,
+    /// The pane that was active before.
+    Last,
+    Next,
+    Previous,
+}
+
+impl PaneStep {
+    const ALL: [PaneStep; 7] = [
+        PaneStep::Left,
+        PaneStep::Right,
+        PaneStep::Up,
+        PaneStep::Down,
+        PaneStep::Last,
+        PaneStep::Next,
+        PaneStep::Previous,
+    ];
+
+    fn wire(self) -> u8 {
+        PaneStep::ALL
+            .iter()
+            .position(|step| *step == self)
+            .expect("every step is listed") as u8
+    }
+
+    fn from_wire(byte: u8) -> io::Result<PaneStep> {
+        PaneStep::ALL
+            .get(usize::from(byte))
+            .copied()
+            .ok_or_else(|| bad(format!("unknown pane step {byte}")))
+    }
 }
 
 /// What a session needs to open another window.
@@ -201,6 +324,24 @@ pub struct PaneFacts {
     pub command: String,
     /// The pane of its window that takes the keys.
     pub active: bool,
+    /// Where the pane is in its window. Zero from a server older than
+    /// panes that share a window.
+    pub left: u16,
+    pub top: u16,
+    /// The pane that was active before the active one. False from such a
+    /// server.
+    pub last: bool,
+}
+
+impl WindowFacts {
+    /// `(cols, rows)` of the window: as far as its panes reach.
+    pub fn size(&self) -> (u16, u16) {
+        let reach = |far: fn(&PaneFacts) -> u16| self.panes.iter().map(far).max().unwrap_or(0);
+        (
+            reach(|pane| pane.left + pane.cols),
+            reach(|pane| pane.top + pane.rows),
+        )
+    }
 }
 
 impl Tree {
@@ -249,6 +390,13 @@ impl Tree {
                 put_text(&mut out, &pane.command);
             }
         }
+        // What a client from before panes shared a window does not read:
+        // where each pane is, in the order above.
+        for pane in self.windows.iter().flat_map(|window| &window.panes) {
+            out.extend_from_slice(&pane.left.to_le_bytes());
+            out.extend_from_slice(&pane.top.to_le_bytes());
+            out.push(u8::from(pane.last));
+        }
         out
     }
 
@@ -283,9 +431,20 @@ impl Tree {
                     exited: exited.then_some(code),
                     command: fields.text()?,
                     active,
+                    left: 0,
+                    top: 0,
+                    last: false,
                 });
             }
             tree.windows.push(window);
+        }
+        // A server from before panes shared a window sends nothing more.
+        if !fields.0.is_empty() {
+            for pane in tree.windows.iter_mut().flat_map(|w| &mut w.panes) {
+                pane.left = fields.u16()?;
+                pane.top = fields.u16()?;
+                pane.last = fields.flag()?;
+            }
         }
         Ok(tree)
     }
@@ -641,6 +800,14 @@ impl ClientMsg {
                 put_text(&mut payload, name);
                 write_frame(w, tag::RENAME_WINDOW, &payload)
             }
+            ClientMsg::SplitWindow(request) => write_frame(w, tag::SPLIT_WINDOW, &request.encode()),
+            ClientMsg::SelectPane(id) => write_frame(w, tag::SELECT_PANE, &id.to_le_bytes()),
+            ClientMsg::StepPane { pane, step } => {
+                let mut payload = pane.to_le_bytes().to_vec();
+                payload.push(step.wire());
+                write_frame(w, tag::STEP_PANE, &payload)
+            }
+            ClientMsg::KillPane(id) => write_frame(w, tag::KILL_PANE, &id.to_le_bytes()),
         }
     }
 
@@ -697,6 +864,16 @@ impl ClientMsg {
                     name: fields.text()?,
                 })
             }
+            tag::SPLIT_WINDOW => SplitWindow::decode(&payload).map(ClientMsg::SplitWindow),
+            tag::SELECT_PANE => Fields(&payload).u32().map(ClientMsg::SelectPane),
+            tag::STEP_PANE => {
+                let mut fields = Fields(&payload);
+                Ok(ClientMsg::StepPane {
+                    pane: fields.u32()?,
+                    step: PaneStep::from_wire(fields.bytes(1)?[0])?,
+                })
+            }
+            tag::KILL_PANE => Fields(&payload).u32().map(ClientMsg::KillPane),
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -904,6 +1081,48 @@ mod tests {
             window: 4,
             name: "naïve".into(),
         });
+        roundtrip_client(ClientMsg::SplitWindow(SplitWindow {
+            pane: 7,
+            side_by_side: true,
+            before: true,
+            select: false,
+            size: Some(crate::layout::Size::Percent(30)),
+            directory: r"X:\source".into(),
+            command: vec!["cmd.exe".into(), "/k".into()],
+        }));
+        roundtrip_client(ClientMsg::SplitWindow(SplitWindow::default()));
+        roundtrip_client(ClientMsg::SelectPane(7));
+        for step in PaneStep::ALL {
+            roundtrip_client(ClientMsg::StepPane { pane: 7, step });
+        }
+        roundtrip_client(ClientMsg::KillPane(7));
+    }
+
+    /// A 0.12 server's tree ends with the last pane's command.
+    #[test]
+    fn a_tree_from_before_panes_shared_a_window_still_decodes() {
+        let pane = PaneFacts {
+            id: 8,
+            cols: 120,
+            rows: 30,
+            exited: None,
+            command: "pwsh.exe".into(),
+            active: true,
+            left: 41,
+            top: 13,
+            last: true,
+        };
+        let tree = Tree::of_one_pane(Ids::default(), 1, "pwsh".into(), pane.clone());
+        let whole = tree.encode();
+        let places = 5;
+        let older = Tree::decode(&whole[..whole.len() - places]).unwrap();
+        let at_the_corner = PaneFacts {
+            left: 0,
+            top: 0,
+            last: false,
+            ..pane
+        };
+        assert_eq!(older.windows[0].panes, [at_the_corner]);
     }
 
     #[test]
@@ -927,6 +1146,9 @@ mod tests {
                         exited: Some(exit_code),
                         command: "pwsh.exe -NoLogo".into(),
                         active: true,
+                        left: 0,
+                        top: 0,
+                        last: false,
                     }],
                 },
                 WindowFacts {
@@ -941,7 +1163,10 @@ mod tests {
                         rows: 24,
                         exited: None,
                         command: "cmd.exe".into(),
-                        active: true,
+                        active: false,
+                        left: 41,
+                        top: 13,
+                        last: true,
                     }],
                 },
             ],

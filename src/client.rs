@@ -91,8 +91,90 @@ pub struct DetachDetector {
     /// sequence turns out not to be a detach, so the session sees exactly what
     /// was typed and in the right order.
     held: Vec<u8>,
-    /// The window keys pressed after the prefix and not yet taken.
-    pressed: Vec<WindowKey>,
+    /// The keys bound to a command that were pressed after the prefix and
+    /// not yet taken.
+    pressed: Vec<BoundKey>,
+}
+
+/// A key pressed after the prefix that tmux binds to a command wmux has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundKey {
+    Window(WindowKey),
+    Pane(PaneKey),
+}
+
+impl BoundKey {
+    fn bound_to(key: &crate::input::Key) -> Option<BoundKey> {
+        if let Some(arrow) = key.arrow() {
+            return Some(BoundKey::Pane(PaneKey::Toward(arrow)));
+        }
+        let character = key.ch?;
+        WindowKey::bound_to(character)
+            .map(BoundKey::Window)
+            .or_else(|| PaneKey::bound_to(character).map(BoundKey::Pane))
+    }
+
+    /// Does to `session` what the key asks.
+    fn press(self, session: &str) -> Result<()> {
+        match self {
+            BoundKey::Window(key) => key.press(session),
+            BoundKey::Pane(key) => key.press(session),
+        }
+    }
+}
+
+/// What a key pressed after the prefix asks of the current window's panes,
+/// as tmux binds them: `%` and `"` to split, `o` and `;` for the next and
+/// the last pane, and the cursor keys for the pane that way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneKey {
+    SplitBeside,
+    SplitBelow,
+    Next,
+    Last,
+    Toward(crate::input::Arrow),
+}
+
+impl PaneKey {
+    fn bound_to(key: u8) -> Option<PaneKey> {
+        match key {
+            b'%' => Some(PaneKey::SplitBeside),
+            b'"' => Some(PaneKey::SplitBelow),
+            b'o' => Some(PaneKey::Next),
+            b';' => Some(PaneKey::Last),
+            _ => None,
+        }
+    }
+
+    /// Does to the active pane of `session`'s current window what the key
+    /// asks.
+    fn press(self, session: &str) -> Result<()> {
+        use crate::input::Arrow;
+        use crate::protocol::PaneStep;
+        let place =
+            crate::target::resolve(&format!("={session}:"), crate::target::Kind::Pane, &Running)
+                .map_err(anyhow::Error::msg)?;
+        let pane = place.pane().id;
+        let split = |side_by_side| {
+            let request = crate::protocol::SplitWindow {
+                pane,
+                side_by_side,
+                select: true,
+                ..Default::default()
+            };
+            split_window(session, request).map(|_| ())
+        };
+        match self {
+            PaneKey::SplitBeside => split(true),
+            PaneKey::SplitBelow => split(false),
+            PaneKey::Next => step_pane(session, pane, PaneStep::Next),
+            PaneKey::Last => step_pane(session, pane, PaneStep::Last),
+            PaneKey::Toward(Arrow::Left) => step_pane(session, pane, PaneStep::Left),
+            PaneKey::Toward(Arrow::Right) => step_pane(session, pane, PaneStep::Right),
+            PaneKey::Toward(Arrow::Up) => step_pane(session, pane, PaneStep::Up),
+            PaneKey::Toward(Arrow::Down) => step_pane(session, pane, PaneStep::Down),
+        }
+    }
 }
 
 /// What a key pressed after the prefix asks of the session's windows, as
@@ -154,8 +236,8 @@ impl DetachDetector {
         }
     }
 
-    /// The window keys pressed since this was last asked.
-    pub fn take_pressed(&mut self) -> Vec<WindowKey> {
+    /// The bound keys pressed since this was last asked.
+    pub fn take_pressed(&mut self) -> Vec<BoundKey> {
         std::mem::take(&mut self.pressed)
     }
 
@@ -175,6 +257,12 @@ impl DetachDetector {
 
         for key in keys {
             if self.armed {
+                if let Some(bound) = BoundKey::bound_to(&key) {
+                    self.armed = false;
+                    self.held.clear();
+                    self.pressed.push(bound);
+                    continue;
+                }
                 match key.ch {
                     // Key releases and other characterless events arrive
                     // between the prefix and the key it modifies. Hold them
@@ -192,11 +280,7 @@ impl DetachDetector {
                         self.armed = false;
                         out.append(&mut self.held);
                     }
-                    Some(c) if WindowKey::bound_to(c).is_some() => {
-                        self.armed = false;
-                        self.held.clear();
-                        self.pressed.extend(WindowKey::bound_to(c));
-                    }
+
                     Some(_) => {
                         self.armed = false;
                         out.append(&mut self.held);
@@ -527,6 +611,7 @@ pub fn tree(name: &str) -> Result<Tree> {
                 exited,
                 command,
                 active: true,
+                ..Default::default()
             },
         )),
         other => anyhow::bail!("session {name:?} did not say what it holds: {other:?}"),
@@ -558,6 +643,31 @@ pub fn rename_window(name: &str, window: u32, new_name: &str) -> Result<()> {
         name: new_name.to_string(),
     };
     done(ask_session(name, request)?)
+}
+
+/// Divides a pane of a session in two and returns the ids of the window and
+/// of the new pane.
+pub fn split_window(name: &str, request: crate::protocol::SplitWindow) -> Result<(u32, u32)> {
+    match ask_session(name, ClientMsg::SplitWindow(request))? {
+        ServerMsg::Opened { window, pane } => Ok((window, pane)),
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply to split-window: {other:?}"),
+    }
+}
+
+/// Makes the pane with this id the active one of its window.
+pub fn select_pane(name: &str, pane: u32) -> Result<()> {
+    done(ask_session(name, ClientMsg::SelectPane(pane))?)
+}
+
+/// Makes active the pane a step from the one with this id leads to.
+pub fn step_pane(name: &str, pane: u32, step: crate::protocol::PaneStep) -> Result<()> {
+    done(ask_session(name, ClientMsg::StepPane { pane, step })?)
+}
+
+/// Ends the pane with this id, and its program.
+pub fn kill_pane(name: &str, pane: u32) -> Result<()> {
+    done(ask_session(name, ClientMsg::KillPane(pane))?)
 }
 
 /// Opens a short-lived connection just to ask a pane about itself.

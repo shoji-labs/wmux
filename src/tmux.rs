@@ -39,7 +39,12 @@ pub fn variables(place: &Place) -> Variables {
     };
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     let host_short = host.split('.').next().unwrap_or_default().to_string();
-    let values: [(&str, String); 29] = [
+    let (window_cols, window_rows) = window.size();
+    let (right, bottom) = (
+        (pane.left + pane.cols).saturating_sub(1),
+        (pane.top + pane.rows).saturating_sub(1),
+    );
+    let values = [
         ("pid", tree.server_pid.to_string()),
         ("session_name", place.session.clone()),
         ("session_id", format!("${}", tree.session)),
@@ -54,11 +59,20 @@ pub fn variables(place: &Place) -> Variables {
         ("window_panes", window.panes.len().to_string()),
         ("window_flags", window_flags.to_string()),
         ("window_raw_flags", window_flags.to_string()),
-        ("window_width", pane.cols.to_string()),
-        ("window_height", pane.rows.to_string()),
+        ("window_width", window_cols.to_string()),
+        ("window_height", window_rows.to_string()),
         ("pane_index", place.pane_index().to_string()),
         ("pane_id", format!("%{}", pane.id)),
         ("pane_active", flag(pane.active)),
+        ("pane_last", flag(pane.last)),
+        ("pane_left", pane.left.to_string()),
+        ("pane_top", pane.top.to_string()),
+        ("pane_right", right.to_string()),
+        ("pane_bottom", bottom.to_string()),
+        ("pane_at_left", flag(pane.left == 0)),
+        ("pane_at_top", flag(pane.top == 0)),
+        ("pane_at_right", flag(right + 1 == window_cols)),
+        ("pane_at_bottom", flag(bottom + 1 == window_rows)),
         ("pane_width", pane.cols.to_string()),
         ("pane_height", pane.rows.to_string()),
         ("pane_dead", flag(pane.exited.is_some())),
@@ -230,6 +244,7 @@ mod tests {
                 exited: Some(exit_code),
                 command: "pwsh.exe -NoLogo".to_string(),
                 active: true,
+                ..PaneFacts::default()
             }],
         };
         let tree = Tree {

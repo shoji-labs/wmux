@@ -21,6 +21,11 @@ fn main() {
         return;
     }
 
+    // The command line parser builds every subcommand's arguments in one
+    // frame, which unoptimised no longer fits the megabyte Windows gives a
+    // main thread. Eight is what Linux gives one.
+    println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+
     let mut resource = winresource::WindowsResource::new();
     resource.set("ProductName", "wmux");
     resource.set(
@@ -73,4 +78,93 @@ fn main() {
         println!("cargo:warning=could not embed the version resource: {error}");
         println!("cargo:warning=the binary will build, but without version metadata");
     }
+
+    if let Err(error) = publish_panes() {
+        // CI sets this: a release without the library cannot split a window.
+        if std::env::var_os("WMUX_REQUIRE_PANES").is_some() {
+            panic!("could not build wmux-panes.dll: {error}");
+        }
+        println!("cargo:warning=could not build wmux-panes.dll: {error}");
+        println!("cargo:warning=wmux will build, with one pane to a window");
+    }
+}
+
+/// Compiles `panes/` (ShojiTty's viewport proxy, .NET) ahead of time into
+/// `wmux-panes.dll` and puts it beside the executable, where the server
+/// looks for it (`src/viewport.rs`).
+fn publish_panes() -> Result<(), String> {
+    use std::path::{Path, PathBuf};
+
+    const LIBRARY: &str = "wmux-panes.dll";
+    for source in ["Wmux.Panes.csproj", "HostedPane.cs", "PaneExports.cs"] {
+        println!("cargo:rerun-if-changed=panes/{source}");
+    }
+    println!("cargo:rerun-if-env-changed=WMUX_REQUIRE_PANES");
+
+    let variable = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
+    let runtime = match variable("CARGO_CFG_TARGET_ARCH")?.as_str() {
+        "x86_64" => "win-x64",
+        "aarch64" => "win-arm64",
+        other => return Err(format!("no .NET runtime is named for {other}")),
+    };
+    let out = PathBuf::from(variable("OUT_DIR")?);
+    let published = out.join("panes-published");
+
+    let mut dotnet = std::process::Command::new("dotnet");
+    dotnet
+        // No build node is kept: one would hold the environment, and the
+        // files, of the build before.
+        .args([
+            "publish",
+            "panes/Wmux.Panes.csproj",
+            "--nologo",
+            "-nr:false",
+        ])
+        .args(["-c", "Release", "-r", runtime])
+        .arg("--artifacts-path")
+        .arg(out.join("panes-artifacts"))
+        .arg("-o")
+        .arg(&published);
+    // MSBuild reads environment variables as properties, and cargo's are
+    // not meant for it.
+    for cargos in ["TARGET", "HOST", "PROFILE", "DEBUG", "OPT_LEVEL", "OUT_DIR"] {
+        dotnet.env_remove(cargos);
+    }
+    // The ahead-of-time compiler finds the linker through vcvarsall.bat,
+    // which in some Visual Studio versions expects vswhere.exe on PATH.
+    if let Some(programs) = std::env::var_os("ProgramFiles(x86)") {
+        let installer = Path::new(&programs).join(r"Microsoft Visual Studio\Installer");
+        let mut path = vec![installer];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        if let Ok(path) = std::env::join_paths(path) {
+            dotnet.env("PATH", path);
+        }
+    }
+    let output = dotnet
+        .output()
+        .map_err(|e| format!("dotnet could not be run: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stdout);
+        let last: Vec<&str> = said.lines().rev().take(8).collect();
+        return Err(last.into_iter().rev().collect::<Vec<_>>().join(" | "));
+    }
+
+    // OUT_DIR is under target/[<triple>/]<profile>/build; how far under
+    // depends on cargo's version.
+    let beside_the_exe = out
+        .ancestors()
+        .find(|above| above.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
+        .ok_or("OUT_DIR is not where cargo puts it")?;
+    std::fs::copy(published.join(LIBRARY), beside_the_exe.join(LIBRARY))
+        .map_err(|e| format!("{LIBRARY} could not be copied: {e}"))?;
+    // A test binary is not beside the executable; where, again, depends on
+    // cargo's version. The unit tests load the library from here.
+    println!(
+        "cargo:rustc-env=WMUX_PANES_BUILT={}",
+        published.join(LIBRARY).display()
+    );
+    Ok(())
 }

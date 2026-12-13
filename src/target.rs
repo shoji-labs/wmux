@@ -410,35 +410,46 @@ fn stepped(from: usize, step: i64, count: usize) -> usize {
     (from as i64 + step).rem_euclid(count as i64) as usize
 }
 
-/// The position of the pane a pane part names: its id or index, or a word
-/// for a position, all of which are the active pane while a window has one.
+/// The position of the pane a pane part names, tried in tmux's order: its
+/// id, a word for a place (`!`, `{top-left}`), a step from the active pane
+/// (`+`, `-2`), then its index.
 fn find_pane(spec: &str, window: &WindowFacts) -> Option<usize> {
-    const POSITIONS: [&str; 16] = [
-        "!",
-        "+",
-        "-",
-        "{last}",
-        "{next}",
-        "{previous}",
-        "{top}",
-        "{bottom}",
-        "{left}",
-        "{right}",
-        "{top-left}",
-        "{top-right}",
-        "{bottom-left}",
-        "{bottom-right}",
-        "{active}",
-        "{marked}",
-    ];
+    let panes = &window.panes;
     if let Some(id) = id_number(spec, PANE_SIGIL) {
-        return window.panes.iter().position(|pane| pane.id == id);
+        return panes.iter().position(|pane| pane.id == id);
     }
-    if POSITIONS.contains(&spec) {
-        return Some(active_pane(window));
+    let active = active_pane(window);
+    let (cols, rows) = window.size();
+    let (right, bottom) = (cols.saturating_sub(1), rows.saturating_sub(1));
+    let at = |x: u16, y: u16| pane_at(window, x, y);
+    match spec {
+        "!" | "{last}" => return panes.iter().position(|pane| pane.last),
+        "{active}" => return Some(active),
+        "{next}" => return Some(stepped(active, 1, panes.len())),
+        "{previous}" => return Some(stepped(active, -1, panes.len())),
+        "{top}" => return at(cols / 2, 0),
+        "{bottom}" => return at(cols / 2, bottom),
+        "{left}" => return at(0, rows / 2),
+        "{right}" => return at(right, rows / 2),
+        "{top-left}" => return at(0, 0),
+        "{top-right}" => return at(right, 0),
+        "{bottom-left}" => return at(0, bottom),
+        "{bottom-right}" => return at(right, bottom),
+        _ => {}
+    }
+    if let Some(step) = window_step(spec) {
+        return Some(stepped(active, step, panes.len()));
     }
     let index: usize = spec.parse().ok()?;
-    (index < window.panes.len()).then_some(index)
+    (index < panes.len()).then_some(index)
+}
+
+/// The position of the pane that holds a cell of the window. As in tmux,
+/// the line after a pane counts as the pane's.
+fn pane_at(window: &WindowFacts, x: u16, y: u16) -> Option<usize> {
+    window.panes.iter().position(|pane| {
+        x >= pane.left && x <= pane.left + pane.cols && y >= pane.top && y <= pane.top + pane.rows
+    })
 }
 
 #[cfg(test)]
@@ -477,6 +488,8 @@ mod tests {
             panes: vec![PaneFacts {
                 id: 100 * number + at as u32,
                 active: true,
+                cols: 80,
+                rows: 24,
                 ..PaneFacts::default()
             }],
         }
@@ -678,6 +691,49 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    /// A window of 80 by 24 split in two side by side, the right half split
+    /// again one above the other: panes 0, 1 and 2, the last one active and
+    /// the first one active before it.
+    #[test]
+    fn a_pane_among_several_is_found_by_where_it_is() {
+        let pane = |left: u16, top: u16, cols: u16, rows: u16| PaneFacts {
+            left,
+            top,
+            cols,
+            rows,
+            ..PaneFacts::default()
+        };
+        let mut split = window(0, 0, 0, SHELL);
+        split.panes = vec![
+            PaneFacts {
+                last: true,
+                ..pane(0, 0, 40, 24)
+            },
+            pane(41, 0, 39, 12),
+            PaneFacts {
+                active: true,
+                ..pane(41, 13, 39, 11)
+            },
+        ];
+        for (spec, position) in [
+            ("{top-left}", 0),
+            ("{left}", 0),
+            ("{top-right}", 1),
+            ("{bottom-right}", 2),
+            ("{right}", 1),
+            ("!", 0),
+            ("{active}", 2),
+            ("+", 0),
+            ("-", 1),
+            ("{previous}", 1),
+            ("2", 2),
+        ] {
+            assert_eq!(find_pane(spec, &split), Some(position), "{spec}");
+        }
+        assert_eq!(find_pane("3", &split), None);
+        assert_eq!(find_pane("{marked}", &split), None);
     }
 
     #[test]

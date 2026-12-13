@@ -13,11 +13,15 @@ Windows allows; a difference from tmux is a bug unless this file says why.
 Where it stands: one server process (`wmux server`, the `Hub` in
 `src/server.rs`) holds every ConPTY session and gives each session, window
 and pane its id. A session holds windows (`new-window`, `select-window`,
-`kill-window`, the prefix keys `c` `n` `p` `l` `0`-`9`); a window still holds
-one pane. An attached client is sent the raw output of the pane its session
-shows, and a repaint from that pane's model when another window is selected;
-nothing is drawn by wmux yet, which is why there are no splits and no status
-line. tmux's command names, targets and formats work against that
+`kill-window`, the prefix keys `c` `n` `p` `l` `0`-`9`) and a window holds
+panes (`split-window`, `select-pane`, `kill-pane`, the prefix keys `%` `"`
+`o` `;` and the arrows), laid out as tmux lays them out (`src/layout.rs`).
+A window of several panes is drawn: each pane's output goes through its
+viewport (`src/viewport.rs`, ShojiTty's proxy in `wmux-panes.dll`), which
+puts it inside the pane's rectangle, and wmux draws the lines between. A
+window of one pane is not: the client gets that pane's raw output, and a
+repaint from its model when the window is selected. There is no status line
+yet. tmux's command names, targets and formats work against that
 (`src/tmux.rs`, `src/target.rs`, `src/format.rs`). A default-terminal handoff
 reaches the server too:
 the `com-server` process Windows starts duplicates the console's handles into
@@ -27,12 +31,15 @@ well: a process can be attached to one console only, so the `console-host`
 process inside each hidden console reads and drives it for the server, over a
 pipe (`src/legacy.rs`).
 
-Where it is going, in order: `split-window`, the panes drawn by ShojiTty
-(a NativeAOT library the server loads); the status line, options and
-`.tmux.conf`; copy mode.
+Where it is going, in order: the rest of the pane commands (`resize-pane`,
+layouts, zoom, `swap-pane`, `confirm-before` for `prefix x`); the status
+line, options and `.tmux.conf`, at which point every window is drawn; copy
+mode.
 
 Differences from tmux that are deliberate:
 
+- A window of one pane is not drawn by wmux; see above. It ends with the
+  status line.
 - The server moves to the user's profile directory when it starts. A Windows
   process keeps its current directory from being removed or renamed.
 - A session's pipe, not only the server's, is a way in: each session listens
@@ -71,6 +78,9 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
 | `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
 | `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
+| `src/layout.rs` | tmux's layout cells: how a window is divided among its panes, the pane beside another, the lines between them. |
+| `src/viewport.rs` | Loads `wmux-panes.dll` and wraps one pane's viewport in it. |
+| `panes/` | `wmux-panes.dll`: ShojiTty's `ViewportProxy` (NuGet `ShojiTty.Terminal`) compiled ahead of time with C exports. `build.rs` publishes it beside the exe. |
 | `src/keys.rs` | Key names (`F1`, `Alt-F10`, `C-x`) to xterm VT bytes or console key records. |
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
 | `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
@@ -93,6 +103,44 @@ A session that ends inside the server must leave nothing behind
 (`Session::leave`): its listener closed, its pseudoconsole released, its
 connections hung up. A pipe name stays listed while any handle to it is open,
 and before the server existed the process exit did all of this.
+
+## Panes
+
+**Lock order: what the terminals hold (`Session::screen`), then a window's
+panes, then a pane's model, then its viewport.** Every pane's output pump
+takes the first before its model, and so does whatever repaints, which is
+what keeps output and repaints in one order for the clients. Never take
+`screen` while holding a window's panes.
+
+**A pane's viewport follows all of its output, shown or not.** The proxy
+keeps no cells, only the program's cursor, margins, rendition and modes; fed
+only while shown it would not know them when the window is split or
+selected. A repaint draws the model's screen through a second, throwaway
+proxy (`Redraw`), so the replay cannot disturb that state.
+
+**The proxy answers the program's questions to the terminal** (cursor
+position, device attributes). Those answers are written to the pane only
+when no terminal has the pane to itself; a pane alone in the shown window is
+answered by the real terminal, and two answers would be typed input.
+
+**Leaving the alternate screen redraws the pane from the model.** The proxy
+erases; tmux restores what was there.
+
+**`wmux -L name command`, never `wmux command -L name`.** After the command,
+`-L` is the command's own (`select-pane -L`), as in tmux.
+
+**The main thread's stack is 8 MB** (`build.rs`, `/STACK`). clap builds
+every subcommand in one frame; unoptimised, that passed the default megabyte
+when the pane commands were added, and every command died with a stack
+overflow before parsing.
+
+**Building `wmux-panes.dll` needs the .NET 10 SDK and the MSVC linker.**
+`build.rs` runs `dotnet publish` (NativeAOT) and copies the DLL beside the
+exe; without the SDK it warns and goes on, and `WMUX_REQUIRE_PANES=1` (CI)
+makes that an error. Visual Studio's `vcvarsall.bat` may call `vswhere.exe`
+by bare name, and `dotnet` removes the current directory from the search, so
+`build.rs` puts the installer's directory on `PATH` and keeps no build node
+(`-nr:false`), which would hold the environment of an earlier build.
 
 ## Win32 gotchas that cost real debugging time
 
