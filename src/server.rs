@@ -142,6 +142,37 @@ struct Pty {
     size: Mutex<(u16, u16)>,
 }
 
+impl Pty {
+    /// Runs `f` against the screen model without letting a vt100 panic take
+    /// the session down with it.
+    ///
+    /// vt100 0.15 can panic when a resize races streaming output. That panic
+    /// used to kill the pane's pump thread while the parser's mutex was held:
+    /// the mutex poisoned, every later lock panicked too, the pty was never
+    /// read again, and the program blocked on its next write for good (#17).
+    ///
+    /// A panic inside `f` is caught instead: the model is rebuilt empty at
+    /// the size the session has now and `None` comes back, so the pump keeps
+    /// reading and the program's next full repaint refills the screen. Keep
+    /// `f` small: on a panic everything it did is lost.
+    fn with_parser<R>(&self, f: impl FnOnce(&mut vt100::Parser) -> R) -> Option<R> {
+        // The size first, its lock dropped before the model's is taken: no
+        // path holds both, so the two mutexes can never be taken inverted.
+        let (cols, rows) = *self.size.lock().unwrap_or_else(|e| e.into_inner());
+        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut parser))) {
+            Ok(r) => Some(r),
+            Err(_) => {
+                *parser = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
+                log(&format!(
+                    "vt100 panicked; screen model reset to {cols}x{rows}"
+                ));
+                None
+            }
+        }
+    }
+}
+
 /// What happens when a session's program ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExitPolicy {
@@ -235,14 +266,22 @@ impl Pane {
     /// The program wrote `chunk`: into the model, and out to the attached
     /// clients when the pane's window is the one they are shown.
     fn wrote(&self, sess: &Session, pty: &Pty, chunk: &[u8]) {
-        // What the terminals hold first, then the model, and both held
-        // while the chunk goes out: a client attaching or a window being
-        // selected right now cannot see a screen that is behind the stream.
+        // What the terminals hold first, and held while the chunk goes out:
+        // a client attaching or a window being selected takes it too, so it
+        // cannot interleave between the model and the stream. The model is
+        // touched only inside `with_parser`, which contains a vt100 panic.
         let shown = sess.screen.lock().unwrap();
-        let mut parser = pty.parser.lock().unwrap();
-        let was_alternate = parser.screen().alternate_screen();
-        parser.process(chunk);
-        let left_alternate = was_alternate && !parser.screen().alternate_screen();
+        // The chunk into the model, and if the program left the alternate
+        // screen, what the model holds now: the viewport keeps no cells, so
+        // what the other screen covered can only come back from the model.
+        let (left_alternate, redraw) = pty
+            .with_parser(|p| {
+                let was_alternate = p.screen().alternate_screen();
+                p.process(chunk);
+                let left = was_alternate && !p.screen().alternate_screen();
+                (left, left.then(|| p.screen().contents_formatted()))
+            })
+            .unwrap_or((false, None));
 
         let on_terminals = shown.window == self.window && sess.client_count() > 0;
         if on_terminals && !shown.shared {
@@ -283,13 +322,9 @@ impl Pane {
         if showing == Showing::Hidden {
             return;
         }
-        if left_alternate {
-            // The viewport keeps no cells, so what the program's other
-            // screen covered comes back from the model.
+        if let Some(screen) = &redraw {
             if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
-                drawn
-                    .terminal
-                    .extend(viewport.redraw(&parser.screen().contents_formatted()));
+                drawn.terminal.extend(viewport.redraw(screen));
             }
         }
         if showing == Showing::Shown || left_alternate {
@@ -323,10 +358,11 @@ impl Pane {
         let Backend::Pty(pty) = &self.backend else {
             return Vec::new();
         };
-        // Under the model's lock, so the pump sends nothing of this pane's
-        // between what the screen holds and the screen itself.
-        let parser = pty.parser.lock().unwrap();
-        let screen = parser.screen().contents_formatted();
+        // Read under the model's lock, so the pump sends nothing of this
+        // pane's between what the screen holds and the screen itself.
+        let Some(screen) = pty.with_parser(|p| p.screen().contents_formatted()) else {
+            return Vec::new();
+        };
         match self.viewport.lock().unwrap().as_mut() {
             Some(viewport) => viewport.redraw(&screen),
             None => Vec::new(),
@@ -385,8 +421,9 @@ impl Pane {
                     }
                     *size = (cols, rows);
                 }
-                // vt100 takes (rows, cols).
-                pty.parser.lock().unwrap().set_size(rows, cols);
+                // vt100 takes (rows, cols). A panic here rebuilds the model
+                // at the size just stored, which is what the console has.
+                pty.with_parser(|p| p.set_size(rows, cols));
                 if self.exit_code().is_none() {
                     if let Err(e) = pty.control.lock().unwrap().resize(cols, rows) {
                         log(&format!("pty resize to {cols}x{rows} failed: {e:#}"));
@@ -442,10 +479,9 @@ impl Pane {
 
     fn snapshot(&self, scrollback: usize) -> Result<Snapshot> {
         match &self.backend {
-            Backend::Pty(pty) => Ok(Snapshot::from_vt100(
-                &mut pty.parser.lock().unwrap(),
-                scrollback,
-            )),
+            Backend::Pty(pty) => pty
+                .with_parser(|p| Snapshot::from_vt100(p, scrollback))
+                .context("the screen model was reset by a vt100 panic"),
             Backend::Legacy(legacy) => legacy.snapshot(scrollback),
         }
     }
@@ -453,7 +489,9 @@ impl Pane {
     /// The visible screen as plain text, for callers with no terminal.
     fn capture_text(&self) -> String {
         match &self.backend {
-            Backend::Pty(pty) => pty.parser.lock().unwrap().screen().contents(),
+            Backend::Pty(pty) => pty
+                .with_parser(|p| p.screen().contents())
+                .unwrap_or_default(),
             Backend::Legacy(legacy) => legacy
                 .snapshot(0)
                 .map(|s| s.to_text())
@@ -1140,7 +1178,9 @@ impl Session {
             return match &panes.list[0].backend {
                 // Under the model's lock, so the pump sends nothing of this
                 // pane's between what the screen holds and the screen itself.
-                Backend::Pty(pty) => screen_bytes(pty.parser.lock().unwrap().screen()),
+                Backend::Pty(pty) => pty
+                    .with_parser(|p| screen_bytes(p.screen()))
+                    .unwrap_or_default(),
                 Backend::Legacy(_) => LEGACY_WINDOW_NOTICE.as_bytes().to_vec(),
             };
         }
@@ -1833,7 +1873,7 @@ fn spawn_pty_pump(
                 Ok(0) => break,
                 Ok(n) => {
                     let Some(sess) = pane.session.upgrade() else {
-                        pty.parser.lock().unwrap().process(&buf[..n]);
+                        pty.with_parser(|p| p.process(&buf[..n]));
                         continue;
                     };
                     pane.wrote(&sess, pty, &buf[..n]);
@@ -2072,5 +2112,71 @@ pub fn log(message: &str) {
         .open(dir.join("wmux.log"))
     {
         let _ = writeln!(f, "[{}] {}", std::process::id(), message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubControl;
+
+    impl PtyControl for StubControl {
+        fn resize(&mut self, _cols: u16, _rows: u16) -> Result<()> {
+            Ok(())
+        }
+        fn kill(&mut self) {}
+    }
+
+    /// A `Pty` whose pty side is stubbed: these tests only use the model.
+    fn pty(cols: u16, rows: u16) -> Pty {
+        Pty {
+            parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
+            writer: Mutex::new(Box::new(Vec::<u8>::new()) as Box<dyn std::io::Write + Send>),
+            control: Mutex::new(Box::new(StubControl) as Box<dyn PtyControl>),
+            size: Mutex::new((cols, rows)),
+        }
+    }
+
+    /// A panic inside the model (what vt100 0.15 does when a resize races
+    /// streaming output) must neither escape nor poison the lock: the model
+    /// comes back empty and the next use succeeds. Before `with_parser` that
+    /// panic killed the pump thread and froze the session for good (#17).
+    #[test]
+    fn a_panicking_model_use_rebuilds_the_model_and_survives() {
+        let pty = pty(80, 24);
+        assert!(
+            pty.with_parser(|p| {
+                p.process(b"hello");
+                panic!("what vt100 0.15 does");
+            })
+            .is_none(),
+            "the caller sees the panic as None"
+        );
+
+        let text = pty
+            .with_parser(|p| p.screen().contents())
+            .expect("the next lock is not poisoned");
+        assert!(
+            text.trim().is_empty(),
+            "the model came back empty: {text:?}"
+        );
+    }
+
+    /// The rebuilt model follows the size the session has now, so a program
+    /// that repaints repaints to what the terminal actually is.
+    #[test]
+    fn the_rebuilt_model_takes_the_current_size() {
+        let pty = pty(80, 24);
+        *pty.size.lock().unwrap() = (100, 30);
+        assert!(pty
+            .with_parser(|p| {
+                p.process(b"x");
+                panic!("what vt100 0.15 does");
+            })
+            .is_none());
+
+        let (rows, cols) = pty.with_parser(|p| p.screen().size()).unwrap();
+        assert_eq!((rows, cols), (30, 100), "vt100 takes (rows, cols)");
     }
 }
