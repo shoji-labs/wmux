@@ -1,0 +1,21 @@
+is_global = true
+
+# Every allocation the PerformanceSensitive analyzers find in a method marked
+# [PerformanceSensitive] is an error; by default some are only suggestions.
+# The ids are the package's own list (CodeAnalysisRuleIds in its props).
+dotnet_diagnostic.HAA0101.severity = error
+dotnet_diagnostic.HAA0102.severity = error
+dotnet_diagnostic.HAA0201.severity = error
+dotnet_diagnostic.HAA0202.severity = error
+dotnet_diagnostic.HAA0301.severity = error
+dotnet_diagnostic.HAA0302.severity = error
+dotnet_diagnostic.HAA0303.severity = error
+dotnet_diagnostic.HAA0401.severity = error
+dotnet_diagnostic.HAA0501.severity = error
+dotnet_diagnostic.HAA0502.severity = error
+dotnet_diagnostic.HAA0503.severity = error
+dotnet_diagnostic.HAA0506.severity = error
+dotnet_diagnostic.HAA0601.severity = error
+dotnet_diagnostic.HAA0602.severity = error
+dotnet_diagnostic.HAA0603.severity = error
+dotnet_diagnostic.HAA0604.severity = error
