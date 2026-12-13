@@ -171,6 +171,22 @@ impl Pty {
             }
         }
     }
+
+    /// Gives the pane a new size and the model with it. False when the pane
+    /// already had that size.
+    fn sized(&self, cols: u16, rows: u16) -> bool {
+        {
+            let mut size = self.size.lock().unwrap();
+            if *size == (cols, rows) {
+                return false;
+            }
+            *size = (cols, rows);
+        }
+        // vt100 takes (rows, cols). A panic here rebuilds the model at the
+        // size just stored, which is what the console has.
+        self.with_parser(|p| p.set_size(rows, cols));
+        true
+    }
 }
 
 /// What happens when a session's program ends.
@@ -414,16 +430,9 @@ impl Pane {
         let rows = rows.max(1);
         match &self.backend {
             Backend::Pty(pty) => {
-                {
-                    let mut size = pty.size.lock().unwrap();
-                    if *size == (cols, rows) {
-                        return;
-                    }
-                    *size = (cols, rows);
+                if !pty.sized(cols, rows) {
+                    return;
                 }
-                // vt100 takes (rows, cols). A panic here rebuilds the model
-                // at the size just stored, which is what the console has.
-                pty.with_parser(|p| p.set_size(rows, cols));
                 if self.exit_code().is_none() {
                     if let Err(e) = pty.control.lock().unwrap().resize(cols, rows) {
                         log(&format!("pty resize to {cols}x{rows} failed: {e:#}"));
@@ -2178,5 +2187,32 @@ mod tests {
 
         let (rows, cols) = pty.with_parser(|p| p.screen().size()).unwrap();
         assert_eq!((rows, cols), (30, 100), "vt100 takes (rows, cols)");
+    }
+
+    /// The input behind #17: a narrower size cuts a wide character in half
+    /// at the right edge, and the program then writes over what is left of
+    /// it. The model must take that and keep the screen, not be reset.
+    #[test]
+    fn writing_over_a_wide_character_cut_by_a_resize_keeps_the_screen() {
+        const ROWS: u16 = 2;
+        const KEPT: &str = "あ";
+        const CUT: &str = "い";
+        const WIDE_CELLS: u16 = 2;
+        const FULL_COLS: u16 = 2 * WIDE_CELLS;
+        // One column short: the left half of `CUT` becomes the last cell.
+        const CUT_COLS: u16 = FULL_COLS - 1;
+        const OVER: &str = "x";
+        let pty = pty(FULL_COLS, ROWS);
+        pty.with_parser(|p| p.process(format!("{KEPT}{CUT}").as_bytes()))
+            .expect("two wide characters fill the row");
+
+        assert!(pty.sized(CUT_COLS, ROWS), "the size changed");
+        // Cursor positions are 1-based, so the last column is `CUT_COLS`.
+        let over_the_cut_half = format!("\x1b[1;{CUT_COLS}H{OVER}");
+        pty.with_parser(|p| p.process(over_the_cut_half.as_bytes()))
+            .expect("the model takes a write over half a wide character");
+
+        let text = pty.with_parser(|p| p.screen().contents()).unwrap();
+        assert_eq!(text.trim_end(), format!("{KEPT}{OVER}"));
     }
 }
