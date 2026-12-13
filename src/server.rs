@@ -33,11 +33,16 @@ use crate::protocol::{
     Tree, WindowFacts,
 };
 use crate::session;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{cells, Snapshot};
 use crate::viewport::{Showing, Viewport};
 
 /// How much scrollback the session model retains, in lines.
 const SCROLLBACK_LINES: usize = 10_000;
+
+/// What a screen model holds after a vt100 panic emptied it, so a capture or
+/// an attach shows why the screen is gone instead of a blank.
+const MODEL_RESET_NOTICE: &str =
+    "[wmux: this screen was lost to an internal error; it fills again as the program draws]";
 
 /// Read chunk for pty output.
 const PTY_CHUNK: usize = 8 * 1024;
@@ -135,6 +140,11 @@ impl PtyControl for OwnedPty {
     }
 }
 
+/// An empty screen model. vt100 takes (rows, cols).
+fn new_model(cols: u16, rows: u16) -> vt100::Parser {
+    vt100::Parser::new(cells(rows), cells(cols), SCROLLBACK_LINES)
+}
+
 struct Pty {
     parser: Mutex<vt100::Parser>,
     writer: Mutex<Box<dyn std::io::Write + Send>>,
@@ -146,15 +156,17 @@ impl Pty {
     /// Runs `f` against the screen model without letting a vt100 panic take
     /// the session down with it.
     ///
-    /// vt100 0.15 can panic when a resize races streaming output. That panic
-    /// used to kill the pane's pump thread while the parser's mutex was held:
-    /// the mutex poisoned, every later lock panicked too, the pty was never
-    /// read again, and the program blocked on its next write for good (#17).
+    /// vt100 0.15 panicked on a write over a wide character that a narrower
+    /// size had cut in half. That panic killed the pane's pump thread while
+    /// the parser's mutex was held: the mutex poisoned, every later lock
+    /// panicked too, the pty was never read again, and the program blocked on
+    /// its next write for good (#17).
     ///
-    /// A panic inside `f` is caught instead: the model is rebuilt empty at
-    /// the size the session has now and `None` comes back, so the pump keeps
-    /// reading and the program's next full repaint refills the screen. Keep
-    /// `f` small: on a panic everything it did is lost.
+    /// A panic inside `f` is caught instead: the model is rebuilt at the size
+    /// the session has now, holding only [`MODEL_RESET_NOTICE`], and `None`
+    /// comes back, so the pump keeps reading and the screen fills again as
+    /// the program draws. Keep `f` small: on a panic everything it did is
+    /// lost.
     fn with_parser<R>(&self, f: impl FnOnce(&mut vt100::Parser) -> R) -> Option<R> {
         // The size first, its lock dropped before the model's is taken: no
         // path holds both, so the two mutexes can never be taken inverted.
@@ -162,10 +174,17 @@ impl Pty {
         let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut parser))) {
             Ok(r) => Some(r),
-            Err(_) => {
-                *parser = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
+            Err(panic) => {
+                *parser = new_model(cols, rows);
+                parser.process(MODEL_RESET_NOTICE.as_bytes());
+                parser.process(b"\r\n");
+                let said = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("nothing");
                 log(&format!(
-                    "vt100 panicked; screen model reset to {cols}x{rows}"
+                    "vt100 panicked ({said}); screen model reset to {cols}x{rows}"
                 ));
                 None
             }
@@ -184,7 +203,7 @@ impl Pty {
         }
         // vt100 takes (rows, cols). A panic here rebuilds the model at the
         // size just stored, which is what the console has.
-        self.with_parser(|p| p.set_size(rows, cols));
+        self.with_parser(|p| p.set_size(cells(rows), cells(cols)));
         true
     }
 }
@@ -295,7 +314,10 @@ impl Pane {
                 let was_alternate = p.screen().alternate_screen();
                 p.process(chunk);
                 let left = was_alternate && !p.screen().alternate_screen();
-                (left, left.then(|| p.screen().contents_formatted()))
+                (
+                    left,
+                    left.then(|| p.screen().contents_formatted().into_bytes()),
+                )
             })
             .unwrap_or((false, None));
 
@@ -374,9 +396,9 @@ impl Pane {
         let Backend::Pty(pty) = &self.backend else {
             return Vec::new();
         };
-        // Read under the model's lock, so the pump sends nothing of this
-        // pane's between what the screen holds and the screen itself.
-        let Some(screen) = pty.with_parser(|p| p.screen().contents_formatted()) else {
+        // Every caller holds `Session::screen`, as the pump does while a chunk
+        // goes out: nothing of this pane's lands between the read and the draw.
+        let Some(screen) = pty.with_parser(|p| p.screen().contents_formatted().into_bytes()) else {
             return Vec::new();
         };
         match self.viewport.lock().unwrap().as_mut() {
@@ -500,7 +522,7 @@ impl Pane {
         match &self.backend {
             Backend::Pty(pty) => pty
                 .with_parser(|p| p.screen().contents())
-                .unwrap_or_default(),
+                .unwrap_or_else(|| MODEL_RESET_NOTICE.to_string()),
             Backend::Legacy(legacy) => legacy
                 .snapshot(0)
                 .map(|s| s.to_text())
@@ -535,7 +557,7 @@ fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
     } else {
         MAIN_BUFFER.to_vec()
     };
-    bytes.extend(screen.state_formatted());
+    bytes.extend(screen.state_formatted().into_bytes());
     bytes
 }
 
@@ -1185,8 +1207,8 @@ impl Session {
         if !shown.shared {
             shown.active = None;
             return match &panes.list[0].backend {
-                // Under the model's lock, so the pump sends nothing of this
-                // pane's between what the screen holds and the screen itself.
+                // `shown` is held, as the pump holds it while a chunk goes
+                // out: nothing of this pane's lands between read and draw.
                 Backend::Pty(pty) => pty
                     .with_parser(|p| screen_bytes(p.screen()))
                     .unwrap_or_default(),
@@ -1704,7 +1726,7 @@ fn foreign_pane(
     let pane = Pane::new(
         seat,
         Backend::Pty(Box::new(Pty {
-            parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
+            parser: Mutex::new(new_model(cols, rows)),
             writer: Mutex::new(pty.writer),
             control: Mutex::new(control),
             size: Mutex::new((cols, rows)),
@@ -1815,7 +1837,7 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
     let pane = Pane::new(
         seat,
         Backend::Pty(Box::new(Pty {
-            parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
+            parser: Mutex::new(new_model(cols, rows)),
             writer: Mutex::new(writer),
             control: Mutex::new(Box::new(OwnedPty {
                 master: Some(pair.master),
@@ -2140,24 +2162,28 @@ mod tests {
     /// A `Pty` whose pty side is stubbed: these tests only use the model.
     fn pty(cols: u16, rows: u16) -> Pty {
         Pty {
-            parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
+            parser: Mutex::new(new_model(cols, rows)),
             writer: Mutex::new(Box::new(Vec::<u8>::new()) as Box<dyn std::io::Write + Send>),
             control: Mutex::new(Box::new(StubControl) as Box<dyn PtyControl>),
             size: Mutex::new((cols, rows)),
         }
     }
 
-    /// A panic inside the model (what vt100 0.15 does when a resize races
-    /// streaming output) must neither escape nor poison the lock: the model
-    /// comes back empty and the next use succeeds. Before `with_parser` that
-    /// panic killed the pump thread and froze the session for good (#17).
+    /// A panic inside the model must neither escape nor poison the lock: the
+    /// model comes back holding only the notice and the next use succeeds.
+    /// Before `with_parser` that panic killed the pump thread and froze the
+    /// session for good (#17).
     #[test]
     fn a_panicking_model_use_rebuilds_the_model_and_survives() {
-        let pty = pty(80, 24);
+        const ROWS: u16 = 24;
+        // Wide enough that the notice is one row.
+        let cols = MODEL_RESET_NOTICE.len() as u16 + 1;
+        const LOST: &[u8] = b"hello";
+        let pty = pty(cols, ROWS);
         assert!(
             pty.with_parser(|p| {
-                p.process(b"hello");
-                panic!("what vt100 0.15 does");
+                p.process(LOST);
+                panic!("a panic inside vt100");
             })
             .is_none(),
             "the caller sees the panic as None"
@@ -2166,27 +2192,28 @@ mod tests {
         let text = pty
             .with_parser(|p| p.screen().contents())
             .expect("the next lock is not poisoned");
-        assert!(
-            text.trim().is_empty(),
-            "the model came back empty: {text:?}"
-        );
+        assert_eq!(text.trim_end(), MODEL_RESET_NOTICE);
     }
 
     /// The rebuilt model follows the size the session has now, so a program
     /// that repaints repaints to what the terminal actually is.
     #[test]
     fn the_rebuilt_model_takes_the_current_size() {
-        let pty = pty(80, 24);
-        *pty.size.lock().unwrap() = (100, 30);
+        const BUILT: (u16, u16) = (80, 24);
+        const CURRENT: (u16, u16) = (100, 30);
+        let (current_cols, current_rows) = CURRENT;
+        let pty = pty(BUILT.0, BUILT.1);
+        *pty.size.lock().unwrap() = CURRENT;
         assert!(pty
             .with_parser(|p| {
                 p.process(b"x");
-                panic!("what vt100 0.15 does");
+                panic!("a panic inside vt100");
             })
             .is_none());
 
+        // vt100 gives (rows, cols).
         let (rows, cols) = pty.with_parser(|p| p.screen().size()).unwrap();
-        assert_eq!((rows, cols), (30, 100), "vt100 takes (rows, cols)");
+        assert_eq!((cols.get(), rows.get()), (current_cols, current_rows));
     }
 
     /// The input behind #17: a narrower size cuts a wide character in half

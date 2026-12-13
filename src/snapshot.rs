@@ -12,6 +12,8 @@
 //! sessions are converted to the same encoding from the vt100 model, mapping
 //! 256-colour and RGB values to the nearest of the 16.
 
+use std::num::NonZeroU16;
+
 /// One character cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
@@ -213,27 +215,29 @@ impl Snapshot {
     /// model has them. vt100 only exposes history through its scrollback
     /// *offset*, so this pages the view upward and restores it afterwards.
     pub fn from_vt100(parser: &mut vt100::Parser, scrollback: usize) -> Snapshot {
-        let (rows, cols) = parser.screen().size();
+        let (model_rows, model_cols) = parser.screen().size();
+        let (rows, cols) = (model_rows.get(), model_cols.get());
         let (cy, cx) = parser.screen().cursor_position();
 
         let mut out: Vec<Cell> = Vec::new();
-        // vt100 0.15 computes `rows - scrollback_offset` unchecked, so an
-        // offset larger than the screen panics. Make the model temporarily
-        // taller instead: blank rows are added at the bottom and removed
-        // again, and with the width unchanged nothing is rewrapped, so the
-        // round trip leaves the content exactly as it was. At offset `n` the
-        // first `n` visible rows are then the most recent `n` history rows.
-        let want = scrollback.min((u16::MAX - rows) as usize) as u16;
+        let want = scrollback.min((u16::MAX - rows) as usize);
         let mut available = 0u16;
         if want > 0 {
-            parser.set_size(rows + want, cols);
-            parser.set_scrollback(want as usize);
-            available = parser.screen().scrollback() as u16;
-            for y in 0..available {
-                push_vt_row(&mut out, parser.screen(), y, cols);
+            // vt100 clamps the offset to the history it has.
+            parser.screen_mut().set_scrollback(want);
+            let mut offset = parser.screen().scrollback();
+            available = offset as u16;
+            // At offset `n` the view starts `n` rows back, so its first rows
+            // are history, oldest first: a screenful at a time down to 0.
+            while offset > 0 {
+                parser.screen_mut().set_scrollback(offset);
+                let history_rows = offset.min(rows as usize) as u16;
+                for y in 0..history_rows {
+                    push_vt_row(&mut out, parser.screen(), y, cols);
+                }
+                offset -= history_rows as usize;
             }
-            parser.set_scrollback(0);
-            parser.set_size(rows, cols);
+            parser.screen_mut().set_scrollback(0);
         }
         for y in 0..rows {
             push_vt_row(&mut out, parser.screen(), y, cols);
@@ -248,6 +252,11 @@ impl Snapshot {
             cells: out,
         }
     }
+}
+
+/// A count of rows or columns as vt100 takes it: never zero.
+pub(crate) fn cells(count: u16) -> NonZeroU16 {
+    NonZeroU16::new(count).unwrap_or(NonZeroU16::MIN)
 }
 
 fn push_vt_row(out: &mut Vec<Cell>, screen: &vt100::Screen, y: u16, cols: u16) {
@@ -444,7 +453,7 @@ mod tests {
 
     #[test]
     fn vt100_colours_become_console_attributes() {
-        let mut p = vt100::Parser::new(2, 10, 0);
+        let mut p = vt100::Parser::new(cells(2), cells(10), 0);
         // Bright yellow on blue, then reverse video.
         p.process(b"\x1b[93;44mZ\x1b[0m\x1b[7mR");
         let s = Snapshot::from_vt100(&mut p, 0);
@@ -473,7 +482,7 @@ mod tests {
 
     #[test]
     fn scrollback_rows_precede_the_screen() {
-        let mut p = vt100::Parser::new(2, 5, 100);
+        let mut p = vt100::Parser::new(cells(2), cells(5), 100);
         p.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
         let s = Snapshot::from_vt100(&mut p, 10);
         assert_eq!(s.history, 3);
@@ -485,7 +494,7 @@ mod tests {
 
     #[test]
     fn scrollback_pages_when_history_exceeds_the_screen() {
-        let mut p = vt100::Parser::new(2, 4, 100);
+        let mut p = vt100::Parser::new(cells(2), cells(4), 100);
         for i in 0..9 {
             p.process(format!("{i}\r\n").as_bytes());
         }
