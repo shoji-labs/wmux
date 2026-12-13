@@ -1,0 +1,27 @@
+name: Winget status
+
+# A release waits as a prerelease until winget validates its pull request
+# (release.yml). winget-pkgs cannot notify this repository, so this checks
+# every hour: a validated pull request makes its release the latest one, and
+# its merge, or a close without merging, is recorded on the release.
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Follow winget pull requests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update releases from their pull requests
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/Sync-WingetPullRequest.ps1 -Repository $env:GITHUB_REPOSITORY -Verbose
