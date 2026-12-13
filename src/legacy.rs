@@ -845,19 +845,19 @@ fn quote_arg(arg: &str, out: &mut String) {
             '"' => {
                 // Backslashes before a quote are escapes: double them, then
                 // escape the quote itself.
-                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
                 out.push('"');
                 backslashes = 0;
             }
             c => {
-                out.extend(std::iter::repeat('\\').take(backslashes));
+                out.extend(std::iter::repeat_n('\\', backslashes));
                 out.push(c);
                 backslashes = 0;
             }
         }
     }
     // Trailing backslashes precede the closing quote, so they double too.
-    out.extend(std::iter::repeat('\\').take(backslashes * 2));
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
     out.push('"');
 }
 

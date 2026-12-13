@@ -1,12 +1,12 @@
 [package]
 name = "wmux"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.85"
 description = "Terminal session persistence for Windows. Detach a console session, close the window, reattach later."
 license = "MIT"
-repository = "https://github.com/HomeOps/wmux"
-homepage = "https://github.com/HomeOps/wmux"
+repository = "https://github.com/shoji-labs/wmux"
+homepage = "https://github.com/shoji-labs/wmux"
 readme = "README.md"
 keywords = ["terminal", "conpty", "tmux", "windows", "session"]
 categories = ["command-line-utilities"]
@@ -23,7 +23,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 portable-pty = "0.8"
-vt100 = "0.15"
+vt100 = "0.18"
 
 [build-dependencies]
 # Embeds a Windows version resource and application manifest. An executable
@@ -35,7 +35,7 @@ winresource = "0.1"
 [dev-dependencies]
 # The end-to-end tests render the session's output stream to check what a user
 # would actually see, rather than substring-matching raw VT bytes.
-vt100 = "0.15"
+vt100 = "0.18"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"

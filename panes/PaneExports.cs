@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
+using Roslyn.Utilities;
 
 namespace Wmux.Panes;
 
@@ -14,6 +15,9 @@ internal static unsafe class PaneExports
 {
     private const int Ok = 0;
     private const int Failed = -1;
+
+    /// <summary>Why the keystroke path is [PerformanceSensitive]: what it allocated triggered garbage collections that stalled the echo.</summary>
+    internal const string KeystrokeLatency = "https://github.com/shoji-labs/ShojiTty/pull/31";
 
     /// <summary>A pane of rows x columns at 0-based top, left of the terminal; 0 when it cannot be made.</summary>
     [UnmanagedCallersOnly(EntryPoint = "wmux_pane_new")]
@@ -40,11 +44,25 @@ internal static unsafe class PaneExports
         }
     }
 
+    [PerformanceSensitive(KeystrokeLatency)]
     [UnmanagedCallersOnly(EntryPoint = "wmux_pane_move")]
-    public static int Move(nint pane, int top, int left, int rows, int columns) =>
-        Try(pane, hosted => hosted.Move(top, left, rows, columns));
+    public static int Move(nint pane, int top, int left, int rows, int columns)
+    {
+        try
+        {
+            Of(pane).Move(top, left, rows, columns);
+            return Ok;
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return Failed;
+        }
+    }
 
     /// <summary>The program wrote <paramref name="length"/> bytes; <paramref name="showing"/> is a <see cref="Showing"/>.</summary>
+    [PerformanceSensitive(KeystrokeLatency)]
     [UnmanagedCallersOnly(EntryPoint = "wmux_pane_output")]
     public static int Output(nint pane, byte* bytes, int length, int showing)
     {
@@ -77,10 +95,25 @@ internal static unsafe class PaneExports
         }
     }
 
+    [PerformanceSensitive(KeystrokeLatency)]
     [UnmanagedCallersOnly(EntryPoint = "wmux_pane_cursor")]
-    public static int Cursor(nint pane) => Try(pane, hosted => hosted.Cursor());
+    public static int Cursor(nint pane)
+    {
+        try
+        {
+            Of(pane).Cursor();
+            return Ok;
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return Failed;
+        }
+    }
 
     /// <summary>How many bytes the last call left: <paramref name="replies"/> 0 for the terminal, 1 for the program.</summary>
+    [PerformanceSensitive(KeystrokeLatency)]
     [UnmanagedCallersOnly(EntryPoint = "wmux_pane_pending")]
     public static int Pending(nint pane, int replies)
     {
@@ -97,6 +130,7 @@ internal static unsafe class PaneExports
     }
 
     /// <summary>Copies what the last call left into <paramref name="destination"/> and returns how many bytes that was.</summary>
+    [PerformanceSensitive(KeystrokeLatency)]
     [UnmanagedCallersOnly(EntryPoint = "wmux_pane_take")]
     public static int Take(nint pane, int replies, byte* destination, int capacity)
     {
@@ -116,24 +150,14 @@ internal static unsafe class PaneExports
         }
     }
 
+    [PerformanceSensitive(KeystrokeLatency)]
     private static HostedPane Of(nint pane) =>
-        (HostedPane)(GCHandle.FromIntPtr(pane).Target ?? throw new ArgumentException("not a pane", nameof(pane)));
+        (HostedPane)(GCHandle.FromIntPtr(pane).Target ?? NotAPane());
 
+    // A handle that is not a live pane: thrown out of the fast path.
+    private static object NotAPane() => throw new ArgumentException("not a pane");
+
+    [PerformanceSensitive(KeystrokeLatency)]
     private static ArrayBufferWriter<byte> Left(nint pane, int replies) =>
         replies == 0 ? Of(pane).Terminal : Of(pane).Replies;
-
-    private static int Try(nint pane, Action<HostedPane> act)
-    {
-        try
-        {
-            act(Of(pane));
-            return Ok;
-        }
-#pragma warning disable CA1031
-        catch (Exception)
-#pragma warning restore CA1031
-        {
-            return Failed;
-        }
-    }
 }

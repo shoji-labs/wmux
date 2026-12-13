@@ -23,6 +23,16 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(90);
 const COLS: u16 = 80;
 const ROWS: u16 = 24;
 
+/// A terminal of the size every test attaches with, to render output on.
+fn terminal_model() -> vt100::Parser {
+    use std::num::NonZeroU16;
+    vt100::Parser::new(
+        NonZeroU16::new(ROWS).expect("a terminal has rows"),
+        NonZeroU16::new(COLS).expect("a terminal has columns"),
+        0,
+    )
+}
+
 /// The `wmux` binary cargo built for this test run. Cargo sets the path;
 /// deriving it from the test executable breaks whenever the target layout
 /// changes.
@@ -105,7 +115,7 @@ fn spawn_reader(conn: Arc<PipeConn>) -> Receiver<ServerMsg> {
 /// interleaves cursor movement with the characters it echoes, so a substring
 /// search over the raw bytes is unreliable.
 fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duration) -> String {
-    let mut parser = vt100::Parser::new(ROWS, COLS, 0);
+    let mut parser = terminal_model();
     let deadline = Instant::now() + timeout;
     loop {
         if Instant::now() >= deadline {
@@ -952,7 +962,7 @@ fn a_failed_program_is_kept_with_its_last_screen_until_killed() {
     }
     .write_to(&mut &*conn)
     .expect("send attach");
-    let mut parser = vt100::Parser::new(ROWS, COLS, 0);
+    let mut parser = terminal_model();
     let mut reported = None;
     let deadline = Instant::now() + Duration::from_secs(20);
     while reported.is_none() && Instant::now() < deadline {
@@ -1428,7 +1438,7 @@ fn an_attached_client_is_shown_the_current_window_and_only_that() {
         assert!(Instant::now() < deadline, "the keys never reached {first}");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let mut hidden = vt100::Parser::new(ROWS, COLS, 0);
+    let mut hidden = terminal_model();
     while let Ok(message) = rx.recv_timeout(Duration::from_millis(500)) {
         if let ServerMsg::Repaint(bytes) | ServerMsg::Output(bytes) = message {
             hidden.process(&bytes);
@@ -1641,7 +1651,7 @@ fn an_attached_client_is_shown_every_pane_in_its_place() {
     }
     .write_to(&mut &*conn)
     .expect("send attach");
-    let mut terminal = vt100::Parser::new(ROWS, COLS, 0);
+    let mut terminal = terminal_model();
     watch_until(
         &mut terminal,
         &rx,

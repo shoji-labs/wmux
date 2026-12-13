@@ -18,7 +18,7 @@
     appears on a command line, in history, or in a log.
 
 .PARAMETER Repository
-    The repository whose secrets are set. Defaults to HomeOps/wmux.
+    The repository whose secrets are set. Defaults to shoji-labs/wmux.
 
 .PARAMETER SecretName
     The secrets to set. Defaults to WINGET_TOKEN and RELEASE_PLEASE_TOKEN.
@@ -44,7 +44,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [ValidatePattern('^[\w.-]+/[\w.-]+$')]
-    [string]$Repository = 'HomeOps/wmux',
+    [string]$Repository = 'shoji-labs/wmux',
 
     [ValidateNotNullOrEmpty()]
     [string[]]$SecretName = @('WINGET_TOKEN', 'RELEASE_PLEASE_TOKEN'),

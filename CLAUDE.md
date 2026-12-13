@@ -433,7 +433,7 @@ be in `microsoft/winget-pkgs`, so the first submission is manual:
 
 ```powershell
 winget install Microsoft.WingetCreate
-wingetcreate new https://github.com/HomeOps/wmux/releases/download/v0.3.1/wmux-0.3.1-x64.zip
+wingetcreate new https://github.com/shoji-labs/wmux/releases/download/v0.3.1/wmux-0.3.1-x64.zip
 ```
 
 Identifier is `HomeOps.wmux`. wmux ships a **portable zip**, so the manifest is

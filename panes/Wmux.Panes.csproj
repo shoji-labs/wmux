@@ -25,7 +25,16 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="ShojiTty.Terminal" Version="0.5.0" />
+    <PackageReference Include="ShojiTty.Terminal" Version="0.6.2" />
+  </ItemGroup>
+
+  <!--
+    Reports every allocation in a method marked [PerformanceSensitive]: what a keystroke's echo goes through.
+    A prerelease: the last stable one (3.3.1) reports the attribute itself as an allocation under the current compiler.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.PerformanceSensitiveAnalyzers" Version="5.0.0-1.25277.114" PrivateAssets="all" />
+    <GlobalAnalyzerConfigFiles Include="PerformanceSensitive.globalconfig" />
   </ItemGroup>
 
 </Project>
