@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.1](https://github.com/shoji-labs/wmux/compare/v0.13.0...v0.13.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* stop a session freezing for good when a resize cuts wide text ([#43](https://github.com/shoji-labs/wmux/issues/43)) ([9764f3a](https://github.com/shoji-labs/wmux/commit/9764f3a2b936b69483fdb79e1e4f9367b9db11b0))
+
+
+### Performance Improvements
+
+* stop pane redraws from stalling on garbage collection ([#45](https://github.com/shoji-labs/wmux/issues/45)) ([e0da203](https://github.com/shoji-labs/wmux/commit/e0da203f1758e4cd79ed82a6e265f331f50b5496))
+
 ## [0.13.0](https://github.com/shoji-labs/wmux/compare/v0.12.0...v0.13.0) (2026-12-13)
 
 
