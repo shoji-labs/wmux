@@ -74,6 +74,9 @@ jobs:
       PANES: target\${{ matrix.target }}\release\wmux-panes.dll
       # A release without it cannot split a window.
       WMUX_REQUIRE_PANES: 1
+      # Registers as the released wmux's terminal class (build.rs); any other
+      # build gets a class of its own, so it never takes over the release's.
+      WMUX_RELEASE_BUILD: 1
     steps:
       - uses: actions/checkout@v4
 

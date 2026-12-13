@@ -52,8 +52,17 @@ use crate::pipe::PipeConn;
 use crate::protocol::{Adoption, ClientMsg, ServerMsg};
 use crate::server::{self, ExitPolicy, ForeignPty, PtyControl};
 
-/// wmux's delegation terminal class.
-pub const WMUX_TERMINAL_CLSID: GUID = GUID::from_u128(0x01A200F4_72F9_7B41_98E3_DEE225A6B2A0);
+/// The released wmux's delegation terminal class.
+pub const RELEASE_TERMINAL_CLSID: GUID = GUID::from_u128(0x01A200F4_72F9_7B41_98E3_DEE225A6B2A0);
+/// The class of every other build: a development build registering itself,
+/// or running `com-server`, must not take the release's console windows.
+pub const DEVELOPMENT_TERMINAL_CLSID: GUID =
+    GUID::from_u128(0xED06AC38_261D_40B7_82CC_1F208C0DC155);
+/// This build's delegation terminal class.
+#[cfg(wmux_release)]
+pub const WMUX_TERMINAL_CLSID: GUID = RELEASE_TERMINAL_CLSID;
+#[cfg(not(wmux_release))]
+pub const WMUX_TERMINAL_CLSID: GUID = DEVELOPMENT_TERMINAL_CLSID;
 /// The OpenConsole each Windows Terminal package registers as its delegation
 /// console. wmux uses whichever is installed, Preview first.
 pub const PREVIEW_OPENCONSOLE_CLSID: GUID = GUID::from_u128(0x06EC847C_C0A5_46B8_92CB_7C92F6E35CD5);
@@ -420,7 +429,10 @@ unsafe fn relay(
 
     let mut tried: Vec<GUID> = Vec::new();
     for clsid in candidates {
-        if guid_eq(&clsid, &WMUX_TERMINAL_CLSID) || tried.iter().any(|t| guid_eq(t, &clsid)) {
+        // Neither wmux build is a terminal to show a console in.
+        let is_wmux = guid_eq(&clsid, &RELEASE_TERMINAL_CLSID)
+            || guid_eq(&clsid, &DEVELOPMENT_TERMINAL_CLSID);
+        if is_wmux || tried.iter().any(|t| guid_eq(t, &clsid)) {
             continue;
         }
         tried.push(clsid);
@@ -843,6 +855,14 @@ fn open_viewer(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests are development builds: they must never register, or serve, the
+    /// class the installed release answers to.
+    #[test]
+    fn a_development_build_has_a_terminal_class_of_its_own() {
+        assert!(!guid_eq(&WMUX_TERMINAL_CLSID, &RELEASE_TERMINAL_CLSID));
+        assert!(guid_eq(&WMUX_TERMINAL_CLSID, &DEVELOPMENT_TERMINAL_CLSID));
+    }
 
     #[test]
     fn a_session_is_named_after_its_program_and_pid() {
