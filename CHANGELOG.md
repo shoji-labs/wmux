@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.4](https://github.com/shoji-labs/wmux/compare/v0.13.3...v0.13.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* give the shell its screen back when detaching, as tmux does ([#54](https://github.com/shoji-labs/wmux/issues/54)) ([2a6e77d](https://github.com/shoji-labs/wmux/commit/2a6e77de2bac0289fb0ead92087c9571ac5ed5d2))
+
 ## [0.13.3](https://github.com/shoji-labs/wmux/compare/v0.13.2...v0.13.3) (2026-12-13)
 
 
