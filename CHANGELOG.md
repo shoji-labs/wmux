@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.2](https://github.com/shoji-labs/wmux/compare/v0.13.1...v0.13.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* let winget validate wmux by exiting cleanly when run without a command ([#48](https://github.com/shoji-labs/wmux/issues/48)) ([a60b80f](https://github.com/shoji-labs/wmux/commit/a60b80f9eb833e9a622923385d7a8768422e02ac))
+
 ## [0.13.1](https://github.com/shoji-labs/wmux/compare/v0.13.0...v0.13.1) (2026-12-13)
 
 
