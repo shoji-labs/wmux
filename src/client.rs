@@ -309,6 +309,9 @@ pub fn attach(name: &str) -> Result<Outcome> {
 
     // Raw mode is restored by the guard's Drop on every exit path below.
     let _raw = RawMode::enter()?;
+    // Declared after raw mode, so dropped before it: the terminal leaves the
+    // alternate screen while it still interprets escape sequences.
+    let _screen = crate::console::AlternateScreen::enter(std::io::stdout())?;
 
     let size = console_size();
     ClientMsg::Attach {

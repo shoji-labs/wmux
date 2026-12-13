@@ -72,7 +72,7 @@ const LEGACY_ATTACH_UNSUPPORTED: &str = "attach is not supported for --legacy se
 
 /// What attached clients are shown in place of a window that has no screen
 /// to send them.
-const LEGACY_WINDOW_NOTICE: &str = "\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\
+const LEGACY_WINDOW_NOTICE: &str = "\x1b[0m\x1b[H\x1b[2J\
      [wmux: a --legacy window cannot be shown yet; \
      drive it with `wmux key`, `wmux send` and `wmux capture`]";
 
@@ -309,17 +309,21 @@ impl Pane {
         // The chunk into the model, and if the program left the alternate
         // screen, what the model holds now: the viewport keeps no cells, so
         // what the other screen covered can only come back from the model.
-        let (left_alternate, redraw) = pty
+        // A program changing buffers on a terminal of its own is redrawn
+        // whole: the terminal itself stays on its alternate screen.
+        let (left_alternate, redraw, switched) = pty
             .with_parser(|p| {
                 let was_alternate = p.screen().alternate_screen();
                 p.process(chunk);
-                let left = was_alternate && !p.screen().alternate_screen();
+                let now_alternate = p.screen().alternate_screen();
+                let left = was_alternate && !now_alternate;
                 (
                     left,
                     left.then(|| p.screen().contents_formatted().into_bytes()),
+                    (was_alternate != now_alternate).then(|| screen_bytes(p.screen())),
                 )
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, None, None));
 
         let on_terminals = shown.window == self.window && sess.client_count() > 0;
         if on_terminals && !shown.shared {
@@ -328,7 +332,11 @@ impl Pane {
             if let Some(viewport) = self.viewport.lock().unwrap().as_mut() {
                 viewport.output(chunk, Showing::Hidden);
             }
-            sess.broadcast(&ServerMsg::Output(chunk.to_vec()));
+            let out = match switched {
+                Some(screen) => screen,
+                None => without_buffer_switches(chunk).into_owned(),
+            };
+            sess.broadcast(&ServerMsg::Output(out));
             return;
         }
         let focused = shown
@@ -547,18 +555,52 @@ impl Pane {
 }
 
 /// The escape sequences that make a terminal show `screen` whatever it
-/// showed before: which of its two buffers, the contents, and the input
-/// modes the program asked for.
+/// showed before: the contents, and the input modes the program asked for.
+///
+/// Whichever of its buffers the program is on, the terminal stays on the
+/// alternate screen the client switched it to: the screen is drawn over it.
 fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
-    const ALTERNATE_BUFFER: &[u8] = b"\x1b[?1049h";
-    const MAIN_BUFFER: &[u8] = b"\x1b[?1049l";
-    let mut bytes = if screen.alternate_screen() {
-        ALTERNATE_BUFFER.to_vec()
-    } else {
-        MAIN_BUFFER.to_vec()
-    };
+    const ERASED: &[u8] = b"\x1b[0m\x1b[H\x1b[2J";
+    let mut bytes = ERASED.to_vec();
     bytes.extend(screen.state_formatted().into_bytes());
     bytes
+}
+
+/// The switches between a terminal's main and alternate buffers (DECSET
+/// 1049, 1047 and 47, set or reset), exactly as programs send them.
+const BUFFER_SWITCHES: [&[u8]; 6] = [
+    b"\x1b[?1049h",
+    b"\x1b[?1049l",
+    b"\x1b[?1047h",
+    b"\x1b[?1047l",
+    b"\x1b[?47h",
+    b"\x1b[?47l",
+];
+
+/// A program's output without its buffer switches. The attached terminal is
+/// held on its alternate screen (`console::AlternateScreen`), so the shell
+/// that attached gets its screen back on detach; a program changing buffers
+/// is redrawn from the model instead (`Pane::wrote`).
+fn without_buffer_switches(chunk: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const ESC: u8 = 0x1b;
+    if !chunk.contains(&ESC) {
+        return std::borrow::Cow::Borrowed(chunk);
+    }
+    let mut kept = Vec::with_capacity(chunk.len());
+    let mut rest = chunk;
+    'scan: while let Some((&first, tail)) = rest.split_first() {
+        if first == ESC {
+            for switch in BUFFER_SWITCHES {
+                if rest.starts_with(switch) {
+                    rest = &rest[switch.len()..];
+                    continue 'scan;
+                }
+            }
+        }
+        kept.push(first);
+        rest = tail;
+    }
+    std::borrow::Cow::Owned(kept)
 }
 
 /// What an attached terminal is put into before panes are drawn on it side
@@ -2149,6 +2191,47 @@ pub fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_programs_buffer_switches_never_reach_the_terminal() {
+        let drawn_before = "prompt";
+        let drawn_after = "editor";
+        for switch in BUFFER_SWITCHES {
+            let mut chunk = drawn_before.as_bytes().to_vec();
+            chunk.extend_from_slice(switch);
+            chunk.extend_from_slice(drawn_after.as_bytes());
+            let expected = format!("{drawn_before}{drawn_after}");
+            assert_eq!(
+                without_buffer_switches(&chunk).as_ref(),
+                expected.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn other_private_modes_pass_through() {
+        let cursor_shown_then_hidden = b"\x1b[?25h\x1b[?25l\x1b[?1049";
+        assert_eq!(
+            without_buffer_switches(cursor_shown_then_hidden).as_ref(),
+            cursor_shown_then_hidden
+        );
+    }
+
+    #[test]
+    fn a_repainted_screen_keeps_the_terminal_on_its_buffer() {
+        use std::num::NonZeroU16;
+        const ROWS: NonZeroU16 = NonZeroU16::new(5).unwrap();
+        const COLS: NonZeroU16 = NonZeroU16::new(20).unwrap();
+        const NO_SCROLLBACK: usize = 0;
+        let mut parser = vt100::Parser::new(ROWS, COLS, NO_SCROLLBACK);
+        let enter_editor = b"\x1b[?1049hediting";
+        parser.process(enter_editor);
+        let repaint = screen_bytes(parser.screen());
+        assert_eq!(
+            without_buffer_switches(&repaint).as_ref(),
+            repaint.as_slice()
+        );
+    }
 
     struct StubControl;
 
