@@ -25,9 +25,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="ShojiTty.Terminal" Version="0.9.0" />
-    <PackageReference Include="ShojiTty.Hosting" Version="0.9.0" />
-    <PackageReference Include="ShojiTty.Controls" Version="0.9.0" />
+    <PackageReference Include="ShojiTty.Terminal" Version="0.10.0" />
+    <PackageReference Include="ShojiTty.Hosting" Version="0.10.0" />
+    <PackageReference Include="ShojiTty.Controls" Version="0.10.0" />
   </ItemGroup>
 
 </Project>
