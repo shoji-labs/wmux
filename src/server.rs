@@ -670,9 +670,10 @@ impl Panes {
         self.lay_out();
     }
 
-    /// Moves the borders the mouse dragged (tmux's `resize-pane -M`).
-    fn drag_border(&mut self, from: (u16, u16), to: (u16, u16)) {
-        self.layout.drag_border(from, to);
+    /// Gives a cell of the layout the size the mouse dragged the border
+    /// after it to (tmux's `resize-pane -M`).
+    fn resize_cell(&mut self, index: usize, size: u16) {
+        self.layout.resize_cell(index, size);
         self.lay_out();
     }
 
@@ -1217,11 +1218,11 @@ impl Session {
         Ok(())
     }
 
-    /// The mouse dragged from one cell of the shown window to another:
-    /// the borders it was on follow it.
-    fn drag_border(&self, from: (u16, u16), to: (u16, u16)) -> std::result::Result<(), String> {
+    /// The mouse dragged a border of the shown window: the cell before it
+    /// (numbered as the UI was given the layout) is now `size` cells.
+    fn resize_cell(&self, index: usize, size: u16) -> std::result::Result<(), String> {
         let window = self.current_window().ok_or("no current window")?;
-        window.panes.lock().unwrap().drag_border(from, to);
+        window.panes.lock().unwrap().resize_cell(index, size);
         self.show();
         Ok(())
     }
@@ -1316,7 +1317,7 @@ impl Session {
         if let Some((cols, rows)) = view {
             panes.resize(cols, rows);
         }
-        ui.window(self.id, &panes.layout.panes(), panes.active);
+        ui.window(self.id, &panes.layout.cells(), panes.active);
     }
 
     /// The room for the windows on the attached terminal changed.
@@ -1361,20 +1362,13 @@ impl Session {
             ["last-pane"] => step(PaneStep::Last),
             ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
                 .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),
-            // The UI's mouse drag, what tmux binds to `resize-pane -M`.
-            ["drag-border", cells @ ..] => {
-                match cells
-                    .iter()
-                    .map(|cell| cell.parse::<u16>())
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .as_deref()
-                {
-                    Ok([from_column, from_row, to_column, to_row]) => {
-                        self.drag_border((*from_column, *from_row), (*to_column, *to_row))
-                    }
-                    _ => Err("drag-border needs two columns and rows".to_string()),
-                }
-            }
+            // The UI's mouse drag, what tmux binds to `resize-pane -M`: a
+            // size, not a movement, so a drag reported twice or late still
+            // leaves the border where the mouse put it.
+            ["resize-cell", index, size] => match (index.parse(), size.parse()) {
+                (Ok(index), Ok(size)) => self.resize_cell(index, size),
+                _ => Err("resize-cell needs a cell and a size".to_string()),
+            },
             ["select-pane", "-t", target] => match target.strip_prefix('%').map(str::parse) {
                 Some(Ok(id)) if self.select_pane(id) => Ok(()),
                 _ => Err(format!("can't find pane: {target}")),

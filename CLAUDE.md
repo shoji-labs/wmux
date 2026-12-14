@@ -17,7 +17,11 @@ thread, its input parser, hosted in `wmux-panes.dll`. Rust keeps the
 sessions, the ConPTYs, the pipes, the screen model for reattach and
 `capture-pane`, and the tmux commands. Do not write a renderer, a control
 or an input decoder in Rust; when ShojiTty lacks one, add it to ShojiTty
-and release it.
+and release it. The same holds in `panes/`: behaviour (placing children,
+dragging a border, selecting text) is a ShojiTty control's, and wmux gives
+it only tmux's look through a template. The window is a tree of
+`SplitContainer`s built from the server's layout cells; a dragged border
+comes back as `resize-cell <cell> <size>`.
 
 Where it stands: one server process (`wmux server`, the `Hub` in
 `src/server.rs`) holds every ConPTY session and gives each session, window

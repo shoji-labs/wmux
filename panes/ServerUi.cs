@@ -60,15 +60,28 @@ internal struct SelectedCells
     public int Block;
 }
 
-/// <summary>Where the server put a pane in its window (<c>PanePlace</c> in src/server_ui.rs).</summary>
+/// <summary>
+/// A cell of a window as the server divided it (<c>LayoutCell</c> in
+/// src/server_ui.rs): a pane, or cells side by side or one above the other.
+/// A window's cells come each before the cells it is divided into.
+/// </summary>
 [StructLayout(LayoutKind.Sequential)]
-internal struct PanePlace
+internal struct LayoutCell
 {
-    public uint Pane;
+    public const int OnePane = 0;
+    public const int SideBySide = 1;
+    public const int OneAboveTheOther = 2;
+
+    public int Shape;
+
+    /// <summary>The pane, or how many cells this one is divided into.</summary>
+    public uint PaneOrCount;
     public int Top;
     public int Left;
     public int Rows;
     public int Columns;
+
+    public readonly bool IsPane => Shape == OnePane;
 }
 
 /// <summary>
@@ -109,6 +122,12 @@ internal static class ServerUi
 
     /// <summary>tmux binds prefix + Alt-arrow to <c>resize-pane -L/-R/-U/-D 5</c>.</summary>
     private const int AltResizeCells = 5;
+
+    /// <summary>tmux's <c>PANE_MINIMUM</c>: a dragged border leaves a pane a cell.</summary>
+    private const int SmallestPane = 1;
+
+    /// <summary>A split container's child sized 0 takes what is left, until the server's size is set.</summary>
+    private const int SizedLater = 0;
 
     /// <summary>tmux's default status-right clock, <c>%H:%M %d-%b-%y</c>.</summary>
     private const string StatusClock = "HH:mm dd-MMM-yy";
@@ -258,14 +277,14 @@ internal static class ServerUi
     });
 
     /// <summary>A session's current window, as the server divided it.</summary>
-    public static void WindowLaidOut(uint session, PanePlace[] places, uint active) => App.Ui.Post(() =>
+    public static void WindowLaidOut(uint session, LayoutCell[] cells, uint active) => App.Ui.Post(() =>
     {
         var shown = ShownOf(session);
-        shown.Places = places;
+        shown.Cells = cells;
         shown.Active = active;
-        foreach (var place in places)
+        foreach (var place in cells.Where(cell => cell.IsPane))
         {
-            if (Programs.TryGetValue(place.Pane, out var program))
+            if (Programs.TryGetValue(place.PaneOrCount, out var program))
             {
                 program.Resize(place.Columns, place.Rows);
             }
@@ -387,7 +406,7 @@ internal static class ServerUi
 
         public IReadOnlyList<string> Windows { get; set; } = [];
 
-        public PanePlace[] Places { get; set; } = [];
+        public LayoutCell[] Cells { get; set; } = [];
 
         public uint Active { get; set; }
     }
@@ -396,7 +415,11 @@ internal static class ServerUi
     private sealed unsafe class Client(uint id, uint session, ClientTerminal terminal)
     {
         private readonly Dictionary<uint, (TerminalPane Pane, IDisposable? Showing)> _panes = [];
-        private PaneBorders? _borders;
+        private readonly ActivePaneBorders _borders = new();
+
+        // The window as the server divided it: an element for each of its cells, in their order.
+        private Element[] _cells = [];
+        private string _division = string.Empty;
         private TaskBar? _status;
         private bool _prefixPending;
         private uint _active;
@@ -411,8 +434,6 @@ internal static class ServerUi
         {
             View = view;
             view.InputHandler = OnInput;
-            _borders = view.Screen.Add(new PaneBorders());
-            _borders.Dragged += OnBorderDragged;
             _status = view.Screen.Add(new TaskBar { Position = TaskBarPosition.BottomLeft, BarStyle = StatusStyle });
             _status.Activated += OnWindowClicked;
             ShowStatus(shown);
@@ -486,39 +507,25 @@ internal static class ServerUi
 
         public void ShowWindow(SessionShown shown)
         {
-            if (View is not { } view || _borders is null)
+            if (View is not { } view)
             {
                 return;
             }
 
-            var placed = shown.Places.Select(place => place.Pane).ToHashSet();
-            foreach (var gone in _panes.Keys.Where(pane => !placed.Contains(pane)).ToList())
+            // Cells that only changed size keep their elements, so a border
+            // being dragged stays the mouse's.
+            var division = DivisionOf(shown.Cells);
+            var divided = division != _division;
+            if (divided)
             {
-                _panes[gone].Showing?.Dispose();
-                view.Screen.Remove(_panes[gone].Pane);
-                _panes.Remove(gone);
+                Divide(view, shown.Cells);
+                _division = division;
             }
 
-            var fresh = new List<(uint Id, TerminalPane Pane)>();
-            foreach (var place in shown.Places)
-            {
-                var bounds = new Rect(place.Top, place.Left, place.Rows, place.Columns);
-                if (_panes.TryGetValue(place.Pane, out var known))
-                {
-                    known.Pane.Bounds = bounds;
-                    continue;
-                }
-
-                var pane = view.Screen.Add(new TerminalPane { Chrome = PaneChrome.None, Bounds = bounds });
-                pane.GotFocus += OnPaneFocused;
-                _panes[place.Pane] = (pane, null);
-                fresh.Add((place.Pane, pane));
-            }
-
+            Size(shown.Cells);
             _active = shown.Active;
             UpdateRight();
-            _borders.Bounds = new Rect(0, 0, Math.Max(0, view.Size.Height - StatusRows), view.Size.Width);
-            _borders.Places = shown.Places;
+            _borders.Panes = shown.Cells.Where(cell => cell.IsPane).ToArray();
             _borders.Active = shown.Active;
             if (_panes.TryGetValue(shown.Active, out var active))
             {
@@ -526,7 +533,85 @@ internal static class ServerUi
             }
 
             view.Screen.UpdateLayout();
-            foreach (var (paneId, pane) in fresh)
+            if (divided)
+            {
+                ShowPrograms(view);
+            }
+
+            view.Invalidate();
+            view.DrawFrame();
+        }
+
+        // Which panes the window has and how it is divided, whatever their sizes.
+        private static string DivisionOf(LayoutCell[] cells) =>
+            string.Join(' ', cells.Select(cell => $"{cell.Shape}:{cell.PaneOrCount}"));
+
+        // The window divided anew: a split container for each divided cell, a pane for each of the others.
+        private void Divide(TerminalView view, LayoutCell[] cells)
+        {
+            foreach (var (_, showing) in _panes.Values)
+            {
+                showing?.Dispose();
+            }
+
+            _panes.Clear();
+            if (_cells.Length > 0)
+            {
+                view.Screen.Remove(_cells[0]);
+            }
+
+            _cells = new Element[cells.Length];
+            if (cells.Length > 0)
+            {
+                var next = 0;
+                view.Screen.Add(CellElement(cells, ref next));
+            }
+        }
+
+        // The element of the cell at next and, in it, of the cells it is divided into.
+        private Element CellElement(LayoutCell[] cells, ref int next)
+        {
+            var index = next++;
+            var cell = cells[index];
+            if (cell.IsPane)
+            {
+                var pane = new TerminalPane { Chrome = PaneChrome.None };
+                pane.GotFocus += OnPaneFocused;
+                _panes[cell.PaneOrCount] = (pane, null);
+                return _cells[index] = pane;
+            }
+
+            var orientation = cell.Shape == LayoutCell.SideBySide ? SplitOrientation.Columns : SplitOrientation.Rows;
+            var split = new SplitContainer(orientation) { MinimumSize = SmallestPane, BorderTemplate = _borders };
+            split.BorderMoved += OnBorderMoved;
+            for (var child = 0; child < cell.PaneOrCount; child++)
+            {
+                split.Add(CellElement(cells, ref next), SizedLater);
+            }
+
+            return _cells[index] = split;
+        }
+
+        // Every cell takes the size the server gave it; the window's own cell, its place too.
+        private void Size(LayoutCell[] cells)
+        {
+            for (var index = 0; index < cells.Length; index++)
+            {
+                var (cell, element) = (cells[index], _cells[index]);
+                if (element.Parent is SplitContainer split)
+                {
+                    split.Resize(element, split.Orientation == SplitOrientation.Columns ? cell.Columns : cell.Rows);
+                }
+                else
+                {
+                    element.Bounds = new Rect(cell.Top, cell.Left, cell.Rows, cell.Columns);
+                }
+            }
+        }
+
+        private void ShowPrograms(TerminalView view)
+        {
+            foreach (var (paneId, (pane, _)) in _panes.ToList())
             {
                 if (Programs.TryGetValue(paneId, out var program))
                 {
@@ -534,9 +619,6 @@ internal static class ServerUi
                     _panes[paneId] = (pane, showing);
                 }
             }
-
-            view.Invalidate();
-            view.DrawFrame();
         }
 
         // A click put the focus on a pane: it becomes the session's active one.
@@ -551,8 +633,10 @@ internal static class ServerUi
             }
         }
 
-        private void OnBorderDragged(object? sender, BorderDrag drag) =>
-            RunCommand($"drag-border {drag.From.Column} {drag.From.Row} {drag.To.Column} {drag.To.Row}");
+        // The mouse dragged a border (tmux's MouseDrag1Border, bound to
+        // resize-pane -M): the server gives the cell before it that size.
+        private void OnBorderMoved(object? sender, SplitBorderMovedEventArgs e) =>
+            RunCommand($"resize-cell {Array.IndexOf(_cells, e.Before)} {e.BeforeSize}");
 
         private void OnWindowClicked(object? sender, TaskBarEntryEventArgs e)
         {
@@ -800,84 +884,45 @@ internal static class ServerUi
         }
     }
 
-    // A dragged border moved from one cell to another, in window cells.
-    private sealed record BorderDrag(CellPosition From, CellPosition To);
-
-    // The lines between the panes of a window, as tmux draws them: the
-    // cells no pane covers, joined into box-drawing lines, green around the
-    // active pane.
-    private sealed class PaneBorders : Element
+    // The borders between the panes of a window as tmux draws them: lines,
+    // green beside the active pane.
+    private sealed class ActivePaneBorders : SplitBorderTemplate
     {
-        // Where the pointer was at the press or the last move of a drag.
-        private CellPosition? _dragAt;
-
-        public PaneBorders() => Mouse += OnMouse;
-
-        // The left button is held on a border and the pointer moved: tmux's
-        // MouseDrag1Border, bound to resize-pane -M.
-        public event EventHandler<BorderDrag>? Dragged;
-
-        public PanePlace[] Places { get; set; } = [];
+        // The window's panes where the server put them, in the cells of the window.
+        public LayoutCell[] Panes { get; set; } = [];
 
         public uint Active { get; set; }
 
-        private void OnMouse(object? sender, MouseEventArgs e)
+        // Each cell of the border is a rule of its own, so that the part
+        // beside the active pane alone is green and all of it joins.
+        public override void Render(Canvas canvas, SplitContainer container, SplitBorder border)
         {
-            var at = new CellPosition(Math.Max(0, e.Row), Math.Max(0, e.Column));
-            switch (e.Action)
+            var window = container.ScreenBounds;
+            var sideBySide = border.Orientation == SplitOrientation.Columns;
+            var length = sideBySide ? canvas.Height : canvas.Width;
+            for (var along = 0; along < length; along++)
             {
-                case MouseAction.Press when e.Button == MouseButton.Left && !Places.Any(place => Covers(place, at.Row, at.Column)):
-                    _dragAt = at;
-                    e.Handled = true;
-                    break;
-                case MouseAction.Move when _dragAt is { } from:
-                    if (from != at)
-                    {
-                        _dragAt = at;
-                        Dragged?.Invoke(this, new BorderDrag(from, at));
-                    }
-
-                    e.Handled = true;
-                    break;
-                case MouseAction.Release when _dragAt is not null:
-                    _dragAt = null;
-                    e.Handled = true;
-                    break;
-            }
-        }
-
-        public override void Render(Canvas canvas)
-        {
-            if (Places.Length < 2)
-            {
-                return;
-            }
-
-            for (var row = 0; row < canvas.Height; row++)
-            {
-                for (var column = 0; column < canvas.Width; column++)
+                var (row, column) = sideBySide ? (along, border.Position) : (border.Position, along);
+                var style = BesideActive(window.Row + row, window.Column + column) ? ActiveBorderStyle : default;
+                if (sideBySide)
                 {
-                    if (IsBorder(row, column, canvas))
-                    {
-                        var style = BesideActive(row, column) ? ActiveBorderStyle : default;
-                        canvas.Write(row, column, Glyph(row, column, canvas).ToString(), style);
-                    }
+                    canvas.VerticalRule(row, column, OneCell, style);
+                }
+                else
+                {
+                    canvas.HorizontalRule(row, column, OneCell, style);
                 }
             }
         }
 
-        private bool IsBorder(int row, int column, Canvas canvas) =>
-            row >= 0 && column >= 0 && row < canvas.Height && column < canvas.Width && !Places.Any(place => Covers(place, row, column));
-
-        private static bool Covers(PanePlace place, int row, int column) =>
-            row >= place.Top && row < place.Top + place.Rows && column >= place.Left && column < place.Left + place.Columns;
+        private const int OneCell = 1;
 
         private bool BesideActive(int row, int column) =>
-            Places.Any(place => place.Pane == Active && OnBorderOf(place, row, column));
+            Panes.Any(pane => pane.PaneOrCount == Active && OnBorderOf(pane, row, column));
 
         // Whether a border cell is the pane's (tmux's screen_redraw_pane_border):
         // two panes each light half of the one line between them.
-        private bool OnBorderOf(PanePlace pane, int row, int column)
+        private bool OnBorderOf(LayoutCell pane, int row, int column)
         {
             var (endRow, endColumn) = (pane.Top + pane.Rows, pane.Left + pane.Columns);
             var beforeLeft = pane.Left != 0 && column == pane.Left - 1;
@@ -895,12 +940,12 @@ internal static class ServerUi
         // How a window of exactly two panes is divided.
         private Halves TwoPaneSplit()
         {
-            if (Places.Length != 2)
+            if (Panes.Length != 2)
             {
                 return Halves.None;
             }
 
-            var (first, second) = (Places[0], Places[1]);
+            var (first, second) = (Panes[0], Panes[1]);
             if (first.Top == second.Top && first.Rows == second.Rows)
             {
                 return Halves.SideBySide;
@@ -914,32 +959,6 @@ internal static class ServerUi
             None,
             SideBySide,
             OneAbove,
-        }
-
-        // The line through a border cell joins the border cells around it.
-        private char Glyph(int row, int column, Canvas canvas)
-        {
-            var up = IsBorder(row - 1, column, canvas);
-            var down = IsBorder(row + 1, column, canvas);
-            var left = IsBorder(row, column - 1, canvas);
-            var right = IsBorder(row, column + 1, canvas);
-            return (up || down, left || right) switch
-            {
-                (true, false) => '│',
-                (false, _) => '─',
-                (true, true) => (up, down, left, right) switch
-                {
-                    (true, true, true, true) => '┼',
-                    (false, true, true, true) => '┬',
-                    (true, false, true, true) => '┴',
-                    (true, true, false, true) => '├',
-                    (true, true, true, false) => '┤',
-                    (false, true, false, true) => '┌',
-                    (false, true, true, false) => '┐',
-                    (true, false, false, true) => '└',
-                    _ => '┘',
-                },
-            };
         }
     }
 }
