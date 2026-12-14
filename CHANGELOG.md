@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.1](https://github.com/shoji-labs/wmux/compare/v0.18.0...v0.18.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* the status line clock and titles update without a key press ([#71](https://github.com/shoji-labs/wmux/issues/71)) ([b19d6bb](https://github.com/shoji-labs/wmux/commit/b19d6bbbef368d8b0d433c4258af1904b736c2dd))
+
 ## [0.18.0](https://github.com/shoji-labs/wmux/compare/v0.17.0...v0.18.0) (2026-12-14)
 
 
