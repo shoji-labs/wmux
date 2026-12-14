@@ -74,6 +74,14 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooSmall;
 
+/// What a cell is, for [`Layout::cells`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Pane(u32),
+    /// Divided `Split`'s way into this many cells, which follow it.
+    Divided(Split, usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Content {
     Pane(u32),
@@ -195,39 +203,24 @@ impl Layout {
         }
     }
 
-    /// The mouse dragged from `from` to `to` (column, row): every border
-    /// it was on follows it, as tmux's `cmd_resize_pane_mouse_update`
-    /// moves them, each pane checked against the layout as it is by then.
-    pub fn drag_border(&mut self, from: (u16, u16), to: (u16, u16)) {
-        let (last_column, last_row) = (i32::from(from.0), i32::from(from.1));
-        let (column, row) = (i32::from(to.0), i32::from(to.1));
-        for (pane, _) in self.panes() {
-            let Some((_, top, right, bottom)) = self.edges_of(pane) else {
-                continue;
-            };
-            if right == last_column && top <= 1 + last_row && bottom >= last_row {
-                self.resize_pane(pane, Split::LeftRight, column - last_column, false);
-            }
-            let Some((left, _, right, bottom)) = self.edges_of(pane) else {
-                continue;
-            };
-            if bottom == last_row && left <= 1 + last_column && right >= last_column {
-                self.resize_pane(pane, Split::TopBottom, row - last_row, false);
-            }
+    /// The mouse dragged the border after a cell until the cell was `size`
+    /// cells along the row or column it is in: the border moves as tmux's
+    /// `cmd_resize_pane_mouse_update` moves it, without taking from the
+    /// cells before. `index` is the cell's place in [`Layout::cells`].
+    /// Nothing when no cell is there, or it has no border after it.
+    pub fn resize_cell(&mut self, index: usize, size: u16) {
+        let mut next = 0;
+        if resize_at(&mut self.root, &mut next, index, size) {
+            fix_offsets(&mut self.root);
         }
     }
 
-    /// A pane's left, top, right and bottom edges; right and bottom are
-    /// the border cells after it.
-    fn edges_of(&self, pane: u32) -> Option<(i32, i32, i32, i32)> {
-        let rect = self.rect(pane)?;
-        let (left, top) = (i32::from(rect.left), i32::from(rect.top));
-        Some((
-            left,
-            top,
-            left + i32::from(rect.cols),
-            top + i32::from(rect.rows),
-        ))
+    /// Every cell, each before the cells it is divided into: what the UI
+    /// builds the window from.
+    pub fn cells(&self) -> Vec<(Shape, Rect)> {
+        let mut cells = Vec::new();
+        collect_cells(&self.root, &mut cells);
+        cells
     }
 
     /// The pane across `pane`'s border in a direction, past the window's
@@ -288,6 +281,18 @@ fn collect(cell: &Cell, panes: &mut Vec<(u32, Rect)>) {
     match &cell.content {
         Content::Pane(id) => panes.push((*id, cell.rect)),
         Content::Cells(_, cells) => cells.iter().for_each(|cell| collect(cell, panes)),
+    }
+}
+
+fn collect_cells(cell: &Cell, cells: &mut Vec<(Shape, Rect)>) {
+    match &cell.content {
+        Content::Pane(id) => cells.push((Shape::Pane(*id), cell.rect)),
+        Content::Cells(split, children) => {
+            cells.push((Shape::Divided(*split, children.len()), cell.rect));
+            children
+                .iter()
+                .for_each(|child| collect_cells(child, cells));
+        }
     }
 }
 
@@ -437,6 +442,13 @@ fn resize_under(
     } else {
         at
     };
+    move_border(cells, at, split, change, opposite);
+    Some(true)
+}
+
+/// tmux's `layout_resize_layout`: the border after cell `at` moves by
+/// `change`, as far as the cells can shrink.
+fn move_border(cells: &mut [Cell], at: usize, split: Split, change: i32, opposite: bool) {
     let mut needed = change;
     while needed != 0 {
         let moved = if change > 0 {
@@ -449,7 +461,30 @@ fn resize_under(
         }
         needed -= change.signum() * i32::from(moved);
     }
-    Some(true)
+}
+
+/// Gives the cell numbered `index` the `size` it was dragged to, by moving
+/// the border after it. `next` numbers the cells as [`Layout::cells`] lists
+/// them. Whether the cell is under `cell`.
+fn resize_at(cell: &mut Cell, next: &mut usize, index: usize, size: u16) -> bool {
+    *next += 1;
+    let Content::Cells(split, cells) = &mut cell.content else {
+        return false;
+    };
+    let split = *split;
+    for at in 0..cells.len() {
+        if *next == index {
+            if at + 1 < cells.len() {
+                let change = i32::from(size) - i32::from(cells[at].rect.size(split));
+                move_border(cells, at, split, change, false);
+            }
+            return true;
+        }
+        if resize_at(&mut cells[at], next, index, size) {
+            return true;
+        }
+    }
+    false
 }
 
 /// tmux's `layout_resize_pane_grow`: `at` grows by up to `needed`, taken
@@ -819,48 +854,50 @@ mod tests {
         assert_eq!(layout, before);
     }
 
+    /// Where [`Layout::cells`] lists the cells of `side_by_side`: the window
+    /// first, then its two panes.
+    const FIRST_CELL: usize = 1;
+    const SECOND_CELL: usize = 2;
+
     #[test]
-    fn a_dragged_border_follows_the_mouse() {
+    fn a_dragged_border_leaves_the_cell_before_it_the_size_it_was_dragged_to() {
         const FIRST_COLS: u16 = 40;
         const DRAG: u16 = 7;
-        const ANY_ROW: u16 = 10;
-        let border = FIRST_COLS; // the column after the first pane
         let mut layout = side_by_side();
 
-        layout.drag_border((border, ANY_ROW), (border + DRAG, ANY_ROW));
+        layout.resize_cell(FIRST_CELL, FIRST_COLS + DRAG);
         assert_eq!(
             layout.rect(FIRST).map(|first| first.cols),
             Some(FIRST_COLS + DRAG)
         );
 
-        layout.drag_border((border + DRAG, ANY_ROW), (border, ANY_ROW));
+        layout.resize_cell(FIRST_CELL, FIRST_COLS);
         assert_eq!(layout.rect(FIRST).map(|first| first.cols), Some(FIRST_COLS));
     }
 
     #[test]
-    fn a_drag_off_the_border_moves_nothing() {
-        const INSIDE_FIRST: u16 = 20;
-        const DRAG: u16 = 7;
-        const ANY_ROW: u16 = 10;
+    fn a_cell_with_no_border_after_it_stays_as_it_is() {
+        const WINDOW: usize = 0;
+        const NO_SUCH_CELL: usize = 9;
+        const ANY_SIZE: u16 = 7;
         let mut layout = side_by_side();
         let before = layout.clone();
-        layout.drag_border((INSIDE_FIRST, ANY_ROW), (INSIDE_FIRST + DRAG, ANY_ROW));
-        assert_eq!(layout, before);
+        for cell in [WINDOW, SECOND_CELL, NO_SUCH_CELL] {
+            layout.resize_cell(cell, ANY_SIZE);
+            assert_eq!(layout, before);
+        }
     }
 
     #[test]
     fn a_dragged_border_stops_at_the_pane_after_it() {
         // tmux drags without `opposite`: once the pane after the border is
         // as small as it gets, the border before it stays where it is.
-        const ANY_ROW: u16 = 10;
         let mut layout = side_by_side();
         layout
             .split(SECOND, THIRD, Split::LeftRight, false, None)
             .unwrap();
         let first = layout.rect(FIRST);
-        let second = layout.rect(SECOND).unwrap();
-        let border = second.left + second.cols;
-        layout.drag_border((border, ANY_ROW), (COLS - 1, ANY_ROW));
+        layout.resize_cell(SECOND_CELL, COLS);
         assert_eq!(
             layout.rect(THIRD).map(|third| third.cols),
             Some(PANE_MINIMUM)
@@ -872,18 +909,81 @@ mod tests {
     fn a_border_between_panes_one_above_the_other_drags_up_and_down() {
         const DRAG: u16 = 2;
         const SECOND_ROWS: u16 = 12;
-        const INSIDE_COLUMN: u16 = 60;
+        /// FIRST beside a column of SECOND above THIRD: the window, FIRST,
+        /// the column, then SECOND.
+        const SECOND_IN_THE_COLUMN: usize = 3;
+        let mut layout = side_by_side();
+        layout
+            .split(SECOND, THIRD, Split::TopBottom, false, None)
+            .unwrap();
+        layout.resize_cell(SECOND_IN_THE_COLUMN, SECOND_ROWS + DRAG);
+        assert_eq!(
+            layout.rect(SECOND).map(|second| second.rows),
+            Some(SECOND_ROWS + DRAG)
+        );
+    }
+
+    #[test]
+    fn a_border_beside_divided_cells_moves_the_whole_cell_before_it() {
+        // A column of two rows, each a pair of panes side by side, with a
+        // pane beside the column: the border after the column is no pane's
+        // own, and every pair in the column follows it.
+        const FOURTH: u32 = 3;
+        const BESIDE: u32 = 4;
+        const DRAG: u16 = 4;
+        /// The window first, then the column.
+        const COLUMN: usize = 1;
+        let mut layout = window();
+        layout
+            .split(FIRST, BESIDE, Split::LeftRight, false, None)
+            .unwrap();
+        layout
+            .split(FIRST, THIRD, Split::TopBottom, false, None)
+            .unwrap();
+        layout
+            .split(FIRST, SECOND, Split::LeftRight, false, None)
+            .unwrap();
+        layout
+            .split(THIRD, FOURTH, Split::LeftRight, false, None)
+            .unwrap();
+        let beside = layout.rect(BESIDE).unwrap();
+        let column_cols = beside.left - BORDER;
+        let right_edge = |layout: &Layout, pane| {
+            let rect = layout.rect(pane).unwrap();
+            rect.left + rect.cols
+        };
+
+        layout.resize_cell(COLUMN, column_cols + DRAG);
+
+        assert_eq!(
+            layout.rect(BESIDE).map(|rect| (rect.left, rect.cols)),
+            Some((beside.left + DRAG, beside.cols - DRAG))
+        );
+        assert_eq!(right_edge(&layout, SECOND), column_cols + DRAG);
+        assert_eq!(right_edge(&layout, FOURTH), column_cols + DRAG);
+    }
+
+    #[test]
+    fn the_cells_are_listed_each_before_what_it_is_divided_into() {
+        const HALVES: usize = 2;
         // FIRST beside a column of SECOND above THIRD.
         let mut layout = side_by_side();
         layout
             .split(SECOND, THIRD, Split::TopBottom, false, None)
             .unwrap();
-        let border = SECOND_ROWS; // the row after SECOND
-        layout.drag_border((INSIDE_COLUMN, border), (INSIDE_COLUMN, border + DRAG));
+        let cells = layout.cells();
+        let shapes: Vec<Shape> = cells.iter().map(|(shape, _)| *shape).collect();
         assert_eq!(
-            layout.rect(SECOND).map(|second| second.rows),
-            Some(SECOND_ROWS + DRAG)
+            shapes,
+            [
+                Shape::Divided(Split::LeftRight, HALVES),
+                Shape::Pane(FIRST),
+                Shape::Divided(Split::TopBottom, HALVES),
+                Shape::Pane(SECOND),
+                Shape::Pane(THIRD),
+            ]
         );
+        assert_eq!(cells[0].1, rect(0, 0, COLS, ROWS));
     }
 
     #[test]

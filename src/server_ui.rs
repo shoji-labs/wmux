@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use crate::layout::Rect;
+use crate::layout::{Rect, Shape, Split};
 
 const LIBRARY: &str = "wmux-panes.dll";
 
@@ -173,21 +173,51 @@ struct SelectedCells {
     block: i32,
 }
 
-/// Where a pane is in its window (`PanePlace` in `panes/ServerUi.cs`).
+/// A cell of a window's layout (`LayoutCell` in `panes/ServerUi.cs`): a
+/// pane, or a cell divided into the cells that follow it.
 #[repr(C)]
-struct PanePlace {
-    pane: u32,
+struct LayoutCell {
+    shape: i32,
+    /// The pane's id, or how many cells a divided cell holds.
+    pane_or_count: u32,
     top: i32,
     left: i32,
     rows: i32,
     cols: i32,
 }
 
+impl LayoutCell {
+    const PANE: i32 = 0;
+    const SIDE_BY_SIDE: i32 = 1;
+    const ONE_ABOVE_THE_OTHER: i32 = 2;
+
+    fn of(shape: Shape, rect: Rect) -> LayoutCell {
+        let (shape, pane_or_count) = match shape {
+            Shape::Pane(pane) => (Self::PANE, pane),
+            Shape::Divided(split, cells) => (
+                match split {
+                    Split::LeftRight => Self::SIDE_BY_SIDE,
+                    Split::TopBottom => Self::ONE_ABOVE_THE_OTHER,
+                },
+                u32::try_from(cells).unwrap_or(u32::MAX),
+            ),
+        };
+        LayoutCell {
+            shape,
+            pane_or_count,
+            top: i32::from(rect.top),
+            left: i32::from(rect.left),
+            rows: i32::from(rect.rows),
+            cols: i32::from(rect.cols),
+        }
+    }
+}
+
 type Start = unsafe extern "C" fn(*const Callbacks, u8) -> i32;
 type PaneNew = unsafe extern "C" fn(u32, i32, i32) -> i32;
 type Bytes = unsafe extern "C" fn(u32, *const u8, i32) -> i32;
 type One = unsafe extern "C" fn(u32) -> i32;
-type Window = unsafe extern "C" fn(u32, *const PanePlace, i32, u32) -> i32;
+type Window = unsafe extern "C" fn(u32, *const LayoutCell, i32, u32) -> i32;
 type ClientAttach = unsafe extern "C" fn(u32, u32, i32, i32) -> i32;
 type Size = unsafe extern "C" fn(u32, i32, i32) -> i32;
 
@@ -311,21 +341,17 @@ impl Ui {
         unsafe { (self.session)(session, status.as_ptr(), len(status.as_bytes())) };
     }
 
-    /// A session's current window: where each pane is, and the active one.
-    pub fn window(&self, session: u32, places: &[(u32, Rect)], active: u32) {
-        let places: Vec<PanePlace> = places
+    /// A session's current window: its layout's cells, each before the
+    /// cells it is divided into ([`crate::layout::Layout::cells`]), and the
+    /// active pane.
+    pub fn window(&self, session: u32, cells: &[(Shape, Rect)], active: u32) {
+        let cells: Vec<LayoutCell> = cells
             .iter()
-            .map(|(pane, rect)| PanePlace {
-                pane: *pane,
-                top: i32::from(rect.top),
-                left: i32::from(rect.left),
-                rows: i32::from(rect.rows),
-                cols: i32::from(rect.cols),
-            })
+            .map(|(shape, rect)| LayoutCell::of(*shape, *rect))
             .collect();
-        let count = i32::try_from(places.len()).unwrap_or(i32::MAX);
-        // SAFETY: an array of `count` places, copied before the call returns.
-        unsafe { (self.window)(session, places.as_ptr(), count, active) };
+        let count = i32::try_from(cells.len()).unwrap_or(i32::MAX);
+        // SAFETY: an array of `count` cells, copied before the call returns.
+        unsafe { (self.window)(session, cells.as_ptr(), count, active) };
     }
 
     /// A client attached to `session` with a terminal of `cols` by `rows`.
@@ -486,6 +512,7 @@ extern "C" fn command(client: u32, start: *const u8, length: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Layout;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -634,33 +661,28 @@ mod tests {
         panic!("never showed {text:?}:\n{}", screen_of(client));
     }
 
+    /// A window of the test terminal's size, divided into `panes` side by
+    /// side as the server divides one.
+    fn side_by_side(panes: &[u32]) -> Layout {
+        let mut layout = Layout::of_one_pane(panes[0], COLS, ROWS - STATUS_ROWS);
+        for pair in panes.windows(2) {
+            layout
+                .split(pair[0], pair[1], Split::LeftRight, false, None)
+                .expect("room for the panes of a test");
+        }
+        layout
+    }
+
     /// Each test its own session, panes and client, since they share one UI:
     /// `panes` side by side, the first active, then a client attached.
     fn attached(session: u32, panes: &[u32], client: u32) -> &'static Ui {
         let ui = ui();
-        let window_rows = ROWS - STATUS_ROWS;
-        let width = (COLS - 1) / panes.len() as u16;
-        let places: Vec<(u32, Rect)> = panes
-            .iter()
-            .enumerate()
-            .map(|(at, pane)| {
-                let left = at as u16 * (width + 1); // a border column between
-                (
-                    *pane,
-                    Rect {
-                        left,
-                        top: 0,
-                        cols: if panes.len() == 1 { COLS } else { width },
-                        rows: window_rows,
-                    },
-                )
-            })
-            .collect();
-        for (pane, rect) in &places {
-            ui.pane_new(*pane, rect.cols, rect.rows);
+        let layout = side_by_side(panes);
+        for (pane, rect) in layout.panes() {
+            ui.pane_new(pane, rect.cols, rect.rows);
         }
         ui.session(session, SESSION_NAME, &["0:pwsh*".to_string()]);
-        ui.window(session, &places, panes[0]);
+        ui.window(session, &layout.cells(), panes[0]);
         ui.client_attach(client, session, COLS, ROWS);
         until(shown(client, "remembered"), "drew the remembered screen");
         ui
@@ -753,6 +775,26 @@ mod tests {
         until(shown(CLIENT, VERTICAL), "drew the border");
     }
 
+    #[test]
+    fn a_pane_divided_again_joins_its_border_to_the_one_beside_it() {
+        const SESSION: u32 = 13;
+        const LEFT: u32 = 115;
+        const ABOVE: u32 = 116;
+        const BELOW: u32 = 117;
+        const CLIENT: u32 = 213;
+        /// Where the line between the panes at the right meets the line at their left.
+        const JOINED: &str = "├";
+        let ui = attached(SESSION, &[LEFT, ABOVE], CLIENT);
+        let mut layout = side_by_side(&[LEFT, ABOVE]);
+        layout
+            .split(ABOVE, BELOW, Split::TopBottom, false, None)
+            .expect("room for a pane below");
+        let below = layout.rect(BELOW).expect("the new pane is in the layout");
+        ui.pane_new(BELOW, below.cols, below.rows);
+        ui.window(SESSION, &layout.cells(), LEFT);
+        until_on_screen(CLIENT, JOINED);
+    }
+
     /// An SGR mouse report (xterm's 1006): `button` as the terminal codes
     /// it, at a 0-based cell, pressed or moved (`M`) or released (`m`).
     fn mouse(button: u8, column: u16, row: u16, end: char) -> Vec<u8> {
@@ -770,12 +812,17 @@ mod tests {
         const LEFT_DRAGGED: u8 = LEFT_BUTTON + 32;
         const ANY_ROW: u16 = 4;
         const DRAG: u16 = 3;
+        /// The window's cell comes first, then the cells it is divided into.
+        const LEFT_CELL: usize = 1;
         let ui = attached(SESSION, &[LEFT, RIGHT], CLIENT);
-        let border = (COLS - 1) / 2; // as `attached` lays two panes out
+        let border = side_by_side(&[LEFT, RIGHT])
+            .rect(LEFT)
+            .map(|left| left.cols) // the column after the left pane
+            .expect("the left pane is in the layout");
         ui.client_input(CLIENT, &mouse(LEFT_BUTTON, border, ANY_ROW, 'M'));
         ui.client_input(CLIENT, &mouse(LEFT_DRAGGED, border + DRAG, ANY_ROW, 'M'));
         ui.client_input(CLIENT, &mouse(LEFT_BUTTON, border + DRAG, ANY_ROW, 'm'));
-        let dragged = format!("drag-border {border} {ANY_ROW} {} {ANY_ROW}", border + DRAG);
+        let dragged = format!("resize-cell {LEFT_CELL} {}", border + DRAG);
         until(
             |asked| *asked == Asked::Command(CLIENT, dragged.clone()),
             "asked to drag the border",

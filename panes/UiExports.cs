@@ -61,13 +61,13 @@ internal static unsafe class UiExports
         }
     }
 
-    /// <summary>A session's current window: <paramref name="count"/> places, and its active pane.</summary>
+    /// <summary>A session's current window: its <paramref name="count"/> cells, and its active pane.</summary>
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_window")]
-    public static int Window(uint session, PanePlace* places, int count, uint active)
+    public static int Window(uint session, LayoutCell* cells, int count, uint active)
     {
         try
         {
-            ServerUi.WindowLaidOut(session, new ReadOnlySpan<PanePlace>(places, count).ToArray(), active);
+            ServerUi.WindowLaidOut(session, new ReadOnlySpan<LayoutCell>(cells, count).ToArray(), active);
             return Ok;
         }
 #pragma warning disable CA1031
