@@ -1,6 +1,6 @@
 [package]
 name = "wmux"
-version = "0.16.1"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Terminal session persistence for Windows. Detach a console session, close the window, reattach later."

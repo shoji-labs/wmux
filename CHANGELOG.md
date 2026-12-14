@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/shoji-labs/wmux/compare/v0.16.1...v0.17.0) (2026-12-14)
+
+
+### Features
+
+* the status line shows the active pane's title and the time, as tmux does ([#67](https://github.com/shoji-labs/wmux/issues/67)) ([8e0b7d3](https://github.com/shoji-labs/wmux/commit/8e0b7d3734e5c211ceb5343fa4233b5df142c8d8))
+
 ## [0.16.1](https://github.com/shoji-labs/wmux/compare/v0.16.0...v0.16.1) (2026-12-14)
 
 
