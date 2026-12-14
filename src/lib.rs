@@ -34,6 +34,7 @@ pub mod pipe;
 pub mod protocol;
 pub mod run;
 pub mod server;
+pub mod server_ui;
 pub mod session;
 pub mod snapshot;
 pub mod target;

@@ -45,7 +45,7 @@ type Cursor = unsafe extern "C" fn(Handle) -> i32;
 type Pending = unsafe extern "C" fn(Handle, i32) -> i32;
 type Take = unsafe extern "C" fn(Handle, i32, *mut u8, i32) -> i32;
 /// An export before it is known for what it is.
-type Export = unsafe extern "system" fn() -> isize;
+pub(crate) type Export = unsafe extern "system" fn() -> isize;
 
 /// The library's exports (`panes/PaneExports.cs`).
 struct Library {
@@ -76,8 +76,27 @@ pub fn unavailable() -> Option<&'static str> {
     library().as_ref().err().map(String::as_str)
 }
 
-impl Library {
-    fn load() -> Result<Library, String> {
+/// `wmux-panes.dll`, loaded for the life of the process.
+pub(crate) struct Module {
+    handle: windows_sys::Win32::Foundation::HMODULE,
+    path: std::path::PathBuf,
+}
+
+// SAFETY: a module handle is a process-wide value, usable from any thread.
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
+impl Module {
+    /// The library, loaded once, or why it could not be.
+    pub(crate) fn loaded() -> Result<&'static Module, &'static str> {
+        static LOADED: OnceLock<Result<Module, String>> = OnceLock::new();
+        LOADED
+            .get_or_init(Module::load)
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    fn load() -> Result<Module, String> {
         let path = Library::path()?;
         let wide: Vec<u16> = path
             .as_os_str()
@@ -87,23 +106,33 @@ impl Library {
             .collect();
         // SAFETY: a NUL-terminated path; the module stays loaded for the
         // life of the process, so the functions found in it stay valid.
-        let module =
+        let handle =
             unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
-        if module.is_null() {
+        if handle.is_null() {
             return Err(format!(
                 "{} could not be loaded: {}",
                 path.display(),
                 std::io::Error::last_os_error()
             ));
         }
-        let export = |name: &'static str| -> Result<Export, String> {
-            let symbol = format!("{name}\0");
-            // SAFETY: a loaded module and a NUL-terminated name.
-            unsafe {
-                windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, symbol.as_ptr())
-            }
-            .ok_or_else(|| format!("{} has no export {name}", path.display()))
-        };
+        Ok(Module { handle, path })
+    }
+
+    /// An export, to be transmuted to its signature by the caller.
+    pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
+        let symbol = format!("{name}\0");
+        // SAFETY: a loaded module and a NUL-terminated name.
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(self.handle, symbol.as_ptr())
+        }
+        .ok_or_else(|| format!("{} has no export {name}", self.path.display()))
+    }
+}
+
+impl Library {
+    fn load() -> Result<Library, String> {
+        let module = Module::loaded()?;
+        let export = |name: &'static str| module.export(name);
         // SAFETY: each export has the signature its field declares
         // (panes/PaneExports.cs).
         unsafe {
