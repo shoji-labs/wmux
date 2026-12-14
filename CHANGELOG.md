@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/shoji-labs/wmux/compare/v0.17.0...v0.18.0) (2026-12-14)
+
+
+### Features
+
+* development builds report a -dev version ([#69](https://github.com/shoji-labs/wmux/issues/69)) ([3f97ca6](https://github.com/shoji-labs/wmux/commit/3f97ca6982d28f3fea8907b00eb7f04580213aa7))
+
 ## [0.17.0](https://github.com/shoji-labs/wmux/compare/v0.16.1...v0.17.0) (2026-12-14)
 
 
