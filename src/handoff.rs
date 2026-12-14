@@ -355,7 +355,7 @@ unsafe fn receive(
     let image = process_image(client).unwrap_or_default();
     server::log(&format!("handoff received for {image:?}"));
 
-    if is_wmux(&image) {
+    if crate::launch::is_wmux(std::path::Path::new(&image)) {
         let hr = relay(
             input,
             output,
@@ -468,12 +468,6 @@ unsafe fn relay(
     }
     // Declining makes the console host show the program in its own window.
     E_FAIL
-}
-
-fn is_wmux(image: &str) -> bool {
-    std::path::Path::new(image)
-        .file_name()
-        .is_some_and(|f| f.eq_ignore_ascii_case("wmux.exe"))
 }
 
 /// A pipe's read end and write end.
@@ -913,9 +907,13 @@ mod tests {
 
     #[test]
     fn only_wmux_itself_is_relayed() {
+        use crate::launch::is_wmux;
+        use std::path::Path;
         let viewer = r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\WMUX.EXE";
+        let viewer_as_tmux = r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\tmux.exe";
         let program = r"C:\Windows\System32\cmd.exe";
-        assert!(is_wmux(viewer));
-        assert!(!is_wmux(program));
+        assert!(is_wmux(Path::new(viewer)));
+        assert!(is_wmux(Path::new(viewer_as_tmux)));
+        assert!(!is_wmux(Path::new(program)));
     }
 }

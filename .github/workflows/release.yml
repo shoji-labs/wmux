@@ -157,7 +157,11 @@ jobs:
           # The architecture in the name is what winget-releaser reads to
           # label each installer, so keep the x64 / arm64 suffixes.
           $zip = "wmux-$version-${{ matrix.arch }}.zip"
-          Compress-Archive -Path $env:EXE, $env:PANES, 'README.md', 'LICENSE' -DestinationPath $zip
+          # wmux under tmux's name too, for what calls tmux: a copy of the
+          # signed exe, since a zip holds no links.
+          $asTmux = Join-Path (Split-Path $env:EXE) 'tmux.exe'
+          Copy-Item -LiteralPath $env:EXE -Destination $asTmux
+          Compress-Archive -Path $env:EXE, $asTmux, $env:PANES, 'README.md', 'LICENSE' -DestinationPath $zip
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Attach to release

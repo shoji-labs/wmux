@@ -25,8 +25,8 @@ const DETACHED_SIZE: console::Size = console::Size {
                   Press Ctrl-B twice to send a literal Ctrl-B.\n\
                   Set WMUX_PREFIX (for example ^A) to rebind the prefix.\n\n\
                   tmux's names for these commands work too (new-session, send-keys,\n\
-                  capture-pane, new-window, ...), so a program written for tmux can\n\
-                  call wmux through an alias."
+                  capture-pane, new-window, ...), and wmux ships as tmux.exe too,\n\
+                  so a program written for tmux can call it as it is."
 )]
 struct Cli {
     /// Use the server of this name instead of the default one, as tmux's -L
