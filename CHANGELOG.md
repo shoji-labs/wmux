@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1](https://github.com/shoji-labs/wmux/compare/v0.16.0...v0.16.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* a pane shown after a split or window switch draws what its program wrote ([#65](https://github.com/shoji-labs/wmux/issues/65)) ([38284f9](https://github.com/shoji-labs/wmux/commit/38284f9eb6f70202a7f70c093f2ff89f334638db))
+
 ## [0.16.0](https://github.com/shoji-labs/wmux/compare/v0.15.0...v0.16.0) (2026-12-14)
 
 
