@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/shoji-labs/wmux/compare/v0.15.0...v0.16.0) (2026-12-14)
+
+
+### Features
+
+* tmux-style status line, pane borders and prefix keys in every attached terminal ([#63](https://github.com/shoji-labs/wmux/issues/63)) ([3d380b7](https://github.com/shoji-labs/wmux/commit/3d380b778dc948277565e3b12dc63b44895bf7ba))
+
 ## [0.15.0](https://github.com/shoji-labs/wmux/compare/v0.14.0...v0.15.0) (2026-12-14)
 
 
