@@ -589,9 +589,6 @@ mod tests {
         const CLIENT: u32 = 207;
         let ui = attached(SESSION, &[PANE], CLIENT);
         ui.pane_output(PANE, TITLE_SET.as_bytes());
-        until(
-            shown(CLIENT, &format!("\"{TITLE}\"")),
-            "showed the title",
-        );
+        until(shown(CLIENT, &format!("\"{TITLE}\"")), "showed the title");
     }
 }
