@@ -23,6 +23,15 @@ fn main() {
         println!("cargo:rustc-cfg=wmux_release");
     }
 
+    // A build that installs like a release but is not one (a local build of
+    // main, scripts/Install-WmuxHead.ps1) still says so in its version.
+    println!("cargo:rustc-check-cfg=cfg(wmux_published)");
+    println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
+    let in_ci = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
+    if std::env::var_os("WMUX_RELEASE_BUILD").is_some() && in_ci {
+        println!("cargo:rustc-cfg=wmux_published");
+    }
+
     // Only meaningful on Windows targets; the resource compiler does not exist
     // elsewhere.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
