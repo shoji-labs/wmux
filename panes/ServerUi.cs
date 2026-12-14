@@ -435,8 +435,17 @@ internal static class ServerUi
 
         public bool Shows(uint pane) => pane == _active;
 
-        // tmux's default status-right: "#{=21:pane_title}" %H:%M %d-%b-%y.
+        // The status line changed with no key or output to draw a frame
+        // after it (the clock, a title, a command from another client):
+        // Invalidate only resends every cell with the next frame.
         public void ShowRight()
+        {
+            UpdateRight();
+            View?.DrawFrame();
+        }
+
+        // tmux's default status-right: "#{=21:pane_title}" %H:%M %d-%b-%y.
+        private void UpdateRight()
         {
             if (_status is not { } status)
             {
@@ -446,7 +455,6 @@ internal static class ServerUi
             var title = TextCells.Truncate(TitleOf(_active), StatusTitleCells, ellipsis: string.Empty);
             var clock = DateTime.Now.ToString(StatusClock, System.Globalization.CultureInfo.InvariantCulture);
             status.Right = $"\"{title}\" {clock}";
-            View?.Invalidate();
         }
 
         public void ShowWindow(SessionShown shown)
@@ -481,7 +489,7 @@ internal static class ServerUi
             }
 
             _active = shown.Active;
-            ShowRight();
+            UpdateRight();
             _borders.Bounds = new Rect(0, 0, Math.Max(0, view.Size.Height - StatusRows), view.Size.Width);
             _borders.Places = shown.Places;
             _borders.Active = shown.Active;
@@ -501,6 +509,7 @@ internal static class ServerUi
             }
 
             view.Invalidate();
+            view.DrawFrame();
         }
 
         // A click put the focus on a pane: it becomes the session's active one.
