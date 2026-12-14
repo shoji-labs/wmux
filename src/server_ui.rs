@@ -97,6 +97,10 @@ pub trait Server: Send + Sync + 'static {
     fn modeled(&self, pane: u32, bytes: &[u8]) -> bool;
     /// The title a pane's program gave itself (tmux's `pane_title`).
     fn pane_title(&self, pane: u32) -> String;
+    /// A pane's screen `offset` rows back in its history, as tmux's copy
+    /// mode shows it, and the offset shown (no further back than it goes):
+    /// what the mouse wheel scrolls through.
+    fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize);
     /// The room a client's terminal has for its session's windows.
     fn window_area(&self, client: u32, cols: u16, rows: u16);
     /// A tmux command for the client's session, a key binding's.
@@ -116,6 +120,7 @@ struct Callbacks {
     window_area: extern "C" fn(u32, i32, i32),
     command: extern "C" fn(u32, *const u8, i32),
     pane_title: extern "C" fn(u32, *mut u8, i32) -> i32,
+    pane_history: extern "C" fn(u32, i32, *mut i32, *mut u8, i32) -> i32,
 }
 
 /// Where a pane is in its window (`PanePlace` in `panes/ServerUi.cs`).
@@ -217,6 +222,7 @@ impl Ui {
             window_area,
             command,
             pane_title,
+            pane_history,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
@@ -349,6 +355,23 @@ extern "C" fn pane_title(pane: u32, destination: *mut u8, capacity: i32) -> i32 
     copy_out(server().pane_title(pane).as_bytes(), destination, capacity)
 }
 
+/// The pane's screen `offset` rows back in its history, in the same way as
+/// [`pane_screen`]; the offset shown goes to `shown`.
+extern "C" fn pane_history(
+    pane: u32,
+    offset: i32,
+    shown: *mut i32,
+    destination: *mut u8,
+    capacity: i32,
+) -> i32 {
+    let (screen, at) = server().pane_history(pane, usize::try_from(offset).unwrap_or(0));
+    if !shown.is_null() {
+        // SAFETY: the library passes a place for one integer.
+        unsafe { *shown = i32::try_from(at).unwrap_or(i32::MAX) };
+    }
+    copy_out(&screen, destination, capacity)
+}
+
 /// Copies as much of `source` as fits in the library's buffer; returns its
 /// whole length.
 fn copy_out(source: &[u8], destination: *mut u8, capacity: i32) -> i32 {
@@ -388,6 +411,8 @@ mod tests {
         Modeled(u32, Vec<u8>),
         WindowArea(u32, u16, u16),
         Command(u32, String),
+        /// A pane's history was drawn this many rows back.
+        History(u32, usize),
     }
 
     static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
@@ -419,6 +444,14 @@ mod tests {
         fn pane_title(&self, _pane: u32) -> String {
             TITLE.to_string()
         }
+        fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize) {
+            let shown = offset.min(HISTORY_ROWS);
+            record(Asked::History(pane, shown));
+            (
+                format!("\x1b[H\x1b[2J{HISTORY_AT}{shown}").into_bytes(),
+                shown,
+            )
+        }
         fn window_area(&self, client: u32, cols: u16, rows: u16) {
             record(Asked::WindowArea(client, cols, rows));
         }
@@ -435,6 +468,10 @@ mod tests {
     const TITLE: &str = "ZQXJK";
     /// What a program writes to set it (OSC 2).
     const TITLE_SET: &str = "\x1b]2;ZQXJK\x07";
+    /// How far back every test pane's history goes.
+    const HISTORY_ROWS: usize = 12;
+    /// What a pane's history view says, followed by its offset.
+    const HISTORY_AT: &str = "history at ";
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
     /// The row tmux's status line takes.
@@ -636,6 +673,25 @@ mod tests {
             |asked| *asked == Asked::Command(CLIENT, dragged.clone()),
             "asked to drag the border",
         );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_back_through_the_pane_s_history() {
+        const SESSION: u32 = 10;
+        const PANE: u32 = 112;
+        const CLIENT: u32 = 210;
+        const WHEEL_UP: u8 = 64;
+        /// tmux scrolls five rows a notch.
+        const WHEEL_ROWS: usize = 5;
+        const INSIDE_THE_PANE: (u16, u16) = (10, 5);
+        let ui = attached(SESSION, &[PANE], CLIENT);
+        let (column, row) = INSIDE_THE_PANE;
+        ui.client_input(CLIENT, &mouse(WHEEL_UP, column, row, 'M'));
+        until(
+            |asked| *asked == Asked::History(PANE, WHEEL_ROWS),
+            "asked for the history",
+        );
+        until_on_screen(CLIENT, &format!("{HISTORY_AT}{WHEEL_ROWS}"));
     }
 
     #[test]

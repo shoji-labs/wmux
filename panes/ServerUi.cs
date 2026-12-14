@@ -39,6 +39,9 @@ internal unsafe struct UiCallbacks
 
     /// <summary>The title a pane's program gave itself, UTF-8: (pane, destination, capacity) → its length, which may exceed the capacity.</summary>
     public delegate* unmanaged<uint, byte*, int, int> PaneTitle;
+
+    /// <summary>A pane's screen some rows back in its history, as escape sequences: (pane, rows back, the rows back shown, destination, capacity) → its length, which may exceed the capacity.</summary>
+    public delegate* unmanaged<uint, int, int*, byte*, int, int> PaneHistory;
 }
 #pragma warning restore CS0649
 
@@ -85,6 +88,9 @@ internal static class ServerUi
 
     /// <summary>tmux's <c>#{=21:pane_title}</c>: the title is cut at 21 cells, with no ellipsis.</summary>
     private const int StatusTitleCells = 21;
+
+    /// <summary>tmux scrolls five rows a notch of the wheel (<c>send -X -N 5 scroll-up</c>).</summary>
+    private const int WheelRows = 5;
 
     /// <summary>tmux binds prefix + Alt-arrow to <c>resize-pane -L/-R/-U/-D 5</c>.</summary>
     private const int AltResizeCells = 5;
@@ -149,7 +155,7 @@ internal static class ServerUi
 
     /// <summary>A pane's program started, <paramref name="columns"/> by <paramref name="rows"/>.</summary>
     public static void PaneStarted(uint pane, int columns, int rows) =>
-        App.Ui.Post(() => Programs[pane] = new RelayedProgram(App.Ui, new PaneRelay(pane), columns, rows));
+        App.Ui.Post(() => Programs[pane] = new RelayedProgram(App.Ui, new PaneRelay(pane), columns, rows) { WheelRows = WheelRows });
 
     /// <summary>
     /// A pane's program wrote; from the pane's own thread. On the UI thread
@@ -700,7 +706,7 @@ internal static class ServerUi
     }
 
     // What a pane's program needs from the server.
-    private sealed unsafe class PaneRelay(uint pane) : IProgramRelay
+    private sealed unsafe class PaneRelay(uint pane) : IProgramRelay, IProgramHistory
     {
         private const int FirstGuess = 64 * 1024;
 
@@ -709,6 +715,29 @@ internal static class ServerUi
         public unsafe void Resize(int columns, int rows) => _server.ResizePane(pane, columns, rows);
 
         public unsafe ReadOnlyMemory<byte> Screen() => Fetch(_server.PaneScreen, pane, FirstGuess);
+
+        // The server's copy of the screen keeps the history: asked again
+        // with room enough when it did not fit.
+        public unsafe ReadOnlyMemory<byte> ScreenBack(int rowsBack, out int shown)
+        {
+            var buffer = new byte[FirstGuess];
+            while (true)
+            {
+                int length, at;
+                fixed (byte* start = buffer)
+                {
+                    length = _server.PaneHistory(pane, rowsBack, &at, start, buffer.Length);
+                }
+
+                if (length <= buffer.Length)
+                {
+                    shown = at;
+                    return buffer.AsMemory(0, Math.Max(0, length));
+                }
+
+                buffer = new byte[length];
+            }
+        }
     }
 
     // A dragged border moved from one cell to another, in window cells.

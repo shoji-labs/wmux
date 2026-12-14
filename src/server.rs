@@ -355,6 +355,17 @@ impl Pane {
         }
     }
 
+    /// The pane's screen `offset` rows back in its history, as tmux's copy
+    /// mode shows it, and the offset shown (as far back as the history goes).
+    fn history(&self, offset: usize) -> (Vec<u8>, usize) {
+        match &self.backend {
+            Backend::Pty(pty) => pty
+                .with_parser(|p| history_bytes(p, offset))
+                .unwrap_or_default(),
+            Backend::Legacy(_) => (Vec::new(), 0),
+        }
+    }
+
     /// Notes that the pane has become the active one of its window.
     fn activated(&self) {
         self.active_at.store(
@@ -507,6 +518,27 @@ fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
     let mut bytes = ERASED.to_vec();
     bytes.extend(screen.state_formatted().into_bytes());
     bytes
+}
+
+/// The screen `offset` rows back, with tmux's copy-mode position marker,
+/// `[offset/history]`, at the top right in its default `mode-style`
+/// (black on yellow). The model is left showing the live screen.
+fn history_bytes(parser: &mut Model, offset: usize) -> (Vec<u8>, usize) {
+    const ERASED: &[u8] = b"\x1b[0m\x1b[H\x1b[2J\x1b[?25l";
+    const MODE_STYLE: &str = "\x1b[30;43m";
+    // vt100 goes no further back than the history it has.
+    parser.screen_mut().set_scrollback(SCROLLBACK_LINES);
+    let history = parser.screen().scrollback();
+    parser.screen_mut().set_scrollback(offset.min(history));
+    let shown = parser.screen().scrollback();
+    let mut bytes = ERASED.to_vec();
+    bytes.extend(parser.screen().contents_formatted().into_bytes());
+    parser.screen_mut().set_scrollback(0);
+    let marker = format!("[{shown}/{history}]");
+    let cols = usize::from(parser.screen().size().1.get());
+    let column = cols.saturating_sub(marker.len()) + 1; // 1-based
+    bytes.extend(format!("\x1b[1;{column}H{MODE_STYLE}{marker}\x1b[0m").into_bytes());
+    (bytes, shown)
 }
 
 /// A window of a session.
@@ -1655,6 +1687,12 @@ impl server_ui::Server for UiPeers {
             .unwrap_or_default()
     }
 
+    fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize) {
+        UiPeers::pane(pane)
+            .map(|pane| pane.history(offset))
+            .unwrap_or_default()
+    }
+
     fn window_area(&self, client: u32, cols: u16, rows: u16) {
         if let Some(sess) = UiPeers::session_of(client) {
             sess.resized(cols, rows);
@@ -2396,6 +2434,37 @@ pub fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_s_history_is_shown_as_far_back_as_it_goes_with_tmux_s_marker() {
+        const COLS: u16 = 20;
+        const ROWS: u16 = 3;
+        const LINES: usize = 5;
+        const HISTORY: usize = LINES - ROWS as usize; // the lines that scrolled off
+        const FURTHER_THAN_IT_GOES: usize = 10;
+        const OLDEST: &str = "line-1";
+        let mut model = new_model(COLS, ROWS, String::new());
+        let written = (1..=LINES)
+            .map(|line| format!("line-{line}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        model.process(written.as_bytes());
+
+        let (bytes, shown) = history_bytes(&mut model, FURTHER_THAN_IT_GOES);
+        let drawn = String::from_utf8_lossy(&bytes);
+
+        assert_eq!(shown, HISTORY);
+        assert!(drawn.contains(OLDEST), "{drawn:?}");
+        assert!(
+            drawn.contains(&format!("[{HISTORY}/{HISTORY}]")),
+            "{drawn:?}"
+        );
+        assert_eq!(
+            model.screen().scrollback(),
+            0,
+            "the model shows the live screen"
+        );
+    }
 
     #[test]
     fn resize_pane_takes_tmux_s_arguments() {
