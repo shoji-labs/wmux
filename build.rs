@@ -31,6 +31,7 @@ fn main() {
     if std::env::var_os("WMUX_RELEASE_BUILD").is_some() && in_ci {
         println!("cargo:rustc-cfg=wmux_published");
     }
+    println!("cargo:rustc-env=WMUX_BUILD_TAG={}", build_tag());
 
     // Only meaningful on Windows targets; the resource compiler does not exist
     // elsewhere.
@@ -104,6 +105,42 @@ fn main() {
         println!("cargo:warning=could not build wmux-panes.dll: {error}");
         println!("cargo:warning=wmux will build, but cannot attach a terminal");
     }
+}
+
+/// What an unpublished build adds to its version: the commit, the machine
+/// and the profile, as in `f9029b-x64rel`.
+fn build_tag() -> String {
+    // Six hex digits name a commit of this repository unambiguously.
+    const COMMIT_DIGITS: &str = "--short=6";
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    // A commit moves HEAD, or the branch HEAD names.
+    if let Some(watched) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={watched}");
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(watched) = git(&["rev-parse", "--git-path", &branch]) {
+            println!("cargo:rerun-if-changed={watched}");
+        }
+    }
+    let commit = git(&["rev-parse", COMMIT_DIGITS, "HEAD"]).unwrap_or_else(|| "nogit".into());
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "x64".to_string(),
+        Ok("aarch64") => "arm64".to_string(),
+        Ok(other) => other.to_string(),
+        Err(_) => "unknown".to_string(),
+    };
+    let profile = match std::env::var("PROFILE").as_deref() {
+        Ok("release") => "rel",
+        _ => "dbg",
+    };
+    format!("{commit}-{arch}{profile}")
 }
 
 /// Compiles `panes/` (the server's ShojiTty UI, .NET) ahead of time into

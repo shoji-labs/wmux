@@ -39,23 +39,26 @@ pub mod snapshot;
 pub mod target;
 pub mod tmux;
 
-/// What `wmux -V` reports. A build not made by the release pipeline is
-/// marked `-dev`, so it is never taken for the release of the same number,
-/// even one installed like a release.
+/// What `wmux -V` reports. A build not made by the release pipeline names
+/// its commit, machine and profile (`0.18.1-f9029b-x64rel`), so it is never
+/// taken for the release of the same number, even one installed like it.
 #[cfg(wmux_published)]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(not(wmux_published))]
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-", env!("WMUX_BUILD_TAG"));
 
 #[cfg(test)]
 mod tests {
     #[test]
     #[cfg(not(wmux_published))]
-    fn a_development_build_says_so_in_its_version() {
-        const DEVELOPMENT: &str = "-dev";
-        assert_eq!(
-            super::VERSION,
-            format!("{}{DEVELOPMENT}", env!("CARGO_PKG_VERSION"))
-        );
+    fn an_unpublished_build_names_its_commit_machine_and_profile() {
+        const COMMIT_DIGITS: usize = 6;
+        let tag = super::VERSION
+            .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "-"))
+            .expect("the package version first");
+        let (commit, build) = tag.split_once('-').expect("commit-machineprofile");
+        assert_eq!(commit.len(), COMMIT_DIGITS, "{tag}");
+        assert!(commit.chars().all(|c| c.is_ascii_hexdigit()), "{tag}");
+        assert!(build.ends_with("dbg") || build.ends_with("rel"), "{tag}");
     }
 }
