@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.2](https://github.com/shoji-labs/wmux/compare/v0.18.1...v0.18.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* a local build installed like a release still reports -dev ([#73](https://github.com/shoji-labs/wmux/issues/73)) ([a09deae](https://github.com/shoji-labs/wmux/commit/a09deaecaff674f379a031398851c90d85dac8a9))
+
 ## [0.18.1](https://github.com/shoji-labs/wmux/compare/v0.18.0...v0.18.1) (2026-12-14)
 
 
