@@ -445,7 +445,10 @@ wingetcreate new https://github.com/shoji-labs/wmux/releases/download/v0.3.1/wmu
 
 Identifier is `HomeOps.wmux`. wmux ships a **portable zip**, so the manifest is
 `InstallerType: zip` with `NestedInstallerType: portable` and a
-`PortableCommandAlias` of `wmux`.
+`PortableCommandAlias` of `wmux`. The zip also holds `tmux.exe`, a copy of
+`wmux.exe` (a `PortableCommandAlias` is lost when winget cannot make links
+and adds the package directory to `PATH` instead), listed as a second nested
+file with the alias `tmux`.
 
 Two settings that are easy to get wrong:
 
