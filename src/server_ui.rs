@@ -1,16 +1,85 @@
 //! The server's UI: one ShojiTty application in `wmux-panes.dll`
-//! (`panes/ServerUi.cs`), on a thread of its own, that decides what every
-//! attached client's terminal shows and what its keys do (#57).
+//! (`panes/ServerUi.cs`), on a thread of its own, that draws every attached
+//! client's terminal and decides what its keys do (#57), as tmux's server
+//! does for all its sessions and clients.
 //!
-//! The server tells it what pane programs write and what clients type; it
-//! answers through [`Server`], called on its own thread.
+//! The server keeps the sessions, their windows and how each is divided, and
+//! tells the UI; the UI answers through [`Server`], on its own thread.
 
 use std::sync::OnceLock;
 
-use crate::viewport::{Export, Module};
+use crate::layout::Rect;
 
-/// What the UI asks of the server. Called on the UI's thread; an
-/// implementation must not call back into [`Ui`] and wait for it.
+const LIBRARY: &str = "wmux-panes.dll";
+
+/// An export before it is known for what it is.
+type Export = unsafe extern "system" fn() -> isize;
+
+/// `wmux-panes.dll` (`panes/`), compiled ahead of time from .NET and
+/// published beside `wmux.exe` by `build.rs`; loaded for the life of the
+/// process.
+struct Module {
+    handle: windows_sys::Win32::Foundation::HMODULE,
+    path: std::path::PathBuf,
+}
+
+impl Module {
+    fn load() -> Result<Module, String> {
+        let path = Module::path()?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated path; the module stays loaded for the
+        // life of the process, so the functions found in it stay valid.
+        let handle =
+            unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!(
+                "{} could not be loaded: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Module { handle, path })
+    }
+
+    /// Beside the executable: the real one, when it was started through a
+    /// link (winget's).
+    fn path() -> Result<std::path::PathBuf, String> {
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| format!("could not tell where wmux.exe is: {e}"))?;
+        let beside = exe.parent().unwrap_or(std::path::Path::new("."));
+        // A test binary is not beside the executable: the build says where
+        // it published the library.
+        let built = if cfg!(test) {
+            option_env!("WMUX_PANES_BUILT").map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        std::iter::once(beside.join(LIBRARY))
+            .chain(built)
+            .find(|place| place.is_file())
+            .ok_or_else(|| format!("{LIBRARY} is not beside {}", exe.display()))
+    }
+
+    /// An export, to be transmuted to its signature by the caller.
+    fn export(&self, name: &str) -> Result<Export, String> {
+        let symbol = format!("{name}\0");
+        // SAFETY: a loaded module and a NUL-terminated name.
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(self.handle, symbol.as_ptr())
+        }
+        .ok_or_else(|| format!("{} has no export {name}", self.path.display()))
+    }
+}
+
+/// What the UI asks of the server. Called on the UI's thread: an
+/// implementation may call [`Ui`] (which only queues), but must not wait
+/// for anything the UI thread does.
 pub trait Server: Send + Sync + 'static {
     /// Bytes for a client's terminal.
     fn to_client(&self, client: u32, bytes: &[u8]);
@@ -20,8 +89,15 @@ pub trait Server: Send + Sync + 'static {
     fn to_pane(&self, pane: u32, bytes: &[u8]);
     /// A pane's console is to take a size.
     fn resize_pane(&self, pane: u32, cols: u16, rows: u16);
-    /// A pane's screen, as the escape sequences that reproduce it.
+    /// A pane's screen, as the escape sequences that draw it from a blank one.
     fn pane_screen(&self, pane: u32) -> Vec<u8>;
+    /// What a pane's program wrote, for the copy of its screen: given in
+    /// the order the UI draws it, so the copy holds what is drawn.
+    fn modeled(&self, pane: u32, bytes: &[u8]);
+    /// The room a client's terminal has for its session's windows.
+    fn window_area(&self, client: u32, cols: u16, rows: u16);
+    /// A tmux command for the client's session, a key binding's.
+    fn command(&self, client: u32, command: &str);
 }
 
 /// What the library is given to reach the server (`UiCallbacks` in
@@ -33,20 +109,37 @@ struct Callbacks {
     to_pane: extern "C" fn(u32, *const u8, i32),
     resize_pane: extern "C" fn(u32, i32, i32),
     pane_screen: extern "C" fn(u32, *mut u8, i32) -> i32,
+    modeled: extern "C" fn(u32, *const u8, i32),
+    window_area: extern "C" fn(u32, i32, i32),
+    command: extern "C" fn(u32, *const u8, i32),
 }
 
-type Start = unsafe extern "C" fn(*const Callbacks) -> i32;
+/// Where a pane is in its window (`PanePlace` in `panes/ServerUi.cs`).
+#[repr(C)]
+struct PanePlace {
+    pane: u32,
+    top: i32,
+    left: i32,
+    rows: i32,
+    cols: i32,
+}
+
+type Start = unsafe extern "C" fn(*const Callbacks, u8) -> i32;
 type PaneNew = unsafe extern "C" fn(u32, i32, i32) -> i32;
 type Bytes = unsafe extern "C" fn(u32, *const u8, i32) -> i32;
 type One = unsafe extern "C" fn(u32) -> i32;
+type Window = unsafe extern "C" fn(u32, *const PanePlace, i32, u32) -> i32;
 type ClientAttach = unsafe extern "C" fn(u32, u32, i32, i32) -> i32;
 type Size = unsafe extern "C" fn(u32, i32, i32) -> i32;
 
-/// The started UI: the library's exports (`panes/UiExports.cs`).
+/// The started UI: the library's exports (`panes/UiExports.cs`). Every call
+/// only queues work for the UI thread.
 pub struct Ui {
     pane_new: PaneNew,
     pane_output: Bytes,
     pane_end: One,
+    session: Bytes,
+    window: Window,
     client_attach: ClientAttach,
     client_input: Bytes,
     client_resize: Size,
@@ -56,20 +149,31 @@ pub struct Ui {
 static SERVER: OnceLock<Box<dyn Server>> = OnceLock::new();
 static UI: OnceLock<Result<Ui, String>> = OnceLock::new();
 
-/// Starts the UI once per process with `server` to answer it; later calls
-/// return the same UI and drop their `server`.
-pub fn start(server: impl Server) -> Result<&'static Ui, &'static str> {
+/// Starts the UI once per process with `server` to answer it and `prefix`,
+/// a control byte, as tmux's prefix key; later calls return the same UI and
+/// drop their `server`.
+pub fn start(server: impl Server, prefix: u8) -> Result<&'static Ui, &'static str> {
     UI.get_or_init(|| {
         let _ = SERVER.set(Box::new(server));
-        Ui::start()
+        Ui::start(prefix)
     })
     .as_ref()
     .map_err(String::as_str)
 }
 
+/// The UI, once started.
+pub fn running() -> Option<&'static Ui> {
+    UI.get()?.as_ref().ok()
+}
+
+/// Why the UI is not running, when it was started and failed.
+pub fn failure() -> Option<&'static str> {
+    UI.get()?.as_ref().err().map(String::as_str)
+}
+
 impl Ui {
-    fn start() -> Result<Ui, String> {
-        let module = Module::loaded()?;
+    fn start(prefix: u8) -> Result<Ui, String> {
+        let module = Module::load()?;
         let export = |name: &'static str| module.export(name);
         // SAFETY: each export has the signature its type declares
         // (panes/UiExports.cs).
@@ -82,6 +186,8 @@ impl Ui {
                         "wmux_ui_pane_output",
                     )?),
                     pane_end: std::mem::transmute::<Export, One>(export("wmux_ui_pane_end")?),
+                    session: std::mem::transmute::<Export, Bytes>(export("wmux_ui_session")?),
+                    window: std::mem::transmute::<Export, Window>(export("wmux_ui_window")?),
                     client_attach: std::mem::transmute::<Export, ClientAttach>(export(
                         "wmux_ui_client_attach",
                     )?),
@@ -103,9 +209,12 @@ impl Ui {
             to_pane,
             resize_pane,
             pane_screen,
+            modeled,
+            window_area,
+            command,
         };
         // SAFETY: the library copies the callbacks before returning.
-        match unsafe { start(&callbacks) } {
+        match unsafe { start(&callbacks, prefix) } {
             0 => Ok(ui),
             _ => Err("the UI in wmux-panes.dll did not start".to_string()),
         }
@@ -117,7 +226,8 @@ impl Ui {
         unsafe { (self.pane_new)(pane, i32::from(cols), i32::from(rows)) };
     }
 
-    /// A pane's program wrote `bytes`.
+    /// A pane's program wrote `bytes`. The copy of its screen takes them
+    /// from [`Server::modeled`], in step with what is drawn.
     pub fn pane_output(&self, pane: u32, bytes: &[u8]) {
         // SAFETY: a buffer of the length given, copied before the call returns.
         unsafe { (self.pane_output)(pane, bytes.as_ptr(), len(bytes)) };
@@ -129,10 +239,37 @@ impl Ui {
         unsafe { (self.pane_end)(pane) };
     }
 
-    /// A client attached with a terminal of `cols` by `rows`, to be shown `pane`.
-    pub fn client_attach(&self, client: u32, pane: u32, cols: u16, rows: u16) {
+    /// A session's name, and its windows as its status line lists them.
+    pub fn session(&self, session: u32, name: &str, windows: &[String]) {
+        let status = std::iter::once(name)
+            .chain(windows.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.session)(session, status.as_ptr(), len(status.as_bytes())) };
+    }
+
+    /// A session's current window: where each pane is, and the active one.
+    pub fn window(&self, session: u32, places: &[(u32, Rect)], active: u32) {
+        let places: Vec<PanePlace> = places
+            .iter()
+            .map(|(pane, rect)| PanePlace {
+                pane: *pane,
+                top: i32::from(rect.top),
+                left: i32::from(rect.left),
+                rows: i32::from(rect.rows),
+                cols: i32::from(rect.cols),
+            })
+            .collect();
+        let count = i32::try_from(places.len()).unwrap_or(i32::MAX);
+        // SAFETY: an array of `count` places, copied before the call returns.
+        unsafe { (self.window)(session, places.as_ptr(), count, active) };
+    }
+
+    /// A client attached to `session` with a terminal of `cols` by `rows`.
+    pub fn client_attach(&self, client: u32, session: u32, cols: u16, rows: u16) {
         // SAFETY: integers only.
-        unsafe { (self.client_attach)(client, pane, i32::from(cols), i32::from(rows)) };
+        unsafe { (self.client_attach)(client, session, i32::from(cols), i32::from(rows)) };
     }
 
     /// A client's terminal sent `bytes`: keys, mouse, answers.
@@ -165,16 +302,19 @@ fn server() -> &'static dyn Server {
         .as_ref()
 }
 
-/// # Safety (for each callback)
-/// The library passes a buffer of the length it gives, live for the call.
+/// A buffer the library passes to a callback, live for the call.
 fn bytes<'a>(start: *const u8, length: i32) -> &'a [u8] {
     match usize::try_from(length) {
         Ok(length) if !start.is_null() && length > 0 => {
-            // SAFETY: see above.
+            // SAFETY: the library passes a buffer of the length it gives.
             unsafe { std::slice::from_raw_parts(start, length) }
         }
         _ => &[],
     }
+}
+
+fn size(n: i32) -> u16 {
+    u16::try_from(n.max(1)).unwrap_or(u16::MAX)
 }
 
 extern "C" fn to_client(client: u32, start: *const u8, length: i32) {
@@ -190,7 +330,6 @@ extern "C" fn to_pane(pane: u32, start: *const u8, length: i32) {
 }
 
 extern "C" fn resize_pane(pane: u32, cols: i32, rows: i32) {
-    let size = |n: i32| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
     server().resize_pane(pane, size(cols), size(rows));
 }
 
@@ -206,6 +345,18 @@ extern "C" fn pane_screen(pane: u32, destination: *mut u8, capacity: i32) -> i32
     len(&screen)
 }
 
+extern "C" fn modeled(pane: u32, start: *const u8, length: i32) {
+    server().modeled(pane, bytes(start, length));
+}
+
+extern "C" fn window_area(client: u32, cols: i32, rows: i32) {
+    server().window_area(client, size(cols), size(rows));
+}
+
+extern "C" fn command(client: u32, start: *const u8, length: i32) {
+    server().command(client, &String::from_utf8_lossy(bytes(start, length)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,46 +369,57 @@ mod tests {
         ToClient(u32, Vec<u8>),
         Detach(u32),
         ToPane(u32, Vec<u8>),
-        Resize(u32, u16, u16),
+        Modeled(u32, Vec<u8>),
+        WindowArea(u32, u16, u16),
+        Command(u32, String),
     }
 
     static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
 
     struct Recorder;
 
+    fn record(asked: Asked) {
+        ASKED.lock().unwrap().push(asked);
+    }
+
     impl Server for Recorder {
         fn to_client(&self, client: u32, bytes: &[u8]) {
-            ASKED
-                .lock()
-                .unwrap()
-                .push(Asked::ToClient(client, bytes.to_vec()));
+            record(Asked::ToClient(client, bytes.to_vec()));
         }
         fn detach_client(&self, client: u32) {
-            ASKED.lock().unwrap().push(Asked::Detach(client));
+            record(Asked::Detach(client));
         }
         fn to_pane(&self, pane: u32, bytes: &[u8]) {
-            ASKED
-                .lock()
-                .unwrap()
-                .push(Asked::ToPane(pane, bytes.to_vec()));
+            record(Asked::ToPane(pane, bytes.to_vec()));
         }
-        fn resize_pane(&self, pane: u32, cols: u16, rows: u16) {
-            ASKED.lock().unwrap().push(Asked::Resize(pane, cols, rows));
-        }
+        fn resize_pane(&self, _pane: u32, _cols: u16, _rows: u16) {}
         fn pane_screen(&self, _pane: u32) -> Vec<u8> {
             REMEMBERED.as_bytes().to_vec()
+        }
+        fn modeled(&self, pane: u32, bytes: &[u8]) {
+            record(Asked::Modeled(pane, bytes.to_vec()));
+        }
+        fn window_area(&self, client: u32, cols: u16, rows: u16) {
+            record(Asked::WindowArea(client, cols, rows));
+        }
+        fn command(&self, client: u32, command: &str) {
+            record(Asked::Command(client, command.to_string()));
         }
     }
 
     /// What the server remembers of every pane's screen.
     const REMEMBERED: &str = "\x1b[H\x1b[Jremembered";
+    const SESSION_NAME: &str = "work";
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
+    /// The row tmux's status line takes.
+    const STATUS_ROWS: u16 = 1;
+    const CTRL_B: u8 = 0x02;
     /// Long enough for the UI thread on a loaded CI machine.
     const PATIENCE: Duration = Duration::from_secs(20);
 
     fn ui() -> &'static Ui {
-        start(Recorder).unwrap_or_else(|reason| panic!("{reason}"))
+        start(Recorder, CTRL_B).unwrap_or_else(|reason| panic!("{reason}"))
     }
 
     /// Waits until the UI has asked something `wanted` says yes to.
@@ -276,30 +438,75 @@ mod tests {
         move |asked| matches!(asked, Asked::ToClient(c, bytes) if *c == client && String::from_utf8_lossy(bytes).contains(text))
     }
 
-    /// Each test its own pane and client, since they share one UI.
-    fn attached(pane: u32, client: u32) -> &'static Ui {
+    /// Each test its own session, panes and client, since they share one UI:
+    /// `panes` side by side, the first active, then a client attached.
+    fn attached(session: u32, panes: &[u32], client: u32) -> &'static Ui {
         let ui = ui();
-        ui.pane_new(pane, COLS, ROWS);
-        ui.client_attach(client, pane, COLS, ROWS);
+        let window_rows = ROWS - STATUS_ROWS;
+        let width = (COLS - 1) / panes.len() as u16;
+        let places: Vec<(u32, Rect)> = panes
+            .iter()
+            .enumerate()
+            .map(|(at, pane)| {
+                let left = at as u16 * (width + 1); // a border column between
+                (
+                    *pane,
+                    Rect {
+                        left,
+                        top: 0,
+                        cols: if panes.len() == 1 { COLS } else { width },
+                        rows: window_rows,
+                    },
+                )
+            })
+            .collect();
+        for (pane, rect) in &places {
+            ui.pane_new(*pane, rect.cols, rect.rows);
+        }
+        ui.session(session, SESSION_NAME, &["0:pwsh*".to_string()]);
+        ui.window(session, &places, panes[0]);
+        ui.client_attach(client, session, COLS, ROWS);
         until(shown(client, "remembered"), "drew the remembered screen");
         ui
     }
 
     #[test]
-    fn a_pane_s_output_reaches_the_client_showing_it() {
+    fn a_pane_s_output_is_modeled_then_shown() {
+        const SESSION: u32 = 1;
         const PANE: u32 = 101;
         const CLIENT: u32 = 201;
         const SAID: &str = "from the program";
-        let ui = attached(PANE, CLIENT);
+        let ui = attached(SESSION, &[PANE], CLIENT);
         ui.pane_output(PANE, SAID.as_bytes());
         until(shown(CLIENT, SAID), "showed the output");
+        until(
+            |asked| *asked == Asked::Modeled(PANE, SAID.as_bytes().to_vec()),
+            "modeled the output",
+        );
     }
 
     #[test]
-    fn a_key_reaches_the_pane() {
+    fn the_window_gets_the_terminal_but_the_status_line() {
+        const SESSION: u32 = 2;
         const PANE: u32 = 102;
         const CLIENT: u32 = 202;
-        let ui = attached(PANE, CLIENT);
+        attached(SESSION, &[PANE], CLIENT);
+        until(
+            |asked| *asked == Asked::WindowArea(CLIENT, COLS, ROWS - STATUS_ROWS),
+            "claimed the window area",
+        );
+        until(
+            shown(CLIENT, &format!("[{SESSION_NAME}]")),
+            "drew the status line",
+        );
+    }
+
+    #[test]
+    fn a_key_reaches_the_active_pane() {
+        const SESSION: u32 = 3;
+        const PANE: u32 = 103;
+        const CLIENT: u32 = 203;
+        let ui = attached(SESSION, &[PANE], CLIENT);
         ui.client_input(CLIENT, b"x");
         until(
             |asked| matches!(asked, Asked::ToPane(p, bytes) if *p == PANE && bytes == b"x"),
@@ -309,10 +516,10 @@ mod tests {
 
     #[test]
     fn prefix_then_d_detaches() {
-        const PANE: u32 = 103;
-        const CLIENT: u32 = 203;
-        const CTRL_B: u8 = 0x02;
-        let ui = attached(PANE, CLIENT);
+        const SESSION: u32 = 4;
+        const PANE: u32 = 104;
+        const CLIENT: u32 = 204;
+        let ui = attached(SESSION, &[PANE], CLIENT);
         ui.client_input(CLIENT, &[CTRL_B, b'd']);
         until(
             |asked| *asked == Asked::Detach(CLIENT),
@@ -327,16 +534,26 @@ mod tests {
     }
 
     #[test]
-    fn the_program_takes_the_client_s_size() {
-        const PANE: u32 = 104;
-        const CLIENT: u32 = 204;
-        const WIDER: u16 = 120;
-        const TALLER: u16 = 40;
-        let ui = attached(PANE, CLIENT);
-        ui.client_resize(CLIENT, WIDER, TALLER);
+    fn prefix_then_percent_asks_for_a_split() {
+        const SESSION: u32 = 5;
+        const PANE: u32 = 105;
+        const CLIENT: u32 = 205;
+        let ui = attached(SESSION, &[PANE], CLIENT);
+        ui.client_input(CLIENT, &[CTRL_B, b'%']);
         until(
-            |asked| *asked == Asked::Resize(PANE, WIDER, TALLER),
-            "resized the pane",
+            |asked| *asked == Asked::Command(CLIENT, "split-window -h".to_string()),
+            "asked for the split",
         );
+    }
+
+    #[test]
+    fn panes_side_by_side_have_a_border_between() {
+        const SESSION: u32 = 6;
+        const LEFT: u32 = 106;
+        const RIGHT: u32 = 107;
+        const CLIENT: u32 = 206;
+        const VERTICAL: &str = "│";
+        attached(SESSION, &[LEFT, RIGHT], CLIENT);
+        until(shown(CLIENT, VERTICAL), "drew the border");
     }
 }

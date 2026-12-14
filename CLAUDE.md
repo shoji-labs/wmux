@@ -25,12 +25,10 @@ and pane its id. A session holds windows (`new-window`, `select-window`,
 `kill-window`, the prefix keys `c` `n` `p` `l` `0`-`9`) and a window holds
 panes (`split-window`, `select-pane`, `kill-pane`, the prefix keys `%` `"`
 `o` `;` and the arrows), laid out as tmux lays them out (`src/layout.rs`).
-A window of several panes is drawn: each pane's output goes through its
-viewport (`src/viewport.rs`, ShojiTty's proxy in `wmux-panes.dll`), which
-puts it inside the pane's rectangle, and wmux draws the lines between. A
-window of one pane is not: the client gets that pane's raw output, and a
-repaint from its model when the window is selected. There is no status line
-yet. tmux's command names, targets and formats work against that
+Every attached terminal is drawn and read by one headless ShojiTty
+application inside the server (`wmux-panes.dll`, loaded by
+`src/server_ui.rs`): the panes, the lines between them, the status line, the
+prefix keys and the mouse. The client only carries bytes. tmux's command names, targets and formats work against that
 (`src/tmux.rs`, `src/target.rs`, `src/format.rs`). A default-terminal handoff
 reaches the server too:
 the `com-server` process Windows starts duplicates the console's handles into
@@ -87,15 +85,15 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
 | `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
 | `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
-| `src/layout.rs` | tmux's layout cells: how a window is divided among its panes, the pane beside another, the lines between them. |
-| `src/viewport.rs` | Loads `wmux-panes.dll` and wraps one pane's viewport in it. |
-| `panes/` | `wmux-panes.dll`: ShojiTty's `ViewportProxy` (NuGet `ShojiTty.Terminal`) compiled ahead of time with C exports. `build.rs` publishes it beside the exe. |
+| `src/layout.rs` | tmux's layout cells: how a window is divided among its panes and the pane beside another. |
+| `src/server_ui.rs` | Loads `wmux-panes.dll`; the calls into the UI and the `Server` callbacks it makes back. |
+| `panes/` | `wmux-panes.dll`: the server's ShojiTty application (NuGet `ShojiTty.*`), compiled ahead of time with C exports. One view per attached client: panes, borders, status line, prefix keys. `build.rs` publishes it beside the exe. |
 | `src/keys.rs` | Key names (`F1`, `Alt-F10`, `C-x`) to xterm VT bytes or console key records. |
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
 | `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
 | `src/target.rs` | tmux's targets (`session:window.pane`, `=name`, patterns, ids), resolved against the running sessions. |
 | `src/tmux.rs` | The rest of tmux's vocabulary: command strings, `send-keys` arguments, the format variables of a session. |
-| `src/client.rs` | Attach loop, detach key state machine, resize polling. |
+| `src/client.rs` | Attach loop: console input to the server, the server's drawing to the console, resize polling. |
 | `src/run.rs` | PowerShell command execution with structured results. |
 | `src/console.rs` | Raw-mode guard and console size. |
 | `src/main.rs` | CLI only. Keep logic in the library. |
@@ -115,25 +113,19 @@ and before the server existed the process exit did all of this.
 
 ## Panes
 
-**Lock order: what the terminals hold (`Session::screen`), then a window's
-panes, then a pane's model, then its viewport.** Every pane's output pump
-takes the first before its model, and so does whatever repaints, which is
-what keeps output and repaints in one order for the clients. Never take
-`screen` while holding a window's panes.
+**A pane's output reaches its model on the UI thread, in draw order.** The
+UI posts each chunk, and on its thread feeds the server's vt100 model first
+(the `modeled` callback), then draws it. A pane shown later starts from the
+model's screen, so the two must never be fed in different orders.
 
-**A pane's viewport follows all of its output, shown or not.** The proxy
-keeps no cells, only the program's cursor, margins, rendition and modes; fed
-only while shown it would not know them when the window is split or
-selected. A repaint draws the model's screen through a second, throwaway
-proxy (`Redraw`), so the replay cannot disturb that state.
+**Layout stays in Rust; drawing is the UI's.** tmux's layout is session
+state that `list-panes` needs with no client attached. Rust sends each
+window's pane rectangles (`ui.window`); the UI draws the panes, the lines
+between and the status line.
 
-**The proxy answers the program's questions to the terminal** (cursor
-position, device attributes). Those answers are written to the pane only
-when no terminal has the pane to itself; a pane alone in the shown window is
-answered by the real terminal, and two answers would be typed input.
-
-**Leaving the alternate screen redraws the pane from the model.** The proxy
-erases; tmux restores what was there.
+**Leaving a client ends its input, it does not close the view.** Input sent
+just before a detach still reaches the pane; the view closes itself once
+that input has drained.
 
 **`wmux -L name command`, never `wmux command -L name`.** After the command,
 `-L` is the command's own (`select-pane -L`), as in tmux.
@@ -200,21 +192,17 @@ Windows Terminal negotiates **win32-input-mode**, so a keystroke arrives as
 `ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _` rather than as a plain byte. Ctrl-B is
 `ESC[66;48;2;1;40;1_`, never a bare `0x02`. Anything scanning the raw stream
 for a control byte finds nothing and forwards the whole sequence to the
-session, where the shell acts on it. Always go through `input::InputParser`,
-which yields `Key { ch, raw }`; match on `ch`, forward `raw` untouched so the
-negotiated encoding still reaches the session.
+session, where the shell acts on it. The server's ShojiTty UI decodes the
+client's bytes into keys; never match keys on the raw stream.
 
 **Key *releases* arrive between the prefix and the key it modifies.** Ctrl-B
 produces a key-down and a key-up, and releasing Ctrl produces another event,
-all before `d` is pressed. A detector that resolves its binding on the next
-event of any kind gets cancelled by the release and can never detach. Hold
-characterless events while armed and replay them only if the sequence turns
-out not to be a binding.
+all before `d` is pressed. A binding resolved on the next event of any kind
+is cancelled by the release and can never detach.
 
 **A ConPTY does not negotiate win32-input-mode, so nested-session tests cannot
 catch this class of bug.** They still cover byte plumbing, but key encoding
-must be tested against captured real-terminal sequences — see the constants in
-`client::tests`.
+must be tested against captured real-terminal sequences.
 
 **Never read console input with `std::io::stdin()`.** Rust's Windows
 implementation goes through `ReadConsoleW`, the legacy console path, which does

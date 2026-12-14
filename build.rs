@@ -88,24 +88,31 @@ fn main() {
     }
 
     if let Err(error) = publish_panes() {
-        // CI sets this: a release without the library cannot split a window.
+        // CI sets this: a release without the library cannot draw a terminal.
         if std::env::var_os("WMUX_REQUIRE_PANES").is_some() {
             panic!("could not build wmux-panes.dll: {error}");
         }
         println!("cargo:warning=could not build wmux-panes.dll: {error}");
-        println!("cargo:warning=wmux will build, with one pane to a window");
+        println!("cargo:warning=wmux will build, but cannot attach a terminal");
     }
 }
 
-/// Compiles `panes/` (ShojiTty's viewport proxy, .NET) ahead of time into
+/// Compiles `panes/` (the server's ShojiTty UI, .NET) ahead of time into
 /// `wmux-panes.dll` and puts it beside the executable, where the server
-/// looks for it (`src/viewport.rs`).
+/// looks for it (`src/server_ui.rs`).
 fn publish_panes() -> Result<(), String> {
     use std::path::{Path, PathBuf};
 
     const LIBRARY: &str = "wmux-panes.dll";
-    for source in ["Wmux.Panes.csproj", "HostedPane.cs", "PaneExports.cs"] {
-        println!("cargo:rerun-if-changed=panes/{source}");
+    // The project's own files, not its bin and obj, which every publish
+    // changes.
+    let sources = std::fs::read_dir("panes")
+        .map_err(|e| format!("panes/ could not be listed: {e}"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file());
+    for source in sources {
+        println!("cargo:rerun-if-changed={}", source.display());
     }
     println!("cargo:rerun-if-env-changed=WMUX_REQUIRE_PANES");
 

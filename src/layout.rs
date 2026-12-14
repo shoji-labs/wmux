@@ -1,6 +1,6 @@
 //! How a window is divided among its panes: tmux's layout cells
-//! (`layout.c`), its choice of the pane beside another (`window.c`) and the
-//! lines it draws between them (`screen-redraw.c`).
+//! (`layout.c`) and its choice of the pane beside another (`window.c`). The
+//! lines between them are the server's UI's to draw (`panes/ServerUi.cs`).
 //!
 //! A cell is a pane, or a row or column of cells with one line of border
 //! between each two. Sizes are worked out as tmux works them out, so a
@@ -50,10 +50,6 @@ impl Rect {
             Split::LeftRight => &mut self.left,
             Split::TopBottom => &mut self.top,
         }
-    }
-
-    fn holds(&self, x: u16, y: u16) -> bool {
-        x >= self.left && x < self.left + self.cols && y >= self.top && y < self.top + self.rows
     }
 }
 
@@ -229,76 +225,6 @@ impl Layout {
             .max_by_key(|(id, _)| recency(*id))
             .map(|(id, _)| id)
     }
-
-    /// The escape sequences that draw the lines between the panes, those of
-    /// the `active` pane in tmux's colour for them.
-    pub fn borders(&self, active: u32) -> Vec<u8> {
-        /// `pane-active-border-style` and `pane-border-style` as tmux ships
-        /// them: green, and the terminal's own colour.
-        const ACTIVE: &str = "\x1b[32m";
-        const OTHER: &str = "\x1b[39m";
-
-        let panes = self.panes();
-        let (cols, rows) = self.size();
-        let is_border = |x: i32, y: i32| {
-            x >= 0
-                && y >= 0
-                && x < i32::from(cols)
-                && y < i32::from(rows)
-                && !panes.iter().any(|(_, rect)| rect.holds(x as u16, y as u16))
-        };
-        let active_rect = self.rect(active);
-        let halves = self.two_pane_split();
-
-        let mut out = String::new();
-        // The colour the terminal was last told, and where on the row its
-        // cursor was left.
-        let mut colour: Option<bool> = None;
-        for y in 0..rows {
-            let mut cursor: Option<u16> = None;
-            for x in 0..cols {
-                let (ix, iy) = (i32::from(x), i32::from(y));
-                if !is_border(ix, iy) {
-                    continue;
-                }
-                let lit = active_rect.is_some_and(|rect| on_border_of(rect, x, y, halves));
-                if cursor != Some(x) {
-                    out.push_str(&format!("\x1b[{};{}H", y + 1, x + 1));
-                }
-                if colour != Some(lit) {
-                    out.push_str(if lit { ACTIVE } else { OTHER });
-                    colour = Some(lit);
-                }
-                out.push(line_piece(
-                    is_border(ix - 1, iy),
-                    is_border(ix + 1, iy),
-                    is_border(ix, iy - 1),
-                    is_border(ix, iy + 1),
-                ));
-                cursor = Some(x + 1);
-            }
-        }
-        if !out.is_empty() {
-            out.push_str("\x1b[0m");
-        }
-        out.into_bytes()
-    }
-
-    /// The way the window is split when it holds exactly two panes: tmux
-    /// then gives each pane half of the one line between them.
-    fn two_pane_split(&self) -> Option<Split> {
-        match &self.root.content {
-            Content::Cells(split, cells)
-                if cells.len() == 2
-                    && cells
-                        .iter()
-                        .all(|cell| matches!(cell.content, Content::Pane(_))) =>
-            {
-                Some(*split)
-            }
-            _ => None,
-        }
-    }
 }
 
 /// Whether two spans of a line (`start`, `length`) share a cell, or one
@@ -308,45 +234,6 @@ fn overlap(start: u16, length: u16, other_start: u16, other_length: u16) -> bool
     (start < other_start && end > other_end)
         || (start >= other_start && start <= other_end)
         || (end >= other_start && end <= other_end)
-}
-
-/// Whether the border cell at `x`, `y` is one of `pane`'s
-/// (tmux's `screen_redraw_pane_border`).
-fn on_border_of(pane: Rect, x: u16, y: u16, two_panes: Option<Split>) -> bool {
-    let (end_x, end_y) = (pane.left + pane.cols, pane.top + pane.rows);
-    let before_left = pane.left != 0 && x == pane.left - 1;
-    let before_top = pane.top != 0 && y == pane.top - 1;
-
-    let beside = if two_panes == Some(Split::LeftRight) {
-        (pane.left == 0 && x == pane.cols && y <= pane.rows / 2)
-            || (before_left && y > pane.rows / 2)
-    } else {
-        (pane.top == 0 || y + 1 >= pane.top) && y <= end_y && (before_left || x == end_x)
-    };
-    let above_or_below = if two_panes == Some(Split::TopBottom) {
-        (pane.top == 0 && y == pane.rows && x <= pane.cols / 2) || (before_top && x > pane.cols / 2)
-    } else {
-        (pane.left == 0 || x + 1 >= pane.left) && x <= end_x && (before_top || y == end_y)
-    };
-    beside || above_or_below
-}
-
-/// The line-drawing character for a border cell, from which of its four
-/// neighbours are border too.
-fn line_piece(left: bool, right: bool, up: bool, down: bool) -> char {
-    match (left, right, up, down) {
-        (true, true, true, true) => '┼',
-        (true, true, true, false) => '┴',
-        (true, true, false, true) => '┬',
-        (true, false, true, true) => '┤',
-        (false, true, true, true) => '├',
-        (true, false, true, false) => '┘',
-        (false, true, true, false) => '└',
-        (true, false, false, true) => '┐',
-        (false, true, false, true) => '┌',
-        (_, _, false, false) => '─',
-        (false, false, _, _) => '│',
-    }
 }
 
 fn collect(cell: &Cell, panes: &mut Vec<(u32, Rect)>) {
@@ -562,10 +449,6 @@ mod tests {
         }
     }
 
-    fn text(bytes: Vec<u8>) -> String {
-        String::from_utf8(bytes).unwrap()
-    }
-
     /// 80 columns split side by side are 40 and 39 with the line between
     /// them, as `tmux split-window -h` leaves them.
     #[test]
@@ -753,38 +636,5 @@ mod tests {
             "past the top edge is the bottom of the window"
         );
         assert_eq!(layout.neighbour(FIRST, Direction::Up, &recent_second), None);
-    }
-
-    /// Two panes side by side in a window four rows high: the line between
-    /// them is the left pane's above the middle and the right pane's below.
-    #[test]
-    fn two_panes_each_light_half_of_the_line_between_them() {
-        let mut layout = Layout::of_one_pane(FIRST, 7, 4);
-        layout
-            .split(FIRST, SECOND, Split::LeftRight, false, None)
-            .unwrap();
-        assert_eq!(
-            text(layout.borders(FIRST)),
-            "\x1b[1;4H\x1b[32m│\x1b[2;4H│\x1b[3;4H│\x1b[4;4H\x1b[39m│\x1b[0m"
-        );
-        assert_eq!(
-            text(layout.borders(SECOND)),
-            "\x1b[1;4H\x1b[39m│\x1b[2;4H│\x1b[3;4H│\x1b[4;4H\x1b[32m│\x1b[0m"
-        );
-    }
-
-    #[test]
-    fn lines_that_meet_are_joined() {
-        let mut layout = Layout::of_one_pane(FIRST, 7, 5);
-        layout
-            .split(FIRST, SECOND, Split::LeftRight, false, None)
-            .unwrap();
-        layout
-            .split(SECOND, THIRD, Split::TopBottom, false, None)
-            .unwrap();
-        let drawn = text(layout.borders(FIRST));
-        assert!(drawn.contains('├'), "{drawn:?}");
-        assert!(drawn.contains("───"), "{drawn:?}");
-        assert!(text(Layout::of_one_pane(FIRST, COLS, ROWS).borders(FIRST)).is_empty());
     }
 }

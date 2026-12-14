@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    wmux-panes.dll: what puts a pane's program inside its rectangle of the
-    attached terminal. The work is ShojiTty's ViewportProxy; this project
-    compiles it ahead of time into a native library with C exports, which the
-    wmux server loads (src/viewport.rs). build.rs publishes it.
+    wmux-panes.dll: the server's UI, one ShojiTty application that draws every
+    attached terminal and reads its keys. This project compiles it ahead of
+    time into a native library with C exports, which the wmux server loads
+    (src/server_ui.rs). build.rs publishes it.
   -->
   <PropertyGroup>
     <AssemblyName>wmux-panes</AssemblyName>
@@ -28,15 +28,6 @@
     <PackageReference Include="ShojiTty.Terminal" Version="0.8.0" />
     <PackageReference Include="ShojiTty.Hosting" Version="0.8.0" />
     <PackageReference Include="ShojiTty.Controls" Version="0.8.0" />
-  </ItemGroup>
-
-  <!--
-    Reports every allocation in a method marked [PerformanceSensitive]: what a keystroke's echo goes through.
-    A prerelease: the last stable one (3.3.1) reports the attribute itself as an allocation under the current compiler.
-  -->
-  <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.PerformanceSensitiveAnalyzers" Version="5.0.0-1.25277.114" PrivateAssets="all" />
-    <GlobalAnalyzerConfigFiles Include="PerformanceSensitive.globalconfig" />
   </ItemGroup>
 
 </Project>
