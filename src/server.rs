@@ -32,7 +32,7 @@ use crate::protocol::{
     Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg, SplitWindow,
     Tree, WindowFacts,
 };
-use crate::server_ui;
+use crate::server_ui::{self, Selection};
 use crate::session;
 use crate::snapshot::{cells, Snapshot};
 
@@ -366,6 +366,17 @@ impl Pane {
         }
     }
 
+    /// The pane's screen `offset` rows back with `selection` shown as
+    /// selected, and the text selected.
+    fn selected(&self, offset: usize, selection: Selection) -> (Vec<u8>, String) {
+        match &self.backend {
+            Backend::Pty(pty) => pty
+                .with_parser(|p| selected_bytes(p, offset, selection))
+                .unwrap_or_default(),
+            Backend::Legacy(_) => (Vec::new(), String::new()),
+        }
+    }
+
     /// Notes that the pane has become the active one of its window.
     fn activated(&self) {
         self.active_at.store(
@@ -524,6 +535,25 @@ fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
 /// `[offset/history]`, at the top right in its default `mode-style`
 /// (black on yellow). The model is left showing the live screen.
 fn history_bytes(parser: &mut Model, offset: usize) -> (Vec<u8>, usize) {
+    let (bytes, shown, _) = scrolled_bytes(parser, offset, None);
+    (bytes, shown)
+}
+
+/// The screen `offset` rows back with `selection` shown reversed, as a
+/// terminal shows what the mouse chose, and the text it holds.
+fn selected_bytes(parser: &mut Model, offset: usize, selection: Selection) -> (Vec<u8>, String) {
+    let (bytes, _, text) = scrolled_bytes(parser, offset, Some(selection));
+    (bytes, text)
+}
+
+/// The screen `offset` rows back (no further than the history goes: the
+/// offset shown is returned), a selection reversed on it with its text, and
+/// the position marker when it is scrolled back.
+fn scrolled_bytes(
+    parser: &mut Model,
+    offset: usize,
+    selection: Option<Selection>,
+) -> (Vec<u8>, usize, String) {
     const ERASED: &[u8] = b"\x1b[0m\x1b[H\x1b[2J\x1b[?25l";
     const MODE_STYLE: &str = "\x1b[30;43m";
     // vt100 goes no further back than the history it has.
@@ -533,12 +563,40 @@ fn history_bytes(parser: &mut Model, offset: usize) -> (Vec<u8>, usize) {
     let shown = parser.screen().scrollback();
     let mut bytes = ERASED.to_vec();
     bytes.extend(parser.screen().contents_formatted().into_bytes());
+    let text = selection
+        .map(|selection| reverse_selected(parser.screen(), selection, &mut bytes))
+        .unwrap_or_default();
     parser.screen_mut().set_scrollback(0);
-    let marker = format!("[{shown}/{history}]");
-    let cols = usize::from(parser.screen().size().1.get());
-    let column = cols.saturating_sub(marker.len()) + 1; // 1-based
-    bytes.extend(format!("\x1b[1;{column}H{MODE_STYLE}{marker}\x1b[0m").into_bytes());
-    (bytes, shown)
+    if shown > 0 {
+        let marker = format!("[{shown}/{history}]");
+        let cols = usize::from(parser.screen().size().1.get());
+        let column = cols.saturating_sub(marker.len()) + 1; // 1-based
+        bytes.extend(format!("\x1b[1;{column}H{MODE_STYLE}{marker}\x1b[0m").into_bytes());
+    }
+    (bytes, shown, text)
+}
+
+/// Draws the selected cells of `screen` again, reversed, after what `bytes`
+/// already draws; the text they hold, a line per row, without the blanks
+/// after each line's last character.
+fn reverse_selected(screen: &vt100::Screen, selection: Selection, bytes: &mut Vec<u8>) -> String {
+    const REVERSED: &str = "\x1b[7m";
+    let (rows, cols) = screen.size();
+    let mut lines = Vec::new();
+    for (row, first, last) in selection.spans(rows.get(), cols.get()) {
+        let mut line = String::new();
+        for col in first..=last {
+            match screen.cell(row, col) {
+                Some(cell) if cell.is_wide_continuation() => {}
+                Some(cell) if cell.has_contents() => line.push_str(cell.contents()),
+                _ => line.push(' '),
+            }
+        }
+        let (at_row, at_column) = (row + 1, first + 1); // 1-based
+        bytes.extend(format!("\x1b[{at_row};{at_column}H{REVERSED}{line}\x1b[0m").into_bytes());
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\r\n")
 }
 
 /// A window of a session.
@@ -1693,6 +1751,12 @@ impl server_ui::Server for UiPeers {
             .unwrap_or_default()
     }
 
+    fn pane_selected(&self, pane: u32, offset: usize, selection: Selection) -> (Vec<u8>, String) {
+        UiPeers::pane(pane)
+            .map(|pane| pane.selected(offset, selection))
+            .unwrap_or_default()
+    }
+
     fn window_area(&self, client: u32, cols: u16, rows: u16) {
         if let Some(sess) = UiPeers::session_of(client) {
             sess.resized(cols, rows);
@@ -2464,6 +2528,33 @@ mod tests {
             0,
             "the model shows the live screen"
         );
+    }
+
+    #[test]
+    fn a_selection_is_drawn_reversed_and_gives_the_text_it_covers() {
+        const COLS: u16 = 20;
+        const ROWS: u16 = 3;
+        const NOT_SCROLLED: usize = 0;
+        const UPPER: &str = "first line";
+        const LOWER: &str = "second";
+        const FROM: u16 = 6; // where "line" starts in `UPPER`
+        const UP_TO: u16 = 2; // the "c" of `LOWER`
+        const REVERSED: &str = "\x1b[7m";
+        let mut model = new_model(COLS, ROWS, String::new());
+        model.process(format!("{UPPER}\r\n{LOWER}").as_bytes());
+        let selection = Selection {
+            anchor: (0, FROM),
+            focus: (1, UP_TO),
+            block: false,
+        };
+
+        let (bytes, text) = selected_bytes(&mut model, NOT_SCROLLED, selection);
+        let drawn = String::from_utf8_lossy(&bytes);
+
+        let upper = &UPPER[usize::from(FROM)..];
+        let lower = &LOWER[..=usize::from(UP_TO)];
+        assert_eq!(text, format!("{upper}\r\n{lower}"));
+        assert!(drawn.contains(&format!("{REVERSED}{lower}")), "{drawn:?}");
     }
 
     #[test]

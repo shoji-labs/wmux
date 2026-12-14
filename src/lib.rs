@@ -21,6 +21,7 @@
 //! serialises that model back to VT for each new client.
 
 pub mod client;
+pub mod clipboard;
 pub mod console;
 pub mod default_host;
 pub mod format;

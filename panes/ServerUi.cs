@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using ShojiTty.Controls;
@@ -42,8 +43,22 @@ internal unsafe struct UiCallbacks
 
     /// <summary>A pane's screen some rows back in its history, as escape sequences: (pane, rows back, the rows back shown, destination, capacity) → its length, which may exceed the capacity.</summary>
     public delegate* unmanaged<uint, int, int*, byte*, int, int> PaneHistory;
+
+    /// <summary>A pane's screen with a selection shown, after the text it holds (its UTF-8 length as four little-endian bytes, then the text): (pane, rows back, selection, destination, capacity) → the length of it all, which may exceed the capacity.</summary>
+    public delegate* unmanaged<uint, int, SelectedCells*, byte*, int, int> PaneSelected;
 }
 #pragma warning restore CS0649
+
+/// <summary>What the mouse selected in a pane, in its cells from zero (<c>SelectedCells</c> in src/server_ui.rs).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct SelectedCells
+{
+    public int AnchorRow;
+    public int AnchorColumn;
+    public int FocusRow;
+    public int FocusColumn;
+    public int Block;
+}
 
 /// <summary>Where the server put a pane in its window (<c>PanePlace</c> in src/server_ui.rs).</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -155,7 +170,7 @@ internal static class ServerUi
 
     /// <summary>A pane's program started, <paramref name="columns"/> by <paramref name="rows"/>.</summary>
     public static void PaneStarted(uint pane, int columns, int rows) =>
-        App.Ui.Post(() => Programs[pane] = new RelayedProgram(App.Ui, new PaneRelay(pane), columns, rows) { WheelRows = WheelRows });
+        App.Ui.Post(() => Programs[pane] = new RelayedProgram(App.Ui, new PaneRelay(pane), columns, rows) { WheelRows = WheelRows, MouseSelection = true });
 
     /// <summary>
     /// A pane's program wrote; from the pane's own thread. On the UI thread
@@ -706,7 +721,7 @@ internal static class ServerUi
     }
 
     // What a pane's program needs from the server.
-    private sealed unsafe class PaneRelay(uint pane) : IProgramRelay, IProgramHistory
+    private sealed unsafe class PaneRelay(uint pane) : IProgramRelay, IProgramHistory, IProgramSelection
     {
         private const int FirstGuess = 64 * 1024;
 
@@ -737,6 +752,51 @@ internal static class ServerUi
 
                 buffer = new byte[length];
             }
+        }
+
+        // The server has the cells, so it shows the selection and says what
+        // text it holds.
+        public unsafe ReadOnlyMemory<byte> ScreenSelected(int rowsBack, TextSelection selection, out string text)
+        {
+            var cells = new SelectedCells
+            {
+                AnchorRow = selection.Anchor.Row,
+                AnchorColumn = selection.Anchor.Column,
+                FocusRow = selection.Focus.Row,
+                FocusColumn = selection.Focus.Column,
+                Block = selection.IsBlock ? 1 : 0,
+            };
+            var buffer = new byte[FirstGuess];
+            while (true)
+            {
+                int length;
+                fixed (byte* start = buffer)
+                {
+                    length = _server.PaneSelected(pane, rowsBack, &cells, start, buffer.Length);
+                }
+
+                if (length <= buffer.Length)
+                {
+                    return SelectedText(buffer.AsMemory(0, Math.Max(0, length)), out text);
+                }
+
+                buffer = new byte[length];
+            }
+        }
+
+        // The answer is the text's length, the text, then the screen.
+        private static ReadOnlyMemory<byte> SelectedText(ReadOnlyMemory<byte> answer, out string text)
+        {
+            text = string.Empty;
+            if (answer.Length < sizeof(uint))
+            {
+                return answer;
+            }
+
+            var textLength = (int)BinaryPrimitives.ReadUInt32LittleEndian(answer.Span);
+            var screenAt = Math.Min(sizeof(uint) + textLength, answer.Length);
+            text = Encoding.UTF8.GetString(answer.Span[sizeof(uint)..screenAt]);
+            return answer[screenAt..];
         }
     }
 
