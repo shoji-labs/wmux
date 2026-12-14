@@ -1,20 +1,25 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Wmux.Panes;
 
 /// <summary>
 /// The C exports of the server's UI (src/server_ui.rs is the caller): what
-/// the server tells <see cref="ServerUi"/>. Panes and clients are the
-/// server's own ids. Any thread may call; no exception leaves an export.
+/// the server tells <see cref="ServerUi"/>. Sessions, panes and clients are
+/// the server's own ids. Any thread may call; no exception leaves an export.
 /// </summary>
 internal static unsafe class UiExports
 {
     private const int Ok = 0;
     private const int Failed = -1;
 
-    /// <summary>Starts the UI with the server's callbacks (copied).</summary>
+    /// <summary>Starts the UI with the server's callbacks (copied) and its prefix key, a control byte.</summary>
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_start")]
-    public static int Start(UiCallbacks* server) => Run(() => ServerUi.Start(*server));
+    public static int Start(UiCallbacks* server, byte prefix)
+    {
+        var callbacks = *server;
+        return Run(() => ServerUi.Start(callbacks, prefix));
+    }
 
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_new")]
     public static int PaneNew(uint pane, int columns, int rows) => Run(() => ServerUi.PaneStarted(pane, columns, rows));
@@ -38,9 +43,44 @@ internal static unsafe class UiExports
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_end")]
     public static int PaneEnd(uint pane) => Run(() => ServerUi.PaneEnded(pane));
 
+    /// <summary>A session's status: UTF-8 lines, its name and then each window as tmux lists it.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_session")]
+    public static int Session(uint session, byte* status, int length)
+    {
+        try
+        {
+            var lines = Encoding.UTF8.GetString(status, length).Split('\n');
+            ServerUi.SessionNamed(session, lines[0], lines[1..]);
+            return Ok;
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return Failed;
+        }
+    }
+
+    /// <summary>A session's current window: <paramref name="count"/> places, and its active pane.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_window")]
+    public static int Window(uint session, PanePlace* places, int count, uint active)
+    {
+        try
+        {
+            ServerUi.WindowLaidOut(session, new ReadOnlySpan<PanePlace>(places, count).ToArray(), active);
+            return Ok;
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return Failed;
+        }
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_client_attach")]
-    public static int ClientAttach(uint client, uint pane, int columns, int rows) =>
-        Run(() => ServerUi.ClientAttached(client, pane, columns, rows));
+    public static int ClientAttach(uint client, uint session, int columns, int rows) =>
+        Run(() => ServerUi.ClientAttached(client, session, columns, rows));
 
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_client_input")]
     public static int ClientInput(uint client, byte* bytes, int length)
