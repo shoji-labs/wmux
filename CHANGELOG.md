@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/shoji-labs/wmux/compare/v0.19.0...v0.20.0) (2026-12-14)
+
+
+### Features
+
+* drag a pane border with the mouse, and resize panes from the keyboard, as tmux does ([#77](https://github.com/shoji-labs/wmux/issues/77)) ([749efd8](https://github.com/shoji-labs/wmux/commit/749efd8fc8c44c5260f1e035ec53b7320f9bc385))
+
 ## [0.19.0](https://github.com/shoji-labs/wmux/compare/v0.18.2...v0.19.0) (2026-12-14)
 
 
