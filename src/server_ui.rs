@@ -101,6 +101,9 @@ pub trait Server: Send + Sync + 'static {
     /// mode shows it, and the offset shown (no further back than it goes):
     /// what the mouse wheel scrolls through.
     fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize);
+    /// A pane's screen `offset` rows back with `selection` shown as
+    /// selected, and the text it holds: what a mouse drag selects.
+    fn pane_selected(&self, pane: u32, offset: usize, selection: Selection) -> (Vec<u8>, String);
     /// The room a client's terminal has for its session's windows.
     fn window_area(&self, client: u32, cols: u16, rows: u16);
     /// A tmux command for the client's session, a key binding's.
@@ -121,6 +124,53 @@ struct Callbacks {
     command: extern "C" fn(u32, *const u8, i32),
     pane_title: extern "C" fn(u32, *mut u8, i32) -> i32,
     pane_history: extern "C" fn(u32, i32, *mut i32, *mut u8, i32) -> i32,
+    pane_selected: extern "C" fn(u32, i32, *const SelectedCells, *mut u8, i32) -> i32,
+}
+
+/// What a mouse drag selected in a pane's screen, in its cells as
+/// `(row, column)`: from where the button went down to where the pointer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: (u16, u16),
+    pub focus: (u16, u16),
+    /// A rectangle, not lines (Ctrl or Alt held at the press).
+    pub block: bool,
+}
+
+impl Selection {
+    /// The cells selected on each row of a screen `rows` by `cols`, as
+    /// `(row, first column, last column)`. Lines run from the earlier end to
+    /// the later one, whole rows between; a block is the rectangle between
+    /// the two.
+    pub fn spans(&self, rows: u16, cols: u16) -> Vec<(u16, u16, u16)> {
+        let (last_row, last_col) = (rows.saturating_sub(1), cols.saturating_sub(1));
+        let inside = |(row, col): (u16, u16)| (row.min(last_row), col.min(last_col));
+        let (anchor, focus) = (inside(self.anchor), inside(self.focus));
+        let (start, end) = (anchor.min(focus), anchor.max(focus));
+        let (left, right) = (anchor.1.min(focus.1), anchor.1.max(focus.1));
+        (start.0..=end.0)
+            .map(|row| {
+                if self.block {
+                    (row, left, right)
+                } else {
+                    let first = if row == start.0 { start.1 } else { 0 };
+                    let last = if row == end.0 { end.1 } else { last_col };
+                    (row, first, last)
+                }
+            })
+            .collect()
+    }
+}
+
+/// A [`Selection`] as the library passes it (`SelectedCells` in
+/// `panes/ServerUi.cs`).
+#[repr(C)]
+struct SelectedCells {
+    anchor_row: i32,
+    anchor_column: i32,
+    focus_row: i32,
+    focus_column: i32,
+    block: i32,
 }
 
 /// Where a pane is in its window (`PanePlace` in `panes/ServerUi.cs`).
@@ -223,6 +273,7 @@ impl Ui {
             command,
             pane_title,
             pane_history,
+            pane_selected,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
@@ -372,6 +423,42 @@ extern "C" fn pane_history(
     copy_out(&screen, destination, capacity)
 }
 
+/// A row or column the library counts from zero.
+fn cell(n: i32) -> u16 {
+    u16::try_from(n.max(0)).unwrap_or(u16::MAX)
+}
+
+/// The pane's screen with a selection shown, in the same way as
+/// [`pane_screen`]: the selected text's length as four little-endian bytes,
+/// the text as UTF-8, then the screen.
+extern "C" fn pane_selected(
+    pane: u32,
+    offset: i32,
+    selection: *const SelectedCells,
+    destination: *mut u8,
+    capacity: i32,
+) -> i32 {
+    if selection.is_null() {
+        return 0;
+    }
+    // SAFETY: the library passes one `SelectedCells`, valid for the call.
+    let cells = unsafe { &*selection };
+    let selection = Selection {
+        anchor: (cell(cells.anchor_row), cell(cells.anchor_column)),
+        focus: (cell(cells.focus_row), cell(cells.focus_column)),
+        block: cells.block != 0,
+    };
+    let (screen, text) =
+        server().pane_selected(pane, usize::try_from(offset).unwrap_or(0), selection);
+    let mut answer = u32::try_from(text.len())
+        .unwrap_or(0)
+        .to_le_bytes()
+        .to_vec();
+    answer.extend(text.as_bytes());
+    answer.extend(screen);
+    copy_out(&answer, destination, capacity)
+}
+
 /// Copies as much of `source` as fits in the library's buffer; returns its
 /// whole length.
 fn copy_out(source: &[u8], destination: *mut u8, capacity: i32) -> i32 {
@@ -413,6 +500,8 @@ mod tests {
         Command(u32, String),
         /// A pane's history was drawn this many rows back.
         History(u32, usize),
+        /// A pane's screen was drawn with these cells selected.
+        Selected(u32, Selection),
     }
 
     static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
@@ -452,6 +541,18 @@ mod tests {
                 shown,
             )
         }
+        fn pane_selected(
+            &self,
+            pane: u32,
+            _offset: usize,
+            selection: Selection,
+        ) -> (Vec<u8>, String) {
+            record(Asked::Selected(pane, selection));
+            (
+                format!("\x1b[H\x1b[2J{SELECTED_SCREEN}").into_bytes(),
+                SELECTED_TEXT.to_string(),
+            )
+        }
         fn window_area(&self, client: u32, cols: u16, rows: u16) {
             record(Asked::WindowArea(client, cols, rows));
         }
@@ -472,6 +573,12 @@ mod tests {
     const HISTORY_ROWS: usize = 12;
     /// What a pane's history view says, followed by its offset.
     const HISTORY_AT: &str = "history at ";
+    /// What a pane's screen says while a selection is shown in it.
+    const SELECTED_SCREEN: &str = "with the selection";
+    /// The text every selection in a test pane holds.
+    const SELECTED_TEXT: &str = "picked";
+    /// `SELECTED_TEXT` as the clipboard sequence (OSC 52) carries it: base64.
+    const SELECTED_TEXT_ENCODED: &str = "cGlja2Vk";
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
     /// The row tmux's status line takes.
@@ -692,6 +799,78 @@ mod tests {
             "asked for the history",
         );
         until_on_screen(CLIENT, &format!("{HISTORY_AT}{WHEEL_ROWS}"));
+    }
+
+    #[test]
+    fn a_left_drag_selects_the_pane_s_text_and_copies_it() {
+        const SESSION: u32 = 11;
+        const PANE: u32 = 113;
+        const CLIENT: u32 = 211;
+        const LEFT_BUTTON: u8 = 0;
+        /// xterm adds 32 to the button of a motion report.
+        const LEFT_DRAGGED: u8 = LEFT_BUTTON + 32;
+        /// `(row, column)`: the pane fills the window from its first cell.
+        const PRESSED: (u16, u16) = (3, 10);
+        const LET_GO: (u16, u16) = (5, 20);
+        let ui = attached(SESSION, &[PANE], CLIENT);
+        ui.client_input(CLIENT, &mouse(LEFT_BUTTON, PRESSED.1, PRESSED.0, 'M'));
+        ui.client_input(CLIENT, &mouse(LEFT_DRAGGED, LET_GO.1, LET_GO.0, 'M'));
+        let selection = Selection {
+            anchor: PRESSED,
+            focus: LET_GO,
+            block: false,
+        };
+        until(
+            |asked| *asked == Asked::Selected(PANE, selection),
+            "asked for the selection",
+        );
+        until_on_screen(CLIENT, SELECTED_SCREEN);
+        ui.client_input(CLIENT, &mouse(LEFT_BUTTON, LET_GO.1, LET_GO.0, 'm'));
+        until(
+            shown(CLIENT, &format!("\x1b]52;c;{SELECTED_TEXT_ENCODED}")),
+            "copied the selection to the clipboard",
+        );
+    }
+
+    #[test]
+    fn a_selection_takes_lines_from_its_earlier_end_to_its_later_one() {
+        const ROWS: u16 = 10;
+        const COLS: u16 = 40;
+        const FIRST: (u16, u16) = (2, 30);
+        const LAST: (u16, u16) = (4, 5);
+        let backwards = Selection {
+            anchor: LAST,
+            focus: FIRST,
+            block: false,
+        };
+        assert_eq!(
+            backwards.spans(ROWS, COLS),
+            [
+                (FIRST.0, FIRST.1, COLS - 1),
+                (FIRST.0 + 1, 0, COLS - 1),
+                (LAST.0, 0, LAST.1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_block_selection_takes_the_rectangle_between_its_ends() {
+        const ROWS: u16 = 10;
+        const COLS: u16 = 40;
+        const TOP_RIGHT: (u16, u16) = (2, 30);
+        const BOTTOM_LEFT: (u16, u16) = (3, 5);
+        let block = Selection {
+            anchor: TOP_RIGHT,
+            focus: BOTTOM_LEFT,
+            block: true,
+        };
+        assert_eq!(
+            block.spans(ROWS, COLS),
+            [
+                (TOP_RIGHT.0, BOTTOM_LEFT.1, TOP_RIGHT.1),
+                (BOTTOM_LEFT.0, BOTTOM_LEFT.1, TOP_RIGHT.1),
+            ]
+        );
     }
 
     #[test]
