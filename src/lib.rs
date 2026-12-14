@@ -38,3 +38,23 @@ pub mod session;
 pub mod snapshot;
 pub mod target;
 pub mod tmux;
+
+/// What `wmux -V` reports. A build not made by the release pipeline is
+/// marked `-dev`, so it is never taken for the release of the same number.
+#[cfg(wmux_release)]
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(not(wmux_release))]
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(not(wmux_release))]
+    fn a_development_build_says_so_in_its_version() {
+        const DEVELOPMENT: &str = "-dev";
+        assert_eq!(
+            super::VERSION,
+            format!("{}{DEVELOPMENT}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}

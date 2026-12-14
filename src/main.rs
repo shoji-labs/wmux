@@ -18,7 +18,7 @@ const DETACHED_SIZE: console::Size = console::Size {
 #[derive(Parser)]
 #[command(
     name = "wmux",
-    version,
+    version = wmux::VERSION,
     about = "Terminal session persistence for Windows",
     long_about = "Detach a console session, close the window, reattach later.\n\n\
                   Inside a session, press the tmux prefix Ctrl-B then d to detach.\n\
