@@ -214,7 +214,10 @@ impl Snapshot {
     /// `scrollback` rows of history above the screen are included when the
     /// model has them. vt100 only exposes history through its scrollback
     /// *offset*, so this pages the view upward and restores it afterwards.
-    pub fn from_vt100(parser: &mut vt100::Parser, scrollback: usize) -> Snapshot {
+    pub fn from_vt100<CB: vt100::Callbacks>(
+        parser: &mut vt100::Parser<CB>,
+        scrollback: usize,
+    ) -> Snapshot {
         let (model_rows, model_cols) = parser.screen().size();
         let (rows, cols) = (model_rows.get(), model_cols.get());
         let (cy, cx) = parser.screen().cursor_position();

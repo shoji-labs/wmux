@@ -331,6 +331,9 @@ pub struct PaneFacts {
     /// The pane that was active before the active one. False from such a
     /// server.
     pub last: bool,
+    /// The title the program gave itself; empty when it gave none or the
+    /// server is older than titles.
+    pub title: String,
 }
 
 impl WindowFacts {
@@ -397,6 +400,10 @@ impl Tree {
             out.extend_from_slice(&pane.top.to_le_bytes());
             out.push(u8::from(pane.last));
         }
+        // Nor does one from before titles: each pane's, in the same order.
+        for pane in self.windows.iter().flat_map(|window| &window.panes) {
+            put_text(&mut out, &pane.title);
+        }
         out
     }
 
@@ -434,6 +441,7 @@ impl Tree {
                     left: 0,
                     top: 0,
                     last: false,
+                    title: String::new(),
                 });
             }
             tree.windows.push(window);
@@ -444,6 +452,12 @@ impl Tree {
                 pane.left = fields.u16()?;
                 pane.top = fields.u16()?;
                 pane.last = fields.flag()?;
+            }
+        }
+        // Nor does one from before titles.
+        if !fields.0.is_empty() {
+            for pane in tree.windows.iter_mut().flat_map(|w| &mut w.panes) {
+                pane.title = fields.text()?;
             }
         }
         Ok(tree)
@@ -1111,18 +1125,44 @@ mod tests {
             left: 41,
             top: 13,
             last: true,
+            title: TITLE.into(),
         };
         let tree = Tree::of_one_pane(Ids::default(), 1, "pwsh".into(), pane.clone());
         let whole = tree.encode();
         let places = 5;
-        let older = Tree::decode(&whole[..whole.len() - places]).unwrap();
+        let older = Tree::decode(&whole[..whole.len() - TITLE_FIELD - places]).unwrap();
         let at_the_corner = PaneFacts {
             left: 0,
             top: 0,
             last: false,
+            title: String::new(),
             ..pane
         };
         assert_eq!(older.windows[0].panes, [at_the_corner]);
+    }
+
+    const TITLE: &str = "C:\\src";
+    /// The title on the wire: its length, then its bytes.
+    const TITLE_FIELD: usize = 4 + TITLE.len();
+
+    /// A 0.15 server's tree ends with where the panes are.
+    #[test]
+    fn a_tree_from_before_titles_still_decodes() {
+        let pane = PaneFacts {
+            id: 8,
+            command: "pwsh.exe".into(),
+            left: 41,
+            title: TITLE.into(),
+            ..PaneFacts::default()
+        };
+        let tree = Tree::of_one_pane(Ids::default(), 1, "pwsh".into(), pane.clone());
+        let whole = tree.encode();
+        let older = Tree::decode(&whole[..whole.len() - TITLE_FIELD]).unwrap();
+        let untitled = PaneFacts {
+            title: String::new(),
+            ..pane
+        };
+        assert_eq!(older.windows[0].panes, [untitled]);
     }
 
     #[test]
@@ -1149,6 +1189,7 @@ mod tests {
                         left: 0,
                         top: 0,
                         last: false,
+                        title: String::new(),
                     }],
                 },
                 WindowFacts {
@@ -1167,6 +1208,7 @@ mod tests {
                         left: 41,
                         top: 13,
                         last: true,
+                        title: TITLE.into(),
                     }],
                 },
             ],

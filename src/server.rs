@@ -135,13 +135,38 @@ impl PtyControl for OwnedPty {
     }
 }
 
-/// An empty screen model. vt100 takes (rows, cols).
-fn new_model(cols: u16, rows: u16) -> vt100::Parser {
-    vt100::Parser::new(cells(rows), cells(cols), SCROLLBACK_LINES)
+/// A pane's screen model, keeping the title its program gave itself.
+type Model = vt100::Parser<PaneTitle>;
+
+/// The title a program set with OSC 0 or 2, as tmux keeps `pane_title`.
+#[derive(Default)]
+struct PaneTitle {
+    title: String,
+    /// Set when the title changed, until the UI is told.
+    changed: bool,
+}
+
+impl vt100::Callbacks for PaneTitle {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        let title = String::from_utf8_lossy(title);
+        if self.title != title {
+            self.title = title.into_owned();
+            self.changed = true;
+        }
+    }
+}
+
+/// An empty screen model with `title`. vt100 takes (rows, cols).
+fn new_model(cols: u16, rows: u16, title: String) -> Model {
+    let title = PaneTitle {
+        title,
+        changed: false,
+    };
+    vt100::Parser::new_with_callbacks(cells(rows), cells(cols), SCROLLBACK_LINES, title)
 }
 
 struct Pty {
-    parser: Mutex<vt100::Parser>,
+    parser: Mutex<Model>,
     writer: Mutex<Box<dyn std::io::Write + Send>>,
     control: Mutex<Box<dyn PtyControl>>,
     size: Mutex<(u16, u16)>,
@@ -162,7 +187,7 @@ impl Pty {
     /// comes back, so the pump keeps reading and the screen fills again as
     /// the program draws. Keep `f` small: on a panic everything it did is
     /// lost.
-    fn with_parser<R>(&self, f: impl FnOnce(&mut vt100::Parser) -> R) -> Option<R> {
+    fn with_parser<R>(&self, f: impl FnOnce(&mut Model) -> R) -> Option<R> {
         // The size first, its lock dropped before the model's is taken: no
         // path holds both, so the two mutexes can never be taken inverted.
         let (cols, rows) = *self.size.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,7 +195,8 @@ impl Pty {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut parser))) {
             Ok(r) => Some(r),
             Err(panic) => {
-                *parser = new_model(cols, rows);
+                let title = std::mem::take(&mut parser.callbacks_mut().title);
+                *parser = new_model(cols, rows, title);
                 parser.process(MODEL_RESET_NOTICE.as_bytes());
                 parser.process(b"\r\n");
                 let said = panic
@@ -297,10 +323,25 @@ impl Pane {
     }
 
     /// Takes what the program wrote into the model: on the UI thread, in the
-    /// order the UI draws it.
-    fn model(&self, chunk: &[u8]) {
-        if let Backend::Pty(pty) = &self.backend {
-            pty.with_parser(|p| p.process(chunk));
+    /// order the UI draws it. True when it changed the pane's title.
+    fn model(&self, chunk: &[u8]) -> bool {
+        let Backend::Pty(pty) = &self.backend else {
+            return false;
+        };
+        pty.with_parser(|p| {
+            p.process(chunk);
+            std::mem::take(&mut p.callbacks_mut().changed)
+        })
+        .unwrap_or(false)
+    }
+
+    /// The title the program gave itself; empty when it gave none.
+    fn title(&self) -> String {
+        match &self.backend {
+            Backend::Pty(pty) => pty
+                .with_parser(|p| p.callbacks().title.clone())
+                .unwrap_or_default(),
+            Backend::Legacy(_) => String::new(),
         }
     }
 
@@ -454,6 +495,7 @@ impl Pane {
             left: place.left,
             top: place.top,
             last,
+            title: self.title(),
         }
     }
 }
@@ -1495,10 +1537,14 @@ impl server_ui::Server for UiPeers {
             .unwrap_or_default()
     }
 
-    fn modeled(&self, pane: u32, bytes: &[u8]) {
-        if let Some(pane) = UiPeers::pane(pane) {
-            pane.model(bytes);
-        }
+    fn modeled(&self, pane: u32, bytes: &[u8]) -> bool {
+        UiPeers::pane(pane).is_some_and(|pane| pane.model(bytes))
+    }
+
+    fn pane_title(&self, pane: u32) -> String {
+        UiPeers::pane(pane)
+            .map(|pane| pane.title())
+            .unwrap_or_default()
     }
 
     fn window_area(&self, client: u32, cols: u16, rows: u16) {
@@ -1810,7 +1856,7 @@ fn foreign_pane(
     let pane = Pane::new(
         seat,
         Backend::Pty(Box::new(Pty {
-            parser: Mutex::new(new_model(cols, rows)),
+            parser: Mutex::new(new_model(cols, rows, String::new())),
             writer: Mutex::new(pty.writer),
             control: Mutex::new(control),
             size: Mutex::new((cols, rows)),
@@ -1921,7 +1967,7 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
     let pane = Pane::new(
         seat,
         Backend::Pty(Box::new(Pty {
-            parser: Mutex::new(new_model(cols, rows)),
+            parser: Mutex::new(new_model(cols, rows, String::new())),
             writer: Mutex::new(writer),
             control: Mutex::new(Box::new(OwnedPty {
                 master: Some(pair.master),
@@ -2255,7 +2301,7 @@ mod tests {
     /// A `Pty` whose pty side is stubbed: these tests only use the model.
     fn pty(cols: u16, rows: u16) -> Pty {
         Pty {
-            parser: Mutex::new(new_model(cols, rows)),
+            parser: Mutex::new(new_model(cols, rows, String::new())),
             writer: Mutex::new(Box::new(Vec::<u8>::new()) as Box<dyn std::io::Write + Send>),
             control: Mutex::new(Box::new(StubControl) as Box<dyn PtyControl>),
             size: Mutex::new((cols, rows)),
