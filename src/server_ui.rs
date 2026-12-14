@@ -609,6 +609,55 @@ mod tests {
         until(shown(CLIENT, VERTICAL), "drew the border");
     }
 
+    /// An SGR mouse report (xterm's 1006): `button` as the terminal codes
+    /// it, at a 0-based cell, pressed or moved (`M`) or released (`m`).
+    fn mouse(button: u8, column: u16, row: u16, end: char) -> Vec<u8> {
+        format!("\x1b[<{button};{};{}{end}", column + 1, row + 1).into_bytes()
+    }
+
+    #[test]
+    fn dragging_the_border_moves_it_with_the_mouse() {
+        const SESSION: u32 = 8;
+        const LEFT: u32 = 109;
+        const RIGHT: u32 = 110;
+        const CLIENT: u32 = 208;
+        const LEFT_BUTTON: u8 = 0;
+        /// xterm adds 32 to the button of a motion report.
+        const LEFT_DRAGGED: u8 = LEFT_BUTTON + 32;
+        const ANY_ROW: u16 = 4;
+        const DRAG: u16 = 3;
+        let ui = attached(SESSION, &[LEFT, RIGHT], CLIENT);
+        let border = (COLS - 1) / 2; // as `attached` lays two panes out
+        ui.client_input(CLIENT, &mouse(LEFT_BUTTON, border, ANY_ROW, 'M'));
+        ui.client_input(CLIENT, &mouse(LEFT_DRAGGED, border + DRAG, ANY_ROW, 'M'));
+        ui.client_input(CLIENT, &mouse(LEFT_BUTTON, border + DRAG, ANY_ROW, 'm'));
+        let dragged = format!("drag-border {border} {ANY_ROW} {} {ANY_ROW}", border + DRAG);
+        until(
+            |asked| *asked == Asked::Command(CLIENT, dragged.clone()),
+            "asked to drag the border",
+        );
+    }
+
+    #[test]
+    fn prefix_then_ctrl_or_alt_arrow_resizes_the_pane() {
+        const SESSION: u32 = 9;
+        const PANE: u32 = 111;
+        const CLIENT: u32 = 209;
+        const CTRL_RIGHT: &[u8] = b"\x1b[1;5C";
+        const ALT_UP: &[u8] = b"\x1b[1;3A";
+        let ui = attached(SESSION, &[PANE], CLIENT);
+        ui.client_input(CLIENT, &[&[CTRL_B], CTRL_RIGHT].concat());
+        until(
+            |asked| *asked == Asked::Command(CLIENT, "resize-pane -R".to_string()),
+            "asked to resize by one",
+        );
+        ui.client_input(CLIENT, &[&[CTRL_B], ALT_UP].concat());
+        until(
+            |asked| *asked == Asked::Command(CLIENT, "resize-pane -U 5".to_string()),
+            "asked to resize by five",
+        );
+    }
+
     #[test]
     fn the_active_pane_s_title_is_on_the_status_line() {
         const SESSION: u32 = 7;

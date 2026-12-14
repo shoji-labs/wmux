@@ -574,6 +574,18 @@ impl Panes {
         }
     }
 
+    /// Moves the border beside a pane (`resize-pane`).
+    fn resize_pane(&mut self, id: u32, split: Split, change: i32) {
+        self.layout.resize_pane(id, split, change, true);
+        self.lay_out();
+    }
+
+    /// Moves the borders the mouse dragged (tmux's `resize-pane -M`).
+    fn drag_border(&mut self, from: (u16, u16), to: (u16, u16)) {
+        self.layout.drag_border(from, to);
+        self.lay_out();
+    }
+
     /// Fits the window to a terminal of this size.
     fn resize(&mut self, cols: u16, rows: u16) {
         if self.layout.size() == (cols, rows) {
@@ -687,6 +699,53 @@ enum WindowStep {
     Last,
     /// The window at this index.
     Index(u32),
+}
+
+/// tmux's `resize-pane [-t %pane] -L|-R|-U|-D [adjustment]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResizePane {
+    pane: u32,
+    direction: Direction,
+    cells: u16,
+}
+
+impl ResizePane {
+    /// tmux moves a border one cell unless told how far.
+    const ONE_CELL: u16 = 1;
+
+    /// The arguments after `resize-pane`; `current` when no `-t` names a pane.
+    fn parse(arguments: &[&str], current: u32) -> std::result::Result<ResizePane, String> {
+        let mut pane = current;
+        let mut direction = None;
+        let mut cells = Self::ONE_CELL;
+        let mut words = arguments.iter();
+        while let Some(&word) = words.next() {
+            match word {
+                "-t" => {
+                    let target = words.next().copied().unwrap_or_default();
+                    pane = target
+                        .strip_prefix('%')
+                        .and_then(|id| id.parse().ok())
+                        .ok_or_else(|| format!("can't find pane: {target}"))?;
+                }
+                "-L" => direction = Some(Direction::Left),
+                "-R" => direction = Some(Direction::Right),
+                "-U" => direction = Some(Direction::Up),
+                "-D" => direction = Some(Direction::Down),
+                amount => {
+                    cells = amount
+                        .parse()
+                        .map_err(|_| format!("adjustment {amount} is invalid"))?;
+                }
+            }
+        }
+        let direction = direction.ok_or("resize-pane needs -L, -R, -U or -D")?;
+        Ok(ResizePane {
+            pane,
+            direction,
+            cells,
+        })
+    }
 }
 
 /// A session's windows, in index order.
@@ -1044,6 +1103,39 @@ impl Session {
         true
     }
 
+    /// tmux's `resize-pane -L/-R/-U/-D`: the border beside `id` moves
+    /// `cells` that way, as far as the panes can shrink.
+    fn resize_pane(
+        &self,
+        id: u32,
+        direction: Direction,
+        cells: u16,
+    ) -> std::result::Result<(), String> {
+        let window = self
+            .pane(id)
+            .and_then(|pane| self.window(pane.window))
+            .ok_or_else(|| format!("can't find pane: %{id}"))?;
+        let cells = i32::from(cells);
+        let (split, change) = match direction {
+            Direction::Left => (Split::LeftRight, -cells),
+            Direction::Right => (Split::LeftRight, cells),
+            Direction::Up => (Split::TopBottom, -cells),
+            Direction::Down => (Split::TopBottom, cells),
+        };
+        window.panes.lock().unwrap().resize_pane(id, split, change);
+        self.show();
+        Ok(())
+    }
+
+    /// The mouse dragged from one cell of the shown window to another:
+    /// the borders it was on follow it.
+    fn drag_border(&self, from: (u16, u16), to: (u16, u16)) -> std::result::Result<(), String> {
+        let window = self.current_window().ok_or("no current window")?;
+        window.panes.lock().unwrap().drag_border(from, to);
+        self.show();
+        Ok(())
+    }
+
     /// Makes active the pane a step from `from` leads to. A step that
     /// leads nowhere is nothing, as in tmux, but for the last pane.
     fn step_pane(&self, from: u32, step: PaneStep) -> std::result::Result<(), String> {
@@ -1177,6 +1269,22 @@ impl Session {
             ["select-pane", "-D"] => step(PaneStep::Down),
             ["select-pane", "-t", ":.+"] => step(PaneStep::Next),
             ["last-pane"] => step(PaneStep::Last),
+            ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
+                .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),
+            // The UI's mouse drag, what tmux binds to `resize-pane -M`.
+            ["drag-border", cells @ ..] => {
+                match cells
+                    .iter()
+                    .map(|cell| cell.parse::<u16>())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .as_deref()
+                {
+                    Ok([from_column, from_row, to_column, to_row]) => {
+                        self.drag_border((*from_column, *from_row), (*to_column, *to_row))
+                    }
+                    _ => Err("drag-border needs two columns and rows".to_string()),
+                }
+            }
             ["select-pane", "-t", target] => match target.strip_prefix('%').map(str::parse) {
                 Some(Ok(id)) if self.select_pane(id) => Ok(()),
                 _ => Err(format!("can't find pane: {target}")),
@@ -2288,6 +2396,31 @@ pub fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_pane_takes_tmux_s_arguments() {
+        const CURRENT: u32 = 3;
+        const NAMED: u32 = 7;
+        const FIVE: u16 = 5;
+        assert_eq!(
+            ResizePane::parse(&["-L"], CURRENT),
+            Ok(ResizePane {
+                pane: CURRENT,
+                direction: Direction::Left,
+                cells: ResizePane::ONE_CELL,
+            })
+        );
+        assert_eq!(
+            ResizePane::parse(&["-t", "%7", "-D", "5"], CURRENT),
+            Ok(ResizePane {
+                pane: NAMED,
+                direction: Direction::Down,
+                cells: FIVE,
+            })
+        );
+        assert!(ResizePane::parse(&["5"], CURRENT).is_err(), "no direction");
+        assert!(ResizePane::parse(&["-R", "far"], CURRENT).is_err());
+    }
 
     struct StubControl;
 

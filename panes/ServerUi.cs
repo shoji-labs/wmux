@@ -86,6 +86,9 @@ internal static class ServerUi
     /// <summary>tmux's <c>#{=21:pane_title}</c>: the title is cut at 21 cells, with no ellipsis.</summary>
     private const int StatusTitleCells = 21;
 
+    /// <summary>tmux binds prefix + Alt-arrow to <c>resize-pane -L/-R/-U/-D 5</c>.</summary>
+    private const int AltResizeCells = 5;
+
     /// <summary>tmux's default status-right clock, <c>%H:%M %d-%b-%y</c>.</summary>
     private const string StatusClock = "HH:mm dd-MMM-yy";
 
@@ -314,7 +317,9 @@ internal static class ServerUi
     {
         try
         {
-            var view = await App.AttachAsync(terminal, terminal, size, new ApplicationOptions { Name = "wmux", MinimumSize = new TerminalSize(1, 1) });
+            // Drag tracking: a border follows the mouse while the button is held.
+            var options = new ApplicationOptions { Name = "wmux", MinimumSize = new TerminalSize(1, 1), Mouse = MouseTracking.Drag };
+            var view = await App.AttachAsync(terminal, terminal, size, options);
             await App.Ui.InvokeAsync(() =>
             {
                 if (!Clients.TryGetValue(client, out var known))
@@ -386,6 +391,7 @@ internal static class ServerUi
             View = view;
             view.InputHandler = OnInput;
             _borders = view.Screen.Add(new PaneBorders());
+            _borders.Dragged += OnBorderDragged;
             _status = view.Screen.Add(new TaskBar { Position = TaskBarPosition.BottomLeft, BarStyle = StatusStyle });
             _status.Activated += OnWindowClicked;
             ShowStatus(shown);
@@ -524,6 +530,9 @@ internal static class ServerUi
             }
         }
 
+        private void OnBorderDragged(object? sender, BorderDrag drag) =>
+            RunCommand($"drag-border {drag.From.Column} {drag.From.Row} {drag.To.Column} {drag.To.Row}");
+
         private void OnWindowClicked(object? sender, TaskBarEntryEventArgs e)
         {
             var index = e.Entry.Title.Split(':', 2)[0];
@@ -582,10 +591,7 @@ internal static class ServerUi
 
         private static string? CommandFor(KeyInput key) => key.Key switch
         {
-            KeyCode.Left => "select-pane -L",
-            KeyCode.Right => "select-pane -R",
-            KeyCode.Up => "select-pane -U",
-            KeyCode.Down => "select-pane -D",
+            KeyCode.Left or KeyCode.Right or KeyCode.Up or KeyCode.Down => ArrowCommand(key),
             KeyCode.Character => key.Character switch
             {
                 'c' => "new-window",
@@ -601,6 +607,25 @@ internal static class ServerUi
             },
             _ => null,
         };
+
+        // tmux's arrows after the prefix: alone they select the pane that
+        // way, with Ctrl they move its border one cell, with Alt five.
+        private static string ArrowCommand(KeyInput key)
+        {
+            var way = key.Key switch
+            {
+                KeyCode.Left => "-L",
+                KeyCode.Right => "-R",
+                KeyCode.Up => "-U",
+                _ => "-D",
+            };
+            if ((key.Modifiers & KeyModifiers.Alt) != 0)
+            {
+                return $"resize-pane {way} {AltResizeCells}";
+            }
+
+            return (key.Modifiers & KeyModifiers.Control) != 0 ? $"resize-pane {way}" : $"select-pane {way}";
+        }
 
         private static void Post(Action action) => App.Ui.Post(action);
 
@@ -686,14 +711,51 @@ internal static class ServerUi
         public unsafe ReadOnlyMemory<byte> Screen() => Fetch(_server.PaneScreen, pane, FirstGuess);
     }
 
+    // A dragged border moved from one cell to another, in window cells.
+    private sealed record BorderDrag(CellPosition From, CellPosition To);
+
     // The lines between the panes of a window, as tmux draws them: the
     // cells no pane covers, joined into box-drawing lines, green around the
     // active pane.
     private sealed class PaneBorders : Element
     {
+        // Where the pointer was at the press or the last move of a drag.
+        private CellPosition? _dragAt;
+
+        public PaneBorders() => Mouse += OnMouse;
+
+        // The left button is held on a border and the pointer moved: tmux's
+        // MouseDrag1Border, bound to resize-pane -M.
+        public event EventHandler<BorderDrag>? Dragged;
+
         public PanePlace[] Places { get; set; } = [];
 
         public uint Active { get; set; }
+
+        private void OnMouse(object? sender, MouseEventArgs e)
+        {
+            var at = new CellPosition(Math.Max(0, e.Row), Math.Max(0, e.Column));
+            switch (e.Action)
+            {
+                case MouseAction.Press when e.Button == MouseButton.Left && !Places.Any(place => Covers(place, at.Row, at.Column)):
+                    _dragAt = at;
+                    e.Handled = true;
+                    break;
+                case MouseAction.Move when _dragAt is { } from:
+                    if (from != at)
+                    {
+                        _dragAt = at;
+                        Dragged?.Invoke(this, new BorderDrag(from, at));
+                    }
+
+                    e.Handled = true;
+                    break;
+                case MouseAction.Release when _dragAt is not null:
+                    _dragAt = null;
+                    e.Handled = true;
+                    break;
+            }
+        }
 
         public override void Render(Canvas canvas)
         {
