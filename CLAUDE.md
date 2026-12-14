@@ -377,22 +377,22 @@ the behaviour the tool exists for.
 1. `git checkout -b <type>/<slug>`
 2. Commit, then `gh pr create --base main --title "<type>: <description>"`
 3. Squash-merge; GitHub uses the PR title as the commit subject.
-4. Release-please opens a release PR and enables GitHub auto-merge on it, so
-   it squash-merges itself once CI passes; that merge tags and publishes.
+4. Release-please opens a release PR and keeps it up to date as changes
+   merge. Merging it tags and publishes.
 
-### Release PR auto-merge
+### The release PR is merged by hand
 
-The `automerge` job in `release.yml` runs `gh pr merge --auto --squash` on the
-release PR. Three things must all be true or it silently does not happen:
+**Never merge the release PR automatically, and never enable auto-merge on
+it** (decided 2026-12-13). Each release opens a winget pull request that
+closes the one before it, and winget takes hours to validate one: with a
+release per merged change, none stayed open long enough to be validated.
+The maintainer merges the release PR when a batch of changes is worth a
+winget update; ask before merging it.
 
-- **`RELEASE_PLEASE_TOKEN` secret** — a PAT (fine-grained: Contents and Pull
-  requests read/write on this repo; or classic `public_repo`). Events made with
-  `GITHUB_TOKEN` never trigger workflows, so without a PAT CI never runs on the
-  release PR and the merge never triggers the tag/publish run. Without the
-  secret the job warns and the PR must be merged by hand.
-- **"Allow auto-merge"** enabled in the repository settings.
-- **Branch protection on `main` requiring the `Build and test` check.** Auto-merge
-  waits only for *required* checks; with none it merges immediately.
+`release.yml` needs the **`RELEASE_PLEASE_TOKEN` secret**, a PAT (fine-grained:
+Contents and Pull requests read/write on this repo; or classic `public_repo`).
+Events made with `GITHUB_TOKEN` never trigger workflows, so without a PAT CI
+never runs on the release PR and merging it never triggers the tag/publish run.
 
 PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/):
 
