@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/shoji-labs/wmux/compare/v0.14.0...v0.15.0) (2026-12-14)
+
+
+### Features
+
+* the server's UI as one ShojiTty application in wmux-panes.dll ([#61](https://github.com/shoji-labs/wmux/issues/61)) ([2531bac](https://github.com/shoji-labs/wmux/commit/2531bac7697c6a6953c24eacdbc898429c2d657a))
+
 ## [0.14.0](https://github.com/shoji-labs/wmux/compare/v0.13.4...v0.14.0) (2026-12-13)
 
 
