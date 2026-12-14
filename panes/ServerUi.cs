@@ -28,14 +28,17 @@ internal unsafe struct UiCallbacks
     /// <summary>A pane's screen as escape sequences: (pane, destination, capacity) → its length, which may exceed the capacity.</summary>
     public delegate* unmanaged<uint, byte*, int, int> PaneScreen;
 
-    /// <summary>What a pane's program wrote, for the server's copy of its screen, in the order the panes draw it: (pane, bytes, length).</summary>
-    public delegate* unmanaged<uint, byte*, int, void> Modeled;
+    /// <summary>What a pane's program wrote, for the server's copy of its screen, in the order the panes draw it: (pane, bytes, length) → 1 when it changed the pane's title.</summary>
+    public delegate* unmanaged<uint, byte*, int, int> Modeled;
 
     /// <summary>The room a client's terminal has for its session's windows: (client, columns, rows).</summary>
     public delegate* unmanaged<uint, int, int, void> WindowArea;
 
     /// <summary>A tmux command for a client's session, as UTF-8 words: (client, bytes, length).</summary>
     public delegate* unmanaged<uint, byte*, int, void> Command;
+
+    /// <summary>The title a pane's program gave itself, UTF-8: (pane, destination, capacity) → its length, which may exceed the capacity.</summary>
+    public delegate* unmanaged<uint, byte*, int, int> PaneTitle;
 }
 #pragma warning restore CS0649
 
@@ -80,7 +83,21 @@ internal static class ServerUi
     /// <summary>The border of the active pane, in tmux's green.</summary>
     private static readonly Style ActiveBorderStyle = new() { Foreground = Color.Green };
 
+    /// <summary>tmux's <c>#{=21:pane_title}</c>: the title is cut at 21 cells, with no ellipsis.</summary>
+    private const int StatusTitleCells = 21;
+
+    /// <summary>tmux's default status-right clock, <c>%H:%M %d-%b-%y</c>.</summary>
+    private const string StatusClock = "HH:mm dd-MMM-yy";
+
+    /// <summary>tmux starts a pane's title as the host's name.</summary>
+    private static readonly string UntitledPane = Environment.GetEnvironmentVariable("COMPUTERNAME") ?? string.Empty;
+
+    /// <summary>The clock on the status line shows minutes.</summary>
+    private static readonly TimeSpan ClockTick = TimeSpan.FromMinutes(1);
+
     private static readonly Dictionary<uint, RelayedProgram> Programs = [];
+    private static readonly Dictionary<uint, string> Titles = [];
+    private static Timer? _clock;
     private static readonly Dictionary<uint, SessionShown> Sessions = [];
     private static readonly Dictionary<uint, Client> Clients = [];
     private static HeadlessApplication? _app;
@@ -100,6 +117,23 @@ internal static class ServerUi
         _prefixByte = prefix;
         _prefix = new KeyInput(KeyCode.Character, KeyOf(prefix), KeyModifiers.Control);
         _app = new HeadlessApplication("wmux UI");
+        _clock = new Timer(OnClockTick, null, UntilNextMinute(), ClockTick);
+    }
+
+    private static TimeSpan UntilNextMinute()
+    {
+        var now = DateTime.Now;
+        return ClockTick - TimeSpan.FromTicks(now.TimeOfDay.Ticks % ClockTick.Ticks);
+    }
+
+    private static void OnClockTick(object? state) => App.Ui.Post(ShowEveryClock);
+
+    private static void ShowEveryClock()
+    {
+        foreach (var client in Clients.Values)
+        {
+            client.ShowRight();
+        }
     }
 
     /// <summary>The key typed with Ctrl to give a control byte: ^A is a, ^\ is \.</summary>
@@ -125,7 +159,11 @@ internal static class ServerUi
         var chunk = output.ToArray();
         App.Ui.Post(() =>
         {
-            Call(_server.Modeled, pane, chunk);
+            if (Model(pane, chunk))
+            {
+                TitleChanged(pane);
+            }
+
             if (Programs.TryGetValue(pane, out var program))
             {
                 program.Output(chunk);
@@ -134,7 +172,54 @@ internal static class ServerUi
     }
 
     /// <summary>A pane is gone.</summary>
-    public static void PaneEnded(uint pane) => App.Ui.Post(() => Programs.Remove(pane));
+    public static void PaneEnded(uint pane) => App.Ui.Post(() =>
+    {
+        Programs.Remove(pane);
+        Titles.Remove(pane);
+    });
+
+    // The server's copy of the screen takes the chunk; true when the title changed.
+    private static unsafe bool Model(uint pane, byte[] chunk)
+    {
+        fixed (byte* start = chunk)
+        {
+            return _server.Modeled(pane, start, chunk.Length) != 0;
+        }
+    }
+
+    private static unsafe void TitleChanged(uint pane)
+    {
+        Titles[pane] = Encoding.UTF8.GetString(Fetch(_server.PaneTitle, pane).Span);
+        foreach (var client in Clients.Values.Where(client => client.Shows(pane)))
+        {
+            client.ShowRight();
+        }
+    }
+
+    /// <summary>The title tmux shows for <paramref name="pane"/>.</summary>
+    private static string TitleOf(uint pane) =>
+        Titles.TryGetValue(pane, out var title) && title.Length > 0 ? title : UntitledPane;
+
+    // A buffer the server fills: asked again with room enough when it did not fit.
+    private static unsafe ReadOnlyMemory<byte> Fetch(delegate* unmanaged<uint, byte*, int, int> callback, uint id, int firstGuess = 256)
+    {
+        var buffer = new byte[firstGuess];
+        while (true)
+        {
+            int length;
+            fixed (byte* start = buffer)
+            {
+                length = callback(id, start, buffer.Length);
+            }
+
+            if (length <= buffer.Length)
+            {
+                return buffer.AsMemory(0, Math.Max(0, length));
+            }
+
+            buffer = new byte[length];
+        }
+    }
 
     /// <summary>A session's name and its windows as its status line lists them.</summary>
     public static void SessionNamed(uint session, string name, IReadOnlyList<string> windows) => App.Ui.Post(() =>
@@ -345,6 +430,22 @@ internal static class ServerUi
                 status.Entries.Add(new TaskBarEntry(window));
             }
 
+            ShowRight();
+        }
+
+        public bool Shows(uint pane) => pane == _active;
+
+        // tmux's default status-right: "#{=21:pane_title}" %H:%M %d-%b-%y.
+        public void ShowRight()
+        {
+            if (_status is not { } status)
+            {
+                return;
+            }
+
+            var title = TextCells.Truncate(TitleOf(_active), StatusTitleCells, ellipsis: string.Empty);
+            var clock = DateTime.Now.ToString(StatusClock, System.Globalization.CultureInfo.InvariantCulture);
+            status.Right = $"\"{title}\" {clock}";
             View?.Invalidate();
         }
 
@@ -380,6 +481,7 @@ internal static class ServerUi
             }
 
             _active = shown.Active;
+            ShowRight();
             _borders.Bounds = new Rect(0, 0, Math.Max(0, view.Size.Height - StatusRows), view.Size.Width);
             _borders.Places = shown.Places;
             _borders.Active = shown.Active;
@@ -408,6 +510,7 @@ internal static class ServerUi
             if (clicked.Value.Pane is not null && clicked.Key != _active)
             {
                 _active = clicked.Key;
+                ShowRight();
                 RunCommand($"select-pane -t %{clicked.Key}");
             }
         }
@@ -571,25 +674,7 @@ internal static class ServerUi
 
         public unsafe void Resize(int columns, int rows) => _server.ResizePane(pane, columns, rows);
 
-        public unsafe ReadOnlyMemory<byte> Screen()
-        {
-            var buffer = new byte[FirstGuess];
-            while (true)
-            {
-                int length;
-                fixed (byte* start = buffer)
-                {
-                    length = _server.PaneScreen(pane, start, buffer.Length);
-                }
-
-                if (length <= buffer.Length)
-                {
-                    return buffer.AsMemory(0, Math.Max(0, length));
-                }
-
-                buffer = new byte[length];
-            }
-        }
+        public unsafe ReadOnlyMemory<byte> Screen() => Fetch(_server.PaneScreen, pane, FirstGuess);
     }
 
     // The lines between the panes of a window, as tmux draws them: the

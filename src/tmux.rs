@@ -82,7 +82,15 @@ pub fn variables(place: &Place) -> Variables {
         ),
         ("pane_current_command", window_name(&pane.command)),
         ("pane_start_command", pane.command.clone()),
-        ("pane_title", host.clone()),
+        // tmux starts a pane's title as the host's name.
+        (
+            "pane_title",
+            if pane.title.is_empty() {
+                host.clone()
+            } else {
+                pane.title.clone()
+            },
+        ),
         ("history_limit", FULL_HISTORY_ROWS.to_string()),
         ("host", host),
         ("host_short", host_short),

@@ -92,8 +92,11 @@ pub trait Server: Send + Sync + 'static {
     /// A pane's screen, as the escape sequences that draw it from a blank one.
     fn pane_screen(&self, pane: u32) -> Vec<u8>;
     /// What a pane's program wrote, for the copy of its screen: given in
-    /// the order the UI draws it, so the copy holds what is drawn.
-    fn modeled(&self, pane: u32, bytes: &[u8]);
+    /// the order the UI draws it, so the copy holds what is drawn. True when
+    /// it changed the pane's title.
+    fn modeled(&self, pane: u32, bytes: &[u8]) -> bool;
+    /// The title a pane's program gave itself (tmux's `pane_title`).
+    fn pane_title(&self, pane: u32) -> String;
     /// The room a client's terminal has for its session's windows.
     fn window_area(&self, client: u32, cols: u16, rows: u16);
     /// A tmux command for the client's session, a key binding's.
@@ -109,9 +112,10 @@ struct Callbacks {
     to_pane: extern "C" fn(u32, *const u8, i32),
     resize_pane: extern "C" fn(u32, i32, i32),
     pane_screen: extern "C" fn(u32, *mut u8, i32) -> i32,
-    modeled: extern "C" fn(u32, *const u8, i32),
+    modeled: extern "C" fn(u32, *const u8, i32) -> i32,
     window_area: extern "C" fn(u32, i32, i32),
     command: extern "C" fn(u32, *const u8, i32),
+    pane_title: extern "C" fn(u32, *mut u8, i32) -> i32,
 }
 
 /// Where a pane is in its window (`PanePlace` in `panes/ServerUi.cs`).
@@ -212,6 +216,7 @@ impl Ui {
             modeled,
             window_area,
             command,
+            pane_title,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
@@ -336,17 +341,28 @@ extern "C" fn resize_pane(pane: u32, cols: i32, rows: i32) {
 /// Copies as much of the screen as fits and returns its whole length; the
 /// library asks again with room for it when it did not fit.
 extern "C" fn pane_screen(pane: u32, destination: *mut u8, capacity: i32) -> i32 {
-    let screen = server().pane_screen(pane);
-    let fits = screen.len().min(usize::try_from(capacity).unwrap_or(0));
-    if fits > 0 && !destination.is_null() {
-        // SAFETY: the library's buffer holds `capacity` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(screen.as_ptr(), destination, fits) };
-    }
-    len(&screen)
+    copy_out(&server().pane_screen(pane), destination, capacity)
 }
 
-extern "C" fn modeled(pane: u32, start: *const u8, length: i32) {
-    server().modeled(pane, bytes(start, length));
+/// The title as UTF-8, in the same way as [`pane_screen`].
+extern "C" fn pane_title(pane: u32, destination: *mut u8, capacity: i32) -> i32 {
+    copy_out(server().pane_title(pane).as_bytes(), destination, capacity)
+}
+
+/// Copies as much of `source` as fits in the library's buffer; returns its
+/// whole length.
+fn copy_out(source: &[u8], destination: *mut u8, capacity: i32) -> i32 {
+    let fits = source.len().min(usize::try_from(capacity).unwrap_or(0));
+    if fits > 0 && !destination.is_null() {
+        // SAFETY: the library's buffer holds `capacity` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), destination, fits) };
+    }
+    len(source)
+}
+
+/// 1 when the output changed the pane's title, else 0.
+extern "C" fn modeled(pane: u32, start: *const u8, length: i32) -> i32 {
+    i32::from(server().modeled(pane, bytes(start, length)))
 }
 
 extern "C" fn window_area(client: u32, cols: i32, rows: i32) {
@@ -396,8 +412,12 @@ mod tests {
         fn pane_screen(&self, _pane: u32) -> Vec<u8> {
             REMEMBERED.as_bytes().to_vec()
         }
-        fn modeled(&self, pane: u32, bytes: &[u8]) {
+        fn modeled(&self, pane: u32, bytes: &[u8]) -> bool {
             record(Asked::Modeled(pane, bytes.to_vec()));
+            bytes == TITLE_SET.as_bytes()
+        }
+        fn pane_title(&self, _pane: u32) -> String {
+            TITLE.to_string()
         }
         fn window_area(&self, client: u32, cols: u16, rows: u16) {
             record(Asked::WindowArea(client, cols, rows));
@@ -410,6 +430,11 @@ mod tests {
     /// What the server remembers of every pane's screen.
     const REMEMBERED: &str = "\x1b[H\x1b[Jremembered";
     const SESSION_NAME: &str = "work";
+    /// A pane title no host name or clock digit is likely to share a cell
+    /// with, so the redrawn status line carries it whole.
+    const TITLE: &str = "ZQXJK";
+    /// What a program writes to set it (OSC 2).
+    const TITLE_SET: &str = "\x1b]2;ZQXJK\x07";
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
     /// The row tmux's status line takes.
@@ -555,5 +580,18 @@ mod tests {
         const VERTICAL: &str = "│";
         attached(SESSION, &[LEFT, RIGHT], CLIENT);
         until(shown(CLIENT, VERTICAL), "drew the border");
+    }
+
+    #[test]
+    fn the_active_pane_s_title_is_on_the_status_line() {
+        const SESSION: u32 = 7;
+        const PANE: u32 = 108;
+        const CLIENT: u32 = 207;
+        let ui = attached(SESSION, &[PANE], CLIENT);
+        ui.pane_output(PANE, TITLE_SET.as_bytes());
+        until(
+            shown(CLIENT, &format!("\"{TITLE}\"")),
+            "showed the title",
+        );
     }
 }
