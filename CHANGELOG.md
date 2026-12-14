@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/shoji-labs/wmux/compare/v0.18.2...v0.19.0) (2026-12-14)
+
+
+### Features
+
+* wmux -V names the commit, machine and profile of an unpublished build ([#75](https://github.com/shoji-labs/wmux/issues/75)) ([16c434c](https://github.com/shoji-labs/wmux/commit/16c434c3cb4ea43f48132375f67cce87c7d3aeb2))
+
 ## [0.18.2](https://github.com/shoji-labs/wmux/compare/v0.18.1...v0.18.2) (2026-12-14)
 
 
