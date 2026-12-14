@@ -41,6 +41,19 @@ pub fn ensure_server() -> Result<()> {
     )
 }
 
+/// The names wmux's executable ships under: its own, and tmux's, for the
+/// programs and the hands that call tmux.
+const EXECUTABLE_NAMES: [&str; 2] = ["wmux", "tmux"];
+
+/// Whether the program at `path` is wmux, under either of its names.
+pub fn is_wmux(path: &std::path::Path) -> bool {
+    path.file_stem().is_some_and(|stem| {
+        EXECUTABLE_NAMES
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name))
+    })
+}
+
 /// Launches `wmux` with these arguments as a console-less background process.
 pub fn spawn_detached(arguments: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
@@ -49,10 +62,7 @@ pub fn spawn_detached(arguments: &[String]) -> Result<()> {
     let exe = std::env::current_exe().context("could not locate the wmux executable")?;
     // The program started is the one running. A test binary that came here
     // would start itself with these arguments, and that copy another.
-    let is_wmux = exe
-        .file_stem()
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("wmux"));
-    if !is_wmux {
+    if !is_wmux(&exe) {
         bail!(
             "{} is not wmux, so it cannot be started as wmux's server",
             exe.display()

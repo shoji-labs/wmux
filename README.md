@@ -128,10 +128,10 @@ command returns once the session has consumed the keys.
 ### tmux command names
 
 Programs written for tmux call it by its command names. wmux answers to the
-ones it has an equivalent of, so an alias is all such a program needs:
+ones it has an equivalent of, and ships as `tmux.exe` beside `wmux.exe`, so
+such a program needs nothing more:
 
 ```powershell
-Set-Alias tmux wmux
 tmux new-session -d -s build 'pwsh -NoLogo'
 tmux send-keys -t build 'cargo build' Enter
 tmux capture-pane -p -t build
