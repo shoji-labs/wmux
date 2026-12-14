@@ -777,11 +777,11 @@ mod tests {
 
     #[test]
     fn a_pane_divided_again_joins_its_border_to_the_one_beside_it() {
-        const SESSION: u32 = 12;
-        const LEFT: u32 = 114;
-        const ABOVE: u32 = 115;
-        const BELOW: u32 = 116;
-        const CLIENT: u32 = 212;
+        const SESSION: u32 = 13;
+        const LEFT: u32 = 115;
+        const ABOVE: u32 = 116;
+        const BELOW: u32 = 117;
+        const CLIENT: u32 = 213;
         /// Where the line between the panes at the right meets the line at their left.
         const JOINED: &str = "├";
         let ui = attached(SESSION, &[LEFT, ABOVE], CLIENT);
