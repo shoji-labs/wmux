@@ -463,6 +463,33 @@ mod tests {
         move |asked| matches!(asked, Asked::ToClient(c, bytes) if *c == client && String::from_utf8_lossy(bytes).contains(text))
     }
 
+    /// The client's terminal as it looks after all it was sent: a frame
+    /// carries only the cells that changed.
+    fn screen_of(client: u32) -> String {
+        let nonzero = |n| std::num::NonZeroU16::new(n).expect("a terminal has rows and columns");
+        let mut terminal = vt100::Parser::new(nonzero(ROWS), nonzero(COLS), 0);
+        for asked in ASKED.lock().unwrap().iter() {
+            if let Asked::ToClient(c, bytes) = asked {
+                if *c == client {
+                    terminal.process(bytes);
+                }
+            }
+        }
+        terminal.screen().contents()
+    }
+
+    /// Waits until the client's terminal shows `text`.
+    fn until_on_screen(client: u32, text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
+            if screen_of(client).contains(text) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("never showed {text:?}:\n{}", screen_of(client));
+    }
+
     /// Each test its own session, panes and client, since they share one UI:
     /// `panes` side by side, the first active, then a client attached.
     fn attached(session: u32, panes: &[u32], client: u32) -> &'static Ui {
@@ -589,6 +616,6 @@ mod tests {
         const CLIENT: u32 = 207;
         let ui = attached(SESSION, &[PANE], CLIENT);
         ui.pane_output(PANE, TITLE_SET.as_bytes());
-        until(shown(CLIENT, &format!("\"{TITLE}\"")), "showed the title");
+        until_on_screen(CLIENT, &format!("\"{TITLE}\""));
     }
 }
