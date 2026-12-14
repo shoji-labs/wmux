@@ -833,6 +833,29 @@ mod tests {
     }
 
     #[test]
+    fn the_right_button_pastes_the_clipboard_the_client_answers_with() {
+        const SESSION: u32 = 12;
+        const PANE: u32 = 114;
+        const CLIENT: u32 = 212;
+        const RIGHT_BUTTON: u8 = 2;
+        const INSIDE_THE_PANE: (u16, u16) = (10, 5);
+        const COPIED: &str = "foo";
+        /// `COPIED` as OSC 52 carries it: base64.
+        const COPIED_ENCODED: &str = "Zm9v";
+        let ui = attached(SESSION, &[PANE], CLIENT);
+        let (column, row) = INSIDE_THE_PANE;
+        ui.client_input(CLIENT, &mouse(RIGHT_BUTTON, column, row, 'M'));
+        ui.client_input(CLIENT, &mouse(RIGHT_BUTTON, column, row, 'm'));
+        let request = String::from_utf8_lossy(crate::clipboard::REQUEST).into_owned();
+        until(shown(CLIENT, &request), "asked for the clipboard");
+        ui.client_input(CLIENT, format!("\x1b]52;c;{COPIED_ENCODED}\x07").as_bytes());
+        until(
+            |asked| matches!(asked, Asked::ToPane(p, bytes) if *p == PANE && bytes == COPIED.as_bytes()),
+            "pasted the clipboard",
+        );
+    }
+
+    #[test]
     fn a_selection_takes_lines_from_its_earlier_end_to_its_later_one() {
         const ROWS: u16 = 10;
         const COLS: u16 = 40;

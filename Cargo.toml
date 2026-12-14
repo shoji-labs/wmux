@@ -45,6 +45,9 @@ features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    # The attached client reads the clipboard for a right-click paste.
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",

@@ -14,6 +14,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::clipboard;
 use crate::console;
 use crate::console::{console_size, RawMode};
 use crate::pipe::PipeConn;
@@ -121,8 +122,14 @@ fn pump_output(conn: &Arc<PipeConn>) -> Result<Outcome> {
     loop {
         match ServerMsg::read_from(&mut &**conn) {
             Ok(ServerMsg::Repaint(bytes)) | Ok(ServerMsg::Output(bytes)) => {
-                stdout.write_all(&bytes)?;
+                // The UI asked what the clipboard holds: answered here, as
+                // the terminal would, since Windows Terminal does not.
+                let asked = clipboard::without_request(&bytes);
+                stdout.write_all(asked.as_deref().unwrap_or(&bytes))?;
                 stdout.flush()?;
+                if asked.is_some() {
+                    ClientMsg::Input(clipboard::answer()).write_to(&mut &**conn)?;
+                }
             }
             Ok(ServerMsg::Exited(code)) => return Ok(Outcome::Exited(code)),
             // The prefix and d, or `wmux detach` from outside.
