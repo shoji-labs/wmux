@@ -525,11 +525,11 @@ internal static class ServerUi
             Size(shown.Cells);
             _active = shown.Active;
             UpdateRight();
-            _borders.Panes = shown.Cells.Where(cell => cell.IsPane).ToArray();
-            _borders.Active = shown.Active;
-            if (_panes.TryGetValue(shown.Active, out var active))
+            var active = _panes.GetValueOrDefault(shown.Active).Pane;
+            _borders.Active = active;
+            if (active is not null)
             {
-                view.Screen.Focus.Focus(active.Pane);
+                view.Screen.Focus.Focus(active);
             }
 
             view.Screen.UpdateLayout();
@@ -885,80 +885,27 @@ internal static class ServerUi
     }
 
     // The borders between the panes of a window as tmux draws them: lines,
-    // green beside the active pane.
-    private sealed class ActivePaneBorders : SplitBorderTemplate
+    // green beside the active pane (ShojiTty finds the cells beside it). In a
+    // window of exactly two panes, each lights only its half of the line
+    // between them (tmux's screen_redraw_pane_border).
+    private sealed class ActivePaneBorders : ActiveBorderTemplate
     {
-        // The window's panes where the server put them, in the cells of the window.
-        public LayoutCell[] Panes { get; set; } = [];
+        public ActivePaneBorders() => ActiveStyle = ActiveBorderStyle;
 
-        public uint Active { get; set; }
-
-        // Each cell of the border is a rule of its own, so that the part
-        // beside the active pane alone is green and all of it joins.
-        public override void Render(Canvas canvas, SplitContainer container, SplitBorder border)
+        protected override bool Lights(SplitContainer container, SplitBorder border, int along, Element active)
         {
-            var window = container.ScreenBounds;
-            var sideBySide = border.Orientation == SplitOrientation.Columns;
-            var length = sideBySide ? canvas.Height : canvas.Width;
-            for (var along = 0; along < length; along++)
+            if (!IsTwoPanes(container))
             {
-                var (row, column) = sideBySide ? (along, border.Position) : (border.Position, along);
-                var style = BesideActive(window.Row + row, window.Column + column) ? ActiveBorderStyle : default;
-                if (sideBySide)
-                {
-                    canvas.VerticalRule(row, column, OneCell, style);
-                }
-                else
-                {
-                    canvas.HorizontalRule(row, column, OneCell, style);
-                }
-            }
-        }
-
-        private const int OneCell = 1;
-
-        private bool BesideActive(int row, int column) =>
-            Panes.Any(pane => pane.PaneOrCount == Active && OnBorderOf(pane, row, column));
-
-        // Whether a border cell is the pane's (tmux's screen_redraw_pane_border):
-        // two panes each light half of the one line between them.
-        private bool OnBorderOf(LayoutCell pane, int row, int column)
-        {
-            var (endRow, endColumn) = (pane.Top + pane.Rows, pane.Left + pane.Columns);
-            var beforeLeft = pane.Left != 0 && column == pane.Left - 1;
-            var beforeTop = pane.Top != 0 && row == pane.Top - 1;
-            var halves = TwoPaneSplit();
-            var beside = halves == Halves.SideBySide
-                ? (pane.Left == 0 && column == pane.Columns && row <= pane.Rows / 2) || (beforeLeft && row > pane.Rows / 2)
-                : (pane.Top == 0 || row + 1 >= pane.Top) && row <= endRow && (beforeLeft || column == endColumn);
-            var aboveOrBelow = halves == Halves.OneAbove
-                ? (pane.Top == 0 && row == pane.Rows && column <= pane.Columns / 2) || (beforeTop && column > pane.Columns / 2)
-                : (pane.Left == 0 || column + 1 >= pane.Left) && column <= endColumn && (beforeTop || row == endRow);
-            return beside || aboveOrBelow;
-        }
-
-        // How a window of exactly two panes is divided.
-        private Halves TwoPaneSplit()
-        {
-            if (Panes.Length != 2)
-            {
-                return Halves.None;
+                return base.Lights(container, border, along, active);
             }
 
-            var (first, second) = (Panes[0], Panes[1]);
-            if (first.Top == second.Top && first.Rows == second.Rows)
-            {
-                return Halves.SideBySide;
-            }
-
-            return first.Left == second.Left && first.Columns == second.Columns ? Halves.OneAbove : Halves.None;
+            var length = border.Orientation == SplitOrientation.Columns ? container.Bounds.Height : container.Bounds.Width;
+            var half = length / 2;
+            return active == border.Before ? along <= half : active == border.After && along > half;
         }
 
-        private enum Halves
-        {
-            None,
-            SideBySide,
-            OneAbove,
-        }
+        // The window's own split, holding two panes and nothing else.
+        private static bool IsTwoPanes(SplitContainer container) =>
+            container.Parent is not SplitContainer && container.Children.Count == 2 && container.Children.All(child => child is TerminalPane);
     }
 }
