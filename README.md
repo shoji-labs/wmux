@@ -413,7 +413,7 @@ Everything is registered under `HKCU`, so no administrator rights are needed.
 |---|---|
 | `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. A file's `set -g prefix` wins. |
 | `WMUX_CONFIG` | The configuration file a server reads, as `-f` names it. |
-| `WMUX_SHELL` | Program `wmux new` runs. Defaults to tmux's `SHELL` when it names a program that exists (not Git Bash's `/usr/bin/bash`), then `pwsh.exe`, then `powershell.exe`. |
+| `WMUX_SHELL` | Program `wmux new` runs. Defaults to `pwsh.exe`, then `powershell.exe`; tmux's `SHELL` is not read, since on Windows it usually names bash. |
 | `TMUX`, `TMUX_PANE`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` | Set *inside* a session, with tmux's names and formats. |
 | `WMUX_LOG` | Set to anything to log to `%LOCALAPPDATA%\wmux\wmux.log`. |
 | `WMUX_SESSION` | Set *inside* a session to its name. |

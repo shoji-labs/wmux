@@ -229,7 +229,9 @@ pub fn shell_flags(words: &[&str]) -> Result<ShellFlags, String> {
                 words.next();
             }
             "--" => {
-                flags.arguments.extend(words.by_ref().map(|w| w.to_string()));
+                flags
+                    .arguments
+                    .extend(words.by_ref().map(|w| w.to_string()));
             }
             flag if flag.starts_with('-') && flag.len() > 1 && flags.arguments.is_empty() => {
                 return Err(format!("unknown flag {flag}"));
@@ -358,7 +360,10 @@ mod tests {
                 ..Default::default()
             })
         );
-        assert_eq!(shell_flags(&["-F", "#{pane_dead}", then]).map(|f| f.format), Ok(true));
+        assert_eq!(
+            shell_flags(&["-F", "#{pane_dead}", then]).map(|f| f.format),
+            Ok(true)
+        );
         assert!(shell_flags(&["-x", then]).is_err());
     }
 

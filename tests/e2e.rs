@@ -1337,6 +1337,37 @@ fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
     assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
     ok(&["if-shell", "-F", "-t", &name, "#{==:#{session_name},nobody}", THEN, OTHERWISE]);
     assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
+
+fn a_new_session_runs_powershell_whatever_shell_names() {
+    // Git Bash and Claude Code set SHELL to bash; wmux's sessions (and `run`)
+    // are PowerShell's unless WMUX_SHELL says otherwise.
+    const POWERSHELL_PROMPT: &str = "PS ";
+    let server = TestServer::named("noshell");
+    let name = format!("noshell-{}", std::process::id());
+    let cmd = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+    let started = Command::new(wmux_exe())
+        .env("SHELL", &cmd)
+        .env_remove("WMUX_SHELL")
+        .args(["-L", &server.socket, "new-session", "-d", "-s", &name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run wmux new-session");
+    assert!(started.success(), "could not start {name}");
+    let (appeared, screen, error) = server.wmux(&[
+        "capture",
+        "-t",
+        &name,
+        "--wait-for",
+        POWERSHELL_PROMPT,
+        "--timeout",
+        "60",
+    ]);
+    assert!(
+        appeared,
+        "the session did not run PowerShell: {error}\n{screen}"
+    );
 }
 
 /// What `format` expands to for each window of a session.

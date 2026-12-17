@@ -1421,7 +1421,10 @@ impl Session {
                 };
                 // A binding's format names nothing here yet: it is taken as written.
                 let holds = match flags.format {
-                    true => crate::format::is_true(&crate::format::expand(condition, &Default::default())),
+                    true => crate::format::is_true(&crate::format::expand(
+                        condition,
+                        &Default::default(),
+                    )),
                     false => run_shell(condition)?,
                 };
                 match (holds, otherwise) {

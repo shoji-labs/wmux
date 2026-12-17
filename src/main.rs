@@ -1376,10 +1376,14 @@ fn run() -> Result<()> {
             }
             let mut shell = launch::shell_command(&command);
             if background {
-                shell.spawn().with_context(|| format!("can't run {command:?}"))?;
+                shell
+                    .spawn()
+                    .with_context(|| format!("can't run {command:?}"))?;
                 return Ok(());
             }
-            let status = shell.status().with_context(|| format!("can't run {command:?}"))?;
+            let status = shell
+                .status()
+                .with_context(|| format!("can't run {command:?}"))?;
             match status.code() {
                 Some(0) => Ok(()),
                 code => bail!("'{command}' returned {}", code.unwrap_or(-1)),
@@ -1615,14 +1619,19 @@ fn tmux_commands(target: Option<String>, commands: &str) -> Result<()> {
     let here = std::env::current_exe().context("can't find wmux itself")?;
     let words = tmux::split_command(commands);
     let place = place(target, target::Kind::Pane).ok();
-    for command in words.split(|word| word == ";").filter(|part| !part.is_empty()) {
+    for command in words
+        .split(|word| word == ";")
+        .filter(|part| !part.is_empty())
+    {
         let mut wmux = std::process::Command::new(&here);
         wmux.args(command);
         if let Some(place) = &place {
             wmux.env(session::SESSION_ENV, &place.session)
                 .env("TMUX_PANE", format!("%{}", place.pane().id));
         }
-        let status = wmux.status().with_context(|| format!("can't run {command:?}"))?;
+        let status = wmux
+            .status()
+            .with_context(|| format!("can't run {command:?}"))?;
         if !status.success() {
             bail!("{} failed", command.join(" "));
         }

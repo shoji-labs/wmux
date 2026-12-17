@@ -103,19 +103,12 @@ pub fn spawn_detached(arguments: &[String]) -> Result<()> {
 }
 
 /// Picks the shell to run when the user does not name one: `WMUX_SHELL`,
-/// then tmux's `SHELL` when it names a program that exists here (Git Bash's
-/// `/usr/bin/bash` does not, so it is passed over), then PowerShell.
+/// then PowerShell. Not tmux's `SHELL`: on Windows Git Bash and Claude Code
+/// set it to bash, and wmux's sessions (`run` among them) are PowerShell's.
 pub fn default_shell() -> String {
     if let Some(shell) = std::env::var_os("WMUX_SHELL") {
         if let Ok(s) = shell.into_string() {
             if !s.trim().is_empty() {
-                return s;
-            }
-        }
-    }
-    if let Some(shell) = std::env::var_os("SHELL") {
-        if std::path::Path::new(&shell).is_file() {
-            if let Ok(s) = shell.into_string() {
                 return s;
             }
         }
@@ -132,8 +125,15 @@ pub fn default_shell() -> String {
 /// default shell (`default_shell`), the way that shell takes one: `-Command`
 /// for PowerShell, `/c` for cmd, `-c` for any other (sh, bash).
 pub fn shell_command(command: &str) -> std::process::Command {
-    let shell = crate::tmux::split_command(&default_shell());
-    let (program, arguments) = shell.split_first().map_or(("pwsh.exe", &[][..]), |(p, a)| (p.as_str(), a));
+    let shell = default_shell();
+    // A path with spaces in it is one program; anything else may carry arguments.
+    let shell = match std::path::Path::new(&shell).is_file() {
+        true => vec![shell],
+        false => crate::tmux::split_command(&shell),
+    };
+    let (program, arguments) = shell
+        .split_first()
+        .map_or(("pwsh.exe", &[][..]), |(p, a)| (p.as_str(), a));
     let mut process = std::process::Command::new(program);
     process.args(arguments);
     let stem = std::path::Path::new(program)
