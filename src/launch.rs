@@ -103,19 +103,12 @@ pub fn spawn_detached(arguments: &[String]) -> Result<()> {
 }
 
 /// Picks the shell to run when the user does not name one: `WMUX_SHELL`,
-/// then tmux's `SHELL` when it names a program that exists here (Git Bash's
-/// `/usr/bin/bash` does not, so it is passed over), then PowerShell.
+/// then PowerShell. Not tmux's `SHELL`: on Windows Git Bash and Claude Code
+/// set it to bash, and wmux's sessions (`run` among them) are PowerShell's.
 pub fn default_shell() -> String {
     if let Some(shell) = std::env::var_os("WMUX_SHELL") {
         if let Ok(s) = shell.into_string() {
             if !s.trim().is_empty() {
-                return s;
-            }
-        }
-    }
-    if let Some(shell) = std::env::var_os("SHELL") {
-        if std::path::Path::new(&shell).is_file() {
-            if let Ok(s) = shell.into_string() {
                 return s;
             }
         }
