@@ -25,7 +25,7 @@ wmux uses it directly:
   wmux new ──spawns──> wmux server        (DETACHED_PROCESS: no console at all)
                             │
                             ├── ConPTY ──────> pwsh.exe
-                            ├── vt100 model    (so a later client can be repainted)
+                            ├── wmux-panes.dll (ShojiTty: each pane's screen, drawing, keys)
                             └── named pipe ──< wmux attach   (any terminal)
 ```
 
@@ -400,10 +400,11 @@ ConPTY only ever hands out a *stream*. Once bytes have gone past, there is no
 API to ask Windows what the screen currently looks like — which is exactly what
 a client attaching ten minutes later needs.
 
-So the server replays everything the pty emits into a `vt100` terminal model and
-keeps it current. On attach it serialises that model back into escape sequences
-and sends it as a single repaint. This is the same reason tmux contains a
-terminal emulator.
+So the server replays everything the pty emits into a terminal model per pane
+and keeps it current: ShojiTty's, in the server's UI (`wmux-panes.dll`), which
+also keeps each pane's history. On attach the UI draws the client's terminal
+from those models, and `capture` reads them. This is the same reason tmux
+contains a terminal emulator.
 
 ## Security
 
