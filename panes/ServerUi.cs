@@ -929,9 +929,15 @@ internal static class ServerUi
                 },
                 new(new RoutedCommand("{Arrows} Pane that way"), Applies: panes) { Set = Arrows(KeyModifiers.None, string.Empty, way => $"select-pane {way}", "Pane") },
                 Tmux(state.Zoomed ? "&Zoom off" : "&Zoom pane", "resize-pane -Z", panes),
-                new(new RoutedCommand("&[ Copy mode", "Move through the pane and its history from the keyboard, select and copy"), CopyMode),
-                new(new RoutedCommand("&] Paste", "Paste the text copied last into the pane"), PasteBuffer, Buffers.Count > 0),
-                new(new RoutedCommand("&= Choose a paste", "Pick one of the texts copied before and paste it into the pane"), ChooseBuffer, Buffers.Count > 0),
+                new(new RoutedCommand("{[ ] =} Copy and paste"))
+                {
+                    Set =
+                    [
+                        new(new RoutedCommand("&[ Copy mode", "Move through the pane and its history from the keyboard, select and copy"), CopyMode),
+                        new(new RoutedCommand("&] Paste the last copy", "Paste the text copied last into the pane"), PasteBuffer, Buffers.Count > 0),
+                        new(new RoutedCommand("&= Choose a copy to paste", "Pick one of the texts copied before and paste it into the pane"), ChooseBuffer, Buffers.Count > 0),
+                    ],
+                },
                 new(new RoutedCommand("{{ }} Swap pane"), Applies: panes)
                 {
                     Set = [Tmux("&{ With the previous pane", "swap-pane -U", panes), Tmux("&} With the next pane", "swap-pane -D", panes)],
