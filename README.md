@@ -67,20 +67,21 @@ cargo build --release
 cargo run --release --example console_io_bench -- --keys 300 --burst-lines 50000
 ```
 
-On a 120x40 terminal, release builds, three runs (2026-12-16):
+On a 120x40 terminal, release builds, three runs (2026-12-17):
 
 | | Attach | A key back on screen, median | 95th percentile | 5 MB of output |
 |---|---|---|---|---|
-| The program, no multiplexer | 10-15 ms | 5.6 ms | 6 ms | 25-27 MB/s |
-| wmux | 26-32 ms | 5.9-6.8 ms | 21 ms | 12-14 MB/s |
-| tmux in WSL, a Windows program | about 100 ms | 5.8 ms | 21 ms | 18 MB/s |
-| tmux in WSL, a Linux program | about 110 ms | 5.6 ms | 6 ms | 18-19 MB/s |
+| The program, no multiplexer | 12-14 ms | 6.2-6.5 ms | 8 ms | 19-26 MB/s |
+| wmux | 30-36 ms | 7.0-7.1 ms | 24 ms | 22-24 MB/s |
+| tmux in WSL, a Windows program | 84-90 ms | 6.6 ms | 23 ms | 17-18 MB/s |
+| tmux in WSL, a Linux program | 105-112 ms | 6.2-6.5 ms | 8 ms | 19-21 MB/s |
 
-wmux attaches three to four times faster, and a keystroke comes back as fast
-as under tmux. The slow 5% of keystrokes take 21 ms whenever the program is a
-Windows one, in tmux too: that is the pseudoconsole's, not the multiplexer's.
-A burst of output is where wmux is behind, by about a third; that is being
-worked on.
+wmux attaches about three times faster than tmux, and a burst of output gets
+through a quarter faster: like tmux, it draws what scrolls past within a
+frame from its copy of the screen, once a frame, rather than line by line. A
+keystroke comes back within half a millisecond of tmux's. The slow 5% of
+keystrokes take about 23 ms whenever the program is a Windows one, in tmux
+too: that is the pseudoconsole's, not the multiplexer's.
 
 ## Install
 
