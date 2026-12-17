@@ -82,9 +82,14 @@ key puts the numbers away. Options reach the UI as `option` lines.
 are its `CopyModeCommands`, the copy goes to the terminal's clipboard
 (OSC 52).
 
-Paste buffers (`prefix ]` `paste-buffer`, `prefix =` `choose-buffer`) are
-kept in the panes UI from ShojiTty's `RelayedProgram.Copied`, newest first,
-at most tmux's buffer-limit (50), and pasted with `RelayedProgram.Paste`.
+Paste buffers are the server's, as tmux's are (src/buffers.rs, one list
+for every session, at most tmux's buffer-limit of 50 automatic ones). A
+copy in a pane (ShojiTty's `RelayedProgram.Copied`) reaches the server
+through the UI's `Copied` callback; every change is posted back to the
+UI (`wmux_ui_buffers`) for the `prefix =` menu. `paste-buffer`, from a
+key or the command line, runs in the server and has the UI paste
+(`wmux_ui_paste`, ShojiTty's `RelayedProgram.Paste(text)`, which brackets
+it when the program asked for that).
 
 Where it is going, in order: the status line and the options a `.tmux.conf` sets
 beyond the prefix, at which point every window is drawn.

@@ -24,14 +24,15 @@ use std::sync::{Arc, Mutex, Weak};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
+use crate::buffers::{self, Buffer, Buffers};
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
 use crate::layout::{Direction, Layout, Preset, Rect, Shape, Split};
 use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{
-    Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg, SplitWindow,
-    Tree, WindowFacts,
+    Adoption, BufferRequest, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg,
+    SplitWindow, Tree, WindowFacts,
 };
 use crate::server_ui;
 use crate::session;
@@ -1386,6 +1387,17 @@ impl Session {
                     _ => Err(format!("can't find window: {target}")),
                 }
             }
+            ["paste-buffer", flags @ ..] => {
+                let (name, delete) = crate::tmux::paste_buffer_flags(flags)?;
+                match buffer_request(BufferRequest::Paste {
+                    pane: pane.id,
+                    name,
+                    delete,
+                }) {
+                    ServerMsg::Error(why) => Err(why),
+                    _ => Ok(()),
+                }
+            }
             ["swap-pane", "-U"] => self.swap_pane(pane.id, true),
             ["swap-pane", "-D"] => self.swap_pane(pane.id, false),
             ["rotate-window"] | ["rotate-window", "-U"] => self.rotate_window(pane.id, true),
@@ -1775,6 +1787,71 @@ impl server_ui::Server for UiPeers {
         let command = command.to_string();
         std::thread::spawn(move || sess.key_command(&command));
     }
+
+    fn copied(&self, _pane: u32, text: &str) {
+        let request = BufferRequest::Set {
+            name: None,
+            text: text.to_string(),
+            append: false,
+        };
+        // Off the UI thread, which the new list is posted back to.
+        std::thread::spawn(move || buffer_request(request));
+    }
+}
+
+/// tmux's paste buffers: the server's, the same from every session.
+static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers::new());
+
+/// Carries out a tmux buffer command; a change is shown to the UI, whose
+/// menu chooses among the buffers.
+fn buffer_request(request: BufferRequest) -> ServerMsg {
+    let listed = |buffer: &Buffer| (buffer.name.clone(), buffer.text.clone());
+    let changes = !matches!(request, BufferRequest::Show { .. } | BufferRequest::List);
+    let mut buffers = BUFFERS.lock().unwrap();
+    let reply = match request {
+        BufferRequest::Set { name, text, append } => buffers
+            .set(name.as_deref(), &text, append)
+            .map(|()| ServerMsg::Done),
+        BufferRequest::Show { name } => buffers
+            .get(name.as_deref())
+            .map(|buffer| ServerMsg::Buffers(vec![listed(buffer)]))
+            .ok_or_else(|| buffers::no_buffer(name.as_deref())),
+        BufferRequest::List => Ok(ServerMsg::Buffers(
+            buffers.list().iter().map(listed).collect(),
+        )),
+        BufferRequest::Delete { name } => buffers.delete(name.as_deref()).map(|()| ServerMsg::Done),
+        BufferRequest::Paste { pane, name, delete } => {
+            match buffers
+                .get(name.as_deref())
+                .map(|buffer| buffer.text.clone())
+            {
+                None => Err(buffers::no_buffer(name.as_deref())),
+                Some(text) => paste(pane, &text)
+                    .and_then(|()| match delete {
+                        true => buffers.delete(name.as_deref()),
+                        false => Ok(()),
+                    })
+                    .map(|()| ServerMsg::Done),
+            }
+        }
+    };
+    if changes {
+        if let Some(ui) = server_ui::running() {
+            ui.buffers(&buffers.list().iter().map(listed).collect::<Vec<_>>());
+        }
+    }
+    reply.unwrap_or_else(ServerMsg::Error)
+}
+
+/// Text into a pane's program as a paste: by the UI, which brackets it when
+/// the program asked for that; typed, where there is no UI.
+fn paste(pane: u32, text: &str) -> std::result::Result<(), String> {
+    let found = UiPeers::pane(pane).ok_or_else(|| format!("can't find pane: %{pane}"))?;
+    match server_ui::running() {
+        Some(ui) if ui.paste(pane, text) => Ok(()),
+        Some(_) => Err("the UI did not take the paste".into()),
+        None => found.input(text.as_bytes()).map_err(|e| format!("{e:#}")),
+    }
 }
 
 /// The server: one process that holds every session started through it, as
@@ -1910,6 +1987,7 @@ impl Hub {
                 self.exit_if_empty();
                 return;
             }
+            ClientMsg::Buffer(request) => buffer_request(request),
             _ => ServerMsg::Error("that is asked of a session, not of the server".into()),
         };
         let _ = reply.write_to(&mut &conn);
@@ -2442,6 +2520,7 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     };
                     reply.write_to(&mut &*conn)?;
                 }
+                ClientMsg::Buffer(request) => buffer_request(request).write_to(&mut &*conn)?,
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
                         .write_to(&mut &*conn)?;

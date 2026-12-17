@@ -186,6 +186,15 @@ pub fn kill_server() -> Result<()> {
     }
 }
 
+/// Asks the server to carry out a tmux buffer command; its refusal is the
+/// error.
+pub fn buffer(request: crate::protocol::BufferRequest) -> Result<ServerMsg> {
+    match ask_server(ClientMsg::Buffer(request))? {
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        reply => Ok(reply),
+    }
+}
+
 /// One request made of the server itself, and its reply.
 fn ask_server(request: ClientMsg) -> Result<ServerMsg> {
     let conn = PipeConn::connect(&session::server_pipe_path()?)

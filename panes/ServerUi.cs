@@ -34,6 +34,9 @@ internal unsafe struct UiCallbacks
 
     /// <summary>The title a pane's program gave itself changed (tmux's <c>pane_title</c>), UTF-8: (pane, bytes, length).</summary>
     public delegate* unmanaged<uint, byte*, int, void> PaneTitled;
+
+    /// <summary>A pane copied text, tmux's new paste buffer, UTF-8: (pane, bytes, length).</summary>
+    public delegate* unmanaged<uint, byte*, int, void> Copied;
 }
 #pragma warning restore CS0649
 
@@ -237,24 +240,35 @@ internal static class ServerUi
             MenuItems = () => PaneMenu(pane),
         };
         program.Changed += (_, _) => TitleChanged(pane);
-        program.Copied += (_, text) => KeepBuffer(text);
+        program.Copied += (_, text) => Copied(pane, text);
         Programs[pane] = program;
     });
 
-    // tmux's paste buffers: what any pane copied, the newest first, at most
-    // tmux's buffer-limit.
-    private const int BufferLimit = 50;
-    private static readonly List<string> Buffers = [];
+    // A pane copied text: the server keeps it as a new paste buffer.
+    private static unsafe void Copied(uint pane, string text) => Call(_server.Copied, pane, Encoding.UTF8.GetBytes(text));
 
-    private static void KeepBuffer(string text)
+    // tmux's paste buffers, as the server holds them (its buffer commands):
+    // each name and text, the newest first.
+    private static List<(string Name, string Text)> Buffers = [];
+
+    /// <summary>
+    /// The server's paste buffers changed: each name and text ended by NUL,
+    /// the newest first. The choose-buffer menu lists them.
+    /// </summary>
+    public static void BuffersChanged(string listed) => App.Ui.Post(() =>
     {
-        Buffers.Remove(text);
-        Buffers.Insert(0, text);
-        if (Buffers.Count > BufferLimit)
+        var fields = listed.Split('\0');
+        Buffers = [.. Enumerable.Range(0, fields.Length / 2).Select(i => (fields[2 * i], fields[(2 * i) + 1]))];
+    });
+
+    /// <summary>tmux's paste-buffer: text into a pane's program, bracketed when it asked for that.</summary>
+    public static void Paste(uint pane, string text) => App.Ui.Post(() =>
+    {
+        if (Programs.TryGetValue(pane, out var program))
         {
-            Buffers.RemoveAt(BufferLimit);
+            program.Paste(text);
         }
-    }
+    });
 
     /// <summary>
     /// tmux's pane menu, which a right click opens over the pane (after
@@ -1090,25 +1104,11 @@ internal static class ServerUi
             }
         }
 
-        // tmux's paste-buffer: the newest buffer, into the active pane.
-        private void PasteBuffer()
-        {
-            if (Buffers.Count > 0)
-            {
-                Paste(Buffers[0]);
-            }
-        }
+        // tmux's paste-buffer, the server's: the newest buffer, into the active pane.
+        private void PasteBuffer() => RunCommand("paste-buffer");
 
-        private void Paste(string text)
-        {
-            if (View is { } view && Programs.TryGetValue(_active, out var program))
-            {
-                program.Paste(view, text);
-            }
-        }
-
-        // tmux's choose-buffer: a menu of the buffers by the cursor, newest
-        // first; a number or a click pastes one into the active pane.
+        // tmux's choose-buffer: a menu of the server's buffers by the cursor,
+        // newest first; a number or a click pastes one into the active pane.
         private void ChooseBuffer()
         {
             const int Numbered = 10, Shown = 40;
@@ -1117,12 +1117,12 @@ internal static class ServerUi
                 return;
             }
 
-            var items = Buffers.Select((text, index) =>
+            var items = Buffers.Select((buffer, index) =>
             {
-                var line = text.ReplaceLineEndings(" ").Trim();
+                var line = buffer.Text.ReplaceLineEndings(" ").Trim();
                 line = line.Length > Shown ? line[..(Shown - 1)] + "…" : line;
                 var key = index < Numbered ? $"&{index} " : "  ";
-                return new MenuItem(key + Plain(line), () => Paste(text));
+                return new MenuItem(key + Plain(line), () => RunCommand($"paste-buffer -b {Quoted(buffer.Name)}"));
             }).ToList();
             var menu = new ContextMenu(items) { LabelsMarkKeys = true };
             menu.Closed += (_, _) => View?.Repaint();
@@ -1144,9 +1144,6 @@ internal static class ServerUi
                     return;
                 case ["copy-mode", ..]:
                     CopyMode();
-                    return;
-                case ["paste-buffer", ..]:
-                    PasteBuffer();
                     return;
                 case ["choose-buffer", ..]:
                     ChooseBuffer();

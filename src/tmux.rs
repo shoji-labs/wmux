@@ -202,6 +202,26 @@ pub fn scrollback_rows(start: &str) -> Result<u32, String> {
     Ok(u32::try_from(-line.min(0)).unwrap_or(FULL_HISTORY_ROWS))
 }
 
+/// paste-buffer's flags in a key binding: the buffer -b names, and whether
+/// -d deletes it after. -p, -r and -t (the binding's pane is the active one)
+/// are taken and left; -s takes its separator.
+pub fn paste_buffer_flags(flags: &[&str]) -> Result<(Option<String>, bool), String> {
+    let (mut name, mut delete) = (None, false);
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match *flag {
+            "-b" => name = Some(flags.next().ok_or("-b needs a buffer name")?.to_string()),
+            "-d" => delete = true,
+            "-p" | "-r" => {}
+            "-s" | "-t" => {
+                flags.next();
+            }
+            other => return Err(format!("paste-buffer: unknown flag {other}")),
+        }
+    }
+    Ok((name, delete))
+}
+
 /// What a program inside a session reads to learn it runs under tmux:
 /// `TMUX` is `socket,server pid,session id`, `TMUX_PANE` the pane id, and
 /// `TERM_PROGRAM` and `TERM_PROGRAM_VERSION` name the multiplexer, as tmux
@@ -287,6 +307,17 @@ mod tests {
             expanded("#{session_attached} #{session_many_attached} #{pane_dead_status}"),
             format!("2 1 {exit_code}")
         );
+    }
+
+    #[test]
+    fn paste_buffer_takes_its_buffer_and_whether_to_delete_it() {
+        let named = "mine";
+        assert_eq!(paste_buffer_flags(&[]), Ok((None, false)));
+        assert_eq!(
+            paste_buffer_flags(&["-p", "-b", named, "-d", "-t", "%1"]),
+            Ok((Some(named.to_string()), true))
+        );
+        assert!(paste_buffer_flags(&["-x"]).is_err());
     }
 
     #[test]
