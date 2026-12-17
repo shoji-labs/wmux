@@ -275,6 +275,72 @@ enum Command {
         target: Option<String>,
     },
 
+    /// Trade the pane's place with the pane before it (-U) or after it (-D),
+    /// in tmux's order.
+    #[command(name = "swap-pane", alias = "swapp")]
+    SwapPane {
+        /// With the pane before it.
+        #[arg(short = 'U')]
+        up: bool,
+
+        /// With the pane after it (the default).
+        #[arg(short = 'D')]
+        down: bool,
+
+        /// Pane. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+    },
+
+    /// Move every pane of a window one place, towards the first (-U, the
+    /// default) or the last (-D).
+    #[command(name = "rotate-window", alias = "rotatew")]
+    RotateWindow {
+        /// Towards the first place; the first pane goes to the last.
+        #[arg(short = 'U')]
+        up: bool,
+
+        /// Towards the last place; the last pane goes to the first.
+        #[arg(short = 'D')]
+        down: bool,
+
+        /// Window. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+    },
+
+    /// Move a pane's border (-L, -R, -U, -D, by ADJUSTMENT cells), or zoom
+    /// the pane to the whole window and back (-Z).
+    #[command(name = "resize-pane", alias = "resizep")]
+    ResizePane {
+        /// Its left border, leftwards.
+        #[arg(short = 'L')]
+        left: bool,
+
+        /// Rightwards.
+        #[arg(short = 'R')]
+        right: bool,
+
+        /// Upwards.
+        #[arg(short = 'U')]
+        up: bool,
+
+        /// Downwards.
+        #[arg(short = 'D')]
+        down: bool,
+
+        /// Zoom: the pane has the whole window, or gives it back.
+        #[arg(short = 'Z')]
+        zoom: bool,
+
+        /// Pane. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// How many cells the border moves; tmux's default is one.
+        adjustment: Option<u16>,
+    },
+
     /// List running sessions.
     #[command(aliases = ["list", "list-sessions"])]
     Ls {
@@ -764,6 +830,52 @@ fn run() -> Result<()> {
         Command::KillPane { target } => {
             let place = place(target, target::Kind::Pane)?;
             client::kill_pane(&place.session, place.pane().id)
+        }
+        Command::SwapPane {
+            up,
+            down: _,
+            target,
+        } => {
+            let place = place(target, target::Kind::Pane)?;
+            let way = if up { "-U" } else { "-D" };
+            client::pane_command(&place.session, place.pane().id, &format!("swap-pane {way}"))
+        }
+        Command::RotateWindow {
+            up: _,
+            down,
+            target,
+        } => {
+            let place = place(target, target::Kind::Window)?;
+            let way = if down { "-D" } else { "-U" };
+            client::pane_command(
+                &place.session,
+                place.pane().id,
+                &format!("rotate-window {way}"),
+            )
+        }
+        Command::ResizePane {
+            left,
+            right,
+            up,
+            down,
+            zoom,
+            target,
+            adjustment,
+        } => {
+            let place = place(target, target::Kind::Pane)?;
+            let command = if zoom {
+                "resize-pane -Z".to_string()
+            } else {
+                let way = match (left, right, up, down) {
+                    (true, ..) => "-L",
+                    (_, true, ..) => "-R",
+                    (_, _, true, _) => "-U",
+                    (.., true) => "-D",
+                    _ => anyhow::bail!("resize-pane needs -L, -R, -U, -D or -Z"),
+                };
+                format!("resize-pane {way} {}", adjustment.unwrap_or(1))
+            };
+            client::pane_command(&place.session, place.pane().id, &command)
         }
         Command::HasSession { target } => place(Some(target), target::Kind::Session).map(|_| ()),
         Command::SendKeys {

@@ -1499,6 +1499,54 @@ const PANE_AND_PLACE: &str =
 const PANE_AND_ACTIVE: &str = "#{pane_id}#{?pane_active,*,}";
 
 #[test]
+fn panes_swap_rotate_and_zoom_from_the_command_line() {
+    const PANE_ID: &str = "#{pane_id}";
+    const WIDTH: &str = "#{pane_width}";
+    let server = TestServer::named("swap");
+    let name = server.start("swap", &["-x", "80", "-y", "24", "cmd.exe"]);
+    let first = server.describe(&name, PANE_ID);
+    let (split, second, error) = server.wmux(&[
+        "split-window",
+        "-h",
+        "-d",
+        "-t",
+        &name,
+        "-P",
+        "-F",
+        PANE_ID,
+        "cmd.exe",
+    ]);
+    assert!(split, "split-window failed: {error}");
+    let second = second.trim().to_string();
+    let order = |server: &TestServer| panes(server, &name, PANE_ID);
+    assert_eq!(order(&server), [first.clone(), second.clone()]);
+
+    // The first pane trades places with the one after it, and takes its size.
+    let widths = panes(&server, &name, WIDTH);
+    let (swapped, _, error) = server.wmux(&["swap-pane", "-D", "-t", &first]);
+    assert!(swapped, "swap-pane failed: {error}");
+    assert_eq!(order(&server), [second.clone(), first.clone()]);
+    assert_eq!(panes(&server, &name, WIDTH), widths);
+
+    // Rotating moves every pane a place, the first to the last.
+    let (rotated, _, error) = server.wmux(&["rotate-window", "-t", &name]);
+    assert!(rotated, "rotate-window failed: {error}");
+    assert_eq!(order(&server), [first.clone(), second.clone()]);
+
+    // Zoomed, the pane has every column; again, and it has its own.
+    let whole = "80";
+    let (zoomed, _, error) = server.wmux(&["resize-pane", "-Z", "-t", &first]);
+    assert!(zoomed, "resize-pane -Z failed: {error}");
+    assert_eq!(server.describe(&first, WIDTH), whole);
+    let (unzoomed, _, error) = server.wmux(&["resize-pane", "-Z", "-t", &first]);
+    assert!(unzoomed, "resize-pane -Z failed: {error}");
+    assert_eq!(server.describe(&first, WIDTH), widths[0]);
+
+    assert!(server.wmux(&["kill-session", "-t", &name]).0);
+    server.wait_until_gone(&name);
+}
+
+#[test]
 fn a_window_is_split_into_panes_that_are_selected_and_killed() {
     let server = TestServer::named("panes");
     // tmux's own default size, so the panes are the sizes tmux gives them.

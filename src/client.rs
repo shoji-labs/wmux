@@ -363,6 +363,18 @@ pub fn kill_pane(name: &str, pane: u32) -> Result<()> {
     done(ask_session(name, ClientMsg::KillPane(pane))?)
 }
 
+/// Runs a tmux command (`swap-pane -D`, `rotate-window`, `resize-pane -Z`)
+/// for a pane, as a key binding runs it for the active one.
+pub fn pane_command(name: &str, pane: u32, command: &str) -> Result<()> {
+    done(ask_session(
+        name,
+        ClientMsg::PaneCommand {
+            pane,
+            command: command.to_string(),
+        },
+    )?)
+}
+
 /// Opens a short-lived connection just to ask a pane about itself.
 pub fn query_info<'a>(to: impl Into<PaneRef<'a>>) -> Result<ServerMsg> {
     let conn = to.into().connect()?;

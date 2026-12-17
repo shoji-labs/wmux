@@ -518,6 +518,28 @@ impl Panes {
         }
     }
 
+    /// `id` trades places with the pane before it in tmux's order, or after it.
+    fn swap(&mut self, id: u32, before: bool) {
+        let count = self.list.len();
+        let Some(at) = self.list.iter().position(|pane| pane.id == id) else {
+            return;
+        };
+        if count < 2 {
+            return;
+        }
+        let other = self.list[(if before { at + count - 1 } else { at + 1 }) % count].id;
+        self.zoomed = false;
+        self.layout.swap(id, other);
+        self.lay_out();
+    }
+
+    /// Every pane moves a place in tmux's order.
+    fn rotate(&mut self, up: bool) {
+        self.zoomed = false;
+        self.layout.rotate(up);
+        self.lay_out();
+    }
+
     /// What the UI shows: the layout's cells, or only the zoomed pane.
     fn shown_cells(&self) -> Vec<(Shape, Rect)> {
         if self.zoomed {
@@ -1085,6 +1107,30 @@ impl Session {
         Ok(())
     }
 
+    /// tmux's `swap-pane -U` and `-D`: the pane trades places with the one
+    /// before it in tmux's order (`before`), or after it, the first and the
+    /// last being neighbours. It stays the active one.
+    fn swap_pane(&self, id: u32, before: bool) -> std::result::Result<(), String> {
+        let window = self
+            .pane(id)
+            .and_then(|pane| self.window(pane.window))
+            .ok_or_else(|| format!("can't find pane: %{id}"))?;
+        window.panes.lock().unwrap().swap(id, before);
+        self.show();
+        Ok(())
+    }
+
+    /// tmux's `rotate-window`: every pane of the pane's window moves a place.
+    fn rotate_window(&self, id: u32, up: bool) -> std::result::Result<(), String> {
+        let window = self
+            .pane(id)
+            .and_then(|pane| self.window(pane.window))
+            .ok_or_else(|| format!("can't find pane: %{id}"))?;
+        window.panes.lock().unwrap().rotate(up);
+        self.show();
+        Ok(())
+    }
+
     /// tmux's `resize-pane -Z`: the window's active pane has all of it, or
     /// gives it back.
     fn toggle_zoom(&self, id: u32) -> std::result::Result<(), String> {
@@ -1213,11 +1259,24 @@ impl Session {
 
     /// Runs a key binding's tmux command for the session's current pane.
     fn key_command(self: &Arc<Self>, command: &str) {
-        let words = crate::tmux::split_command(command);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let Some(pane) = self.current_pane() else {
             return;
         };
+        // tmux says why on its status line; for now the log does.
+        if let Err(why) = self.pane_command(&pane, command) {
+            log(&format!("{command}: {why}"));
+        }
+    }
+
+    /// Runs a tmux command for a pane: a key binding's for the active pane,
+    /// or `tmux`'s from the command line for the pane it names.
+    fn pane_command(
+        self: &Arc<Self>,
+        pane: &Arc<Pane>,
+        command: &str,
+    ) -> std::result::Result<(), String> {
+        let words = crate::tmux::split_command(command);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let split = |side_by_side| {
             self.split_window(SplitWindow {
                 pane: pane.id,
@@ -1229,7 +1288,7 @@ impl Session {
             .map_err(|e| format!("{e:#}"))
         };
         let step = |step| self.step_pane(pane.id, step);
-        let done = match words.as_slice() {
+        match words.as_slice() {
             ["new-window"] => self
                 .new_window(NewWindow {
                     select: true,
@@ -1268,11 +1327,11 @@ impl Session {
                     _ => Err(format!("can't find window: {target}")),
                 }
             }
+            ["swap-pane", "-U"] => self.swap_pane(pane.id, true),
+            ["swap-pane", "-D"] => self.swap_pane(pane.id, false),
+            ["rotate-window"] | ["rotate-window", "-U"] => self.rotate_window(pane.id, true),
+            ["rotate-window", "-D"] => self.rotate_window(pane.id, false),
             _ => Err(format!("unknown command: {command}")),
-        };
-        // tmux says why on its status line; for now the log does.
-        if let Err(why) = done {
-            log(&format!("{command}: {why}"));
         }
     }
 
@@ -2285,6 +2344,16 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                 }
                 ClientMsg::KillPane(id) => {
                     done_if_pane(sess.kill_pane(id), id).write_to(&mut &*conn)?;
+                }
+                ClientMsg::PaneCommand { pane, command } => {
+                    let reply = match sess.pane(pane) {
+                        Some(found) => match sess.pane_command(&found, &command) {
+                            Ok(()) => ServerMsg::Done,
+                            Err(why) => ServerMsg::Error(why),
+                        },
+                        None => ServerMsg::Error(format!("can't find pane: %{pane}")),
+                    };
+                    reply.write_to(&mut &*conn)?;
                 }
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
