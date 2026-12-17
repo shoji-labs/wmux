@@ -1810,6 +1810,97 @@ fn an_attached_client_is_shown_every_pane_in_its_place() {
 }
 
 #[test]
+fn the_prefix_shows_what_the_next_key_does_and_esc_puts_it_away() {
+    const PREFIX: u8 = 0x02;
+    const ESCAPE: u8 = 0x1b;
+    // Drawn with its key marked: the C of "&Create window" in another colour.
+    const HINT: &str = "reate window";
+    const SET_OF_KEYS: &str = "Preset layout";
+    let session = start_session_with("hints", &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+
+    ClientMsg::Input(vec![PREFIX])
+        .write_to(&mut &*conn)
+        .expect("send the prefix");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(HINT) && screen.contains(SET_OF_KEYS),
+        "the menu of what the prefix waits for",
+    );
+
+    ClientMsg::Input(vec![ESCAPE])
+        .write_to(&mut &*conn)
+        .expect("send Esc");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(HINT),
+        "the menu put away",
+    );
+}
+
+#[test]
+fn a_right_click_opens_tmux_s_pane_menu_whose_keys_run_it() {
+    const BORDER: char = '│';
+    const ENTRY: &str = "ertical split";
+    // SGR mouse reports: the right button pressed and let go inside the pane.
+    const RIGHT_PRESS: &[u8] = b"\x1b[<2;10;5M";
+    const RIGHT_RELEASE: &[u8] = b"\x1b[<2;10;5m";
+    let session = start_session_with("panemenu", &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+
+    // No terminal answers for the clipboard here: the menu comes without Paste.
+    ClientMsg::Input([RIGHT_PRESS, RIGHT_RELEASE].concat())
+        .write_to(&mut &*conn)
+        .expect("send the right click");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(ENTRY),
+        "the pane menu",
+    );
+
+    ClientMsg::Input(b"v".to_vec())
+        .write_to(&mut &*conn)
+        .expect("send v");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(ENTRY) && screen.contains('─') && !screen.contains(BORDER),
+        "the pane split one above the other",
+    );
+}
+
+#[test]
 fn the_prefix_and_z_zoom_the_active_pane_to_the_whole_window_and_back() {
     const BORDER: char = '│';
     const PREFIX: u8 = 0x02;

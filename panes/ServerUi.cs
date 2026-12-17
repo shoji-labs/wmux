@@ -113,6 +113,9 @@ internal static class ServerUi
     /// <summary>tmux binds prefix + Alt-arrow to <c>resize-pane -L/-R/-U/-D 5</c>.</summary>
     private const int AltResizeCells = 5;
 
+    /// <summary>Puts away the menu of what the prefix waits for: Esc, as everywhere in ShojiTty.</summary>
+    private static readonly RoutedCommand CloseHintsCommand = new("{Esc} Close this menu", "Close the menu of what the prefix waits for", new KeyInput(KeyCode.Escape));
+
     /// <summary>tmux binds prefix + Alt-1 to Alt-5 to its preset layouts, in this order.</summary>
     private static readonly string[] Layouts = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"];
 
@@ -195,10 +198,19 @@ internal static class ServerUi
             WheelRows = WheelRows,
             MouseSelection = true,
             ScrollPositionStyle = ScrollPositionStyle,
+            MenuItems = () => PaneMenu(pane),
         };
         program.Changed += (_, _) => TitleChanged(pane);
         Programs[pane] = program;
     });
+
+    /// <summary>
+    /// tmux's pane menu, which a right click opens over the pane (after
+    /// ShojiTty's Paste, when the clipboard holds text): run by a client
+    /// that shows the pane, for that pane.
+    /// </summary>
+    private static IReadOnlyList<MenuItem> PaneMenu(uint pane) =>
+        Clients.Values.FirstOrDefault(client => client.Holds(pane)) is { } client ? client.PaneMenu(pane) : [];
 
     /// <summary>A pane's program wrote; from the pane's own thread. Drawn, and kept, on the UI thread in order.</summary>
     public static void PaneWrote(uint pane, ReadOnlySpan<byte> output)
@@ -410,6 +422,18 @@ internal static class ServerUi
         }
     }
 
+    // What decides which keys after the prefix would do something.
+    private readonly record struct HintState(IReadOnlyList<string> Windows, bool HasLastWindow, int Panes, bool Zoomed)
+    {
+        // Read from the status line's entries, tmux's "0:pwsh*Z": * the
+        // current window, - the last one, Z a zoomed window.
+        public static HintState Of(SessionShown shown, int panes) => new(
+            shown.Windows,
+            shown.Windows.Any(window => window.TrimEnd('Z').EndsWith('-')),
+            panes,
+            shown.Windows.Any(window => window.EndsWith("*Z", StringComparison.Ordinal)));
+    }
+
     // What the UI knows of a session: what the server last said of it.
     private sealed class SessionShown
     {
@@ -436,8 +460,12 @@ internal static class ServerUi
         private Element[] _cells = [];
         private string _division = string.Empty;
         private TaskBar? _status;
-        private bool _prefixPending;
+        private volatile bool _prefixPending;
         private uint _active;
+        private SessionShown _shown = new();
+
+        // What the keys after the prefix do, shown while the next key is awaited.
+        private ContextMenu? _hints;
 
         public uint Session { get; } = session;
 
@@ -477,6 +505,7 @@ internal static class ServerUi
 
         public void ShowStatus(SessionShown shown)
         {
+            _shown = shown;
             if (_status is not { } status)
             {
                 return;
@@ -493,6 +522,32 @@ internal static class ServerUi
         }
 
         public bool Shows(uint pane) => pane == _active;
+
+        public bool Holds(uint pane) => _panes.ContainsKey(pane);
+
+        // tmux's pane menu (its MouseDown3Pane binding), for the pane clicked.
+        public List<MenuItem> PaneMenu(uint pane)
+        {
+            var state = HintState.Of(_shown, _panes.Count);
+            var panes = state.Panes > 1 || state.Zoomed;
+            MenuItem Run(string label, string command, bool enabled = true) => new(label, () =>
+            {
+                RunCommand($"select-pane -t %{pane}");
+                RunCommand(command);
+            }) { IsEnabled = enabled };
+            return
+            [
+                Run("&Horizontal split", "split-window -h"),
+                Run("&Vertical split", "split-window -v"),
+                MenuItem.Separator,
+                Run("Swap &up", "swap-pane -U", panes),
+                Run("Swap &down", "swap-pane -D", panes),
+                Run(state.Zoomed ? "Un&zoom" : "&Zoom", "resize-pane -Z", panes),
+                Run("&Next layout", "next-layout", panes),
+                MenuItem.Separator,
+                Run("&Kill pane", "kill-pane"),
+            ];
+        }
 
         // The status line changed with no key or output to draw a frame
         // after it (the clock, a title, a command from another client):
@@ -518,6 +573,7 @@ internal static class ServerUi
 
         public void ShowWindow(SessionShown shown)
         {
+            _shown = shown;
             if (View is not { } view)
             {
                 return;
@@ -661,13 +717,18 @@ internal static class ServerUi
                 if (_prefixPending)
                 {
                     _prefixPending = false;
-                    Post(() => Prefixed(key));
+                    Post(() =>
+                    {
+                        HideHints();
+                        Prefixed(key);
+                    });
                     return Task.CompletedTask;
                 }
 
                 if (key == _prefix)
                 {
                     _prefixPending = true;
+                    Post(ShowHints);
                     return Task.CompletedTask;
                 }
             }
@@ -676,75 +737,151 @@ internal static class ServerUi
             return Task.CompletedTask;
         }
 
-        // tmux's default bindings for the keys after the prefix.
+        // What tmux does not have: the keys the prefix waits for, in a menu
+        // by the cursor, those that would do nothing here dimmed. The next
+        // key still goes to the binding; a click on an entry runs it.
+        private void ShowHints()
+        {
+            if (!_prefixPending || View is not { } view || _hints is { IsOpen: true })
+            {
+                return;
+            }
+
+            var hints = new ContextMenu(HintsFor(HintState.Of(_shown, _panes.Count))) { LabelsMarkKeys = true };
+            hints.Closed += (_, _) =>
+            {
+                _prefixPending = false;
+                if (ReferenceEquals(_hints, hints))
+                {
+                    _hints = null;
+                }
+
+                // The panes under it are drawn by their programs, not by the
+                // screen: a repaint has them draw what it covered.
+                View?.Repaint();
+            };
+            var (row, column) = CursorOnScreen();
+            var (height, _) = hints.Measure();
+            var below = row + 1;
+            var top = below + height <= view.Screen.Bounds.Height ? below : Math.Max(0, row - height);
+            _hints = hints;
+            hints.Show(view.Screen, top, column);
+            view.DrawFrame();
+        }
+
+        private void HideHints()
+        {
+            if (_hints is { } hints)
+            {
+                _hints = null;
+                hints.Close();
+            }
+        }
+
+        // Where the active pane's cursor is on this client's screen.
+        private (int Row, int Column) CursorOnScreen()
+        {
+            if (_panes.GetValueOrDefault(_active).Pane is not { } pane)
+            {
+                return (0, 0);
+            }
+
+            var bounds = pane.ScreenBounds;
+            var (row, column) = Programs.TryGetValue(_active, out var program) && program.Model is { } model ? model.Cursor : (0, 0);
+            return (bounds.Row + Math.Min(row, Math.Max(0, bounds.Height - 1)), bounds.Column + Math.Min(column, Math.Max(0, bounds.Width - 1)));
+        }
+
+        // One of tmux's bindings for the key after the prefix, as a command
+        // (ShojiTty's RoutedCommand): labelled as VTree's are, the key marked
+        // in a word for it where one fits (&Create) or in braces where none
+        // does ({Space}), run by that key, and whether it does anything here.
+        // Keys that come in a set (the window numbers, the arrows) are one
+        // entry over their own, which the menu expands on demand.
+        private sealed record Binding(RoutedCommand Command, Action? Run = null, bool Applies = true)
+        {
+            public IReadOnlyList<Binding> Set { get; init; } = [];
+
+            public MenuItem Hint() => new(Command.Label, Run) { IsEnabled = Applies, Children = Set.Count > 0 ? Set.Select(member => member.Hint()).ToList() : null };
+
+            // This binding or one of its set, whichever takes the key.
+            public Binding? For(KeyInput key) => Command.Takes(key) ? this : Set.Select(member => member.For(key)).FirstOrDefault(found => found is not null);
+        }
+
+        // Every binding, in the menu's order; null where the menu draws a line.
+        private List<Binding?> Bindings(HintState state)
+        {
+            var panes = state.Panes > 1 || state.Zoomed;
+            Binding Tmux(string label, string command, bool applies = true, params KeyInput[] keys) =>
+                new(new RoutedCommand(label, command, keys) { EitherCase = false }, () => RunCommand(command), applies);
+            static KeyInput Key(char character, KeyModifiers modifiers = KeyModifiers.None) => new(KeyCode.Character, character, modifiers);
+            // tmux's arrows: alone they select the pane that way, with Ctrl
+            // they move its border one cell, with Alt five.
+            List<Binding> Arrows(KeyModifiers modifiers, string written, Func<string, string> command, string what) =>
+            [
+                Tmux($"{{{written}←}} {what} left", command("-L"), panes, new KeyInput(KeyCode.Left, '\0', modifiers)),
+                Tmux($"{{{written}→}} {what} right", command("-R"), panes, new KeyInput(KeyCode.Right, '\0', modifiers)),
+                Tmux($"{{{written}↑}} {what} up", command("-U"), panes, new KeyInput(KeyCode.Up, '\0', modifiers)),
+                Tmux($"{{{written}↓}} {what} down", command("-D"), panes, new KeyInput(KeyCode.Down, '\0', modifiers)),
+            ];
+            var windows = Enumerable.Range(0, 10).Select(number =>
+            {
+                var name = state.Windows.FirstOrDefault(window => window.StartsWith($"{number}:", StringComparison.Ordinal));
+                return Tmux($"&{number} {name?.TrimEnd('*', '-', 'Z') ?? $"Window {number}"}", $"select-window -t :={number}", name is not null);
+            }).ToList();
+            var layouts = Layouts.Select((layout, at) =>
+                Tmux($"{{M-{at + 1}}} {char.ToUpperInvariant(layout[0])}{layout[1..].Replace('-', ' ')}", $"select-layout {layout}", panes, Key((char)('1' + at), KeyModifiers.Alt))).ToList();
+            return
+            [
+                Tmux("&Create window", "new-window"),
+                Tmux("&Next window", "next-window", state.Windows.Count > 1),
+                Tmux("&Previous window", "previous-window", state.Windows.Count > 1),
+                Tmux("&Last window", "last-window", state.HasLastWindow),
+                new(new RoutedCommand("{0-9} Window by number"), Applies: state.Windows.Count > 1) { Set = windows },
+                null,
+                Tmux("&% Split side by side", "split-window -h"),
+                Tmux("&\" Split one above the other", "split-window -v"),
+                Tmux("&Other pane", "select-pane -t :.+", panes),
+                Tmux("&; Last pane", "last-pane", panes),
+                new(new RoutedCommand("{Arrows} Pane that way"), Applies: panes) { Set = Arrows(KeyModifiers.None, string.Empty, way => $"select-pane {way}", "Pane") },
+                Tmux(state.Zoomed ? "&Zoom off" : "&Zoom pane", "resize-pane -Z", panes),
+                new(new RoutedCommand("{{ }} Swap pane"), Applies: panes)
+                {
+                    Set = [Tmux("&{ With the previous pane", "swap-pane -U", panes), Tmux("&} With the next pane", "swap-pane -D", panes)],
+                },
+                new(new RoutedCommand("{C-o M-o} Rotate panes"), Applies: panes)
+                {
+                    Set = [Tmux("{C-o} Rotate up", "rotate-window", panes, Key('o', KeyModifiers.Control)), Tmux("{M-o} Rotate down", "rotate-window -D", panes, Key('o', KeyModifiers.Alt))],
+                },
+                Tmux("{Space} Next layout", "next-layout", panes, Key(' ')),
+                new(new RoutedCommand("{M-1..5} Preset layout"), Applies: panes) { Set = layouts },
+                new(new RoutedCommand("{C/M-Arrows} Resize pane"), Applies: panes)
+                {
+                    Set = [.. Arrows(KeyModifiers.Control, "C-", way => $"resize-pane {way}", "1 cell"), .. Arrows(KeyModifiers.Alt, "M-", way => $"resize-pane {way} {AltResizeCells}", "5 cells")],
+                },
+                null,
+                new(new RoutedCommand("&Detach", "Detach this client; the session runs on"), () => Leave(id)),
+                new(new RoutedCommand("{C-b} Send the prefix", "The prefix key, to the pane's program", _prefix), () => TypeIntoActivePane([_prefixByte])),
+                new(CloseHintsCommand),
+            ];
+        }
+
+        // The menu's entries: the bindings, with what they apply to now.
+        private List<MenuItem> HintsFor(HintState state) =>
+            Bindings(state).Select(binding => binding?.Hint() ?? MenuItem.Separator).ToList();
+
+        // The key after the prefix runs the command bound to it, as in tmux.
         private void Prefixed(KeyInput key)
         {
-            if (key == _prefix)
+            var bound = Bindings(HintState.Of(_shown, _panes.Count)).Select(binding => binding?.For(key)).FirstOrDefault(found => found is not null);
+            if (bound is not null)
             {
-                TypeIntoActivePane([_prefixByte]);
-                return;
-            }
-
-            if (key is { Key: KeyCode.Character, Character: 'd' or 'D' })
-            {
-                Leave(id);
-                return;
-            }
-
-            if (CommandFor(key) is { } command)
-            {
-                RunCommand(command);
+                bound.Run?.Invoke();
                 return;
             }
 
             // An unbound key after the prefix: both go on, as typed.
             TypeIntoActivePane([_prefixByte]);
             View?.Screen.Dispatch(key);
-        }
-
-        private static string? CommandFor(KeyInput key) => key.Key switch
-        {
-            KeyCode.Left or KeyCode.Right or KeyCode.Up or KeyCode.Down => ArrowCommand(key),
-            KeyCode.Character when (key.Modifiers & KeyModifiers.Control) != 0 && key.Character is 'o' or 'O' => "rotate-window",
-            KeyCode.Character when (key.Modifiers & KeyModifiers.Alt) != 0 && key.Character is 'o' or 'O' => "rotate-window -D",
-            KeyCode.Character when (key.Modifiers & KeyModifiers.Alt) != 0 && key.Character is >= '1' and <= '5' => $"select-layout {Layouts[key.Character - '1']}",
-            KeyCode.Character => key.Character switch
-            {
-                'c' => "new-window",
-                'n' => "next-window",
-                'p' => "previous-window",
-                'l' => "last-window",
-                >= '0' and <= '9' => $"select-window -t :={key.Character}",
-                '%' => "split-window -h",
-                '"' => "split-window -v",
-                'o' => "select-pane -t :.+",
-                ';' => "last-pane",
-                'z' => "resize-pane -Z",
-                '{' => "swap-pane -U",
-                '}' => "swap-pane -D",
-                ' ' => "next-layout",
-                _ => null,
-            },
-            _ => null,
-        };
-
-        // tmux's arrows after the prefix: alone they select the pane that
-        // way, with Ctrl they move its border one cell, with Alt five.
-        private static string ArrowCommand(KeyInput key)
-        {
-            var way = key.Key switch
-            {
-                KeyCode.Left => "-L",
-                KeyCode.Right => "-R",
-                KeyCode.Up => "-U",
-                _ => "-D",
-            };
-            if ((key.Modifiers & KeyModifiers.Alt) != 0)
-            {
-                return $"resize-pane {way} {AltResizeCells}";
-            }
-
-            return (key.Modifiers & KeyModifiers.Control) != 0 ? $"resize-pane {way}" : $"select-pane {way}";
         }
 
         private static void Post(Action action) => App.Ui.Post(action);

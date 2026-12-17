@@ -788,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn the_right_button_pastes_the_clipboard_the_client_answers_with() {
+    fn the_right_button_s_menu_pastes_the_clipboard_the_client_answers_with() {
         const SESSION: u32 = 12;
         const PANE: u32 = 114;
         const CLIENT: u32 = 212;
@@ -806,6 +806,11 @@ mod tests {
         let request = CLIPBOARD_REQUEST.to_string();
         until(shown(CLIENT, &request), "asked for the clipboard");
         ui.client_input(CLIENT, format!("\x1b]52;c;{COPIED_ENCODED}\x07").as_bytes());
+        /// tmux's pane menu opens with Paste first, its P marked: the rest is drawn after it.
+        const PASTE_SHOWN: &str = "aste";
+        until(shown(CLIENT, PASTE_SHOWN), "the pane menu with Paste");
+        const PASTE_KEY: &[u8] = b"p";
+        ui.client_input(CLIENT, PASTE_KEY);
         until(
             |asked| matches!(asked, Asked::ToPane(p, bytes) if *p == PANE && bytes == COPIED.as_bytes()),
             "pasted the clipboard",
