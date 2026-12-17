@@ -201,6 +201,7 @@ holds tmux's commands:
 | `set -g display-panes-time MS` | How long `Ctrl-B q` shows the pane numbers (1000) |
 | `set -g status off` | No status line; the window takes its row |
 | `set -g status-position top` | The status line at the top |
+| `set -g status-left '[#S] '`, `set -g status-right '#{=21:pane_title} %H:%M'` | The status line's ends, with tmux's formats and `strftime` codes, cut to `status-left-length` (10) and `status-right-length` (40); `#[...]` style markers are left out for now |
 | `set -g status-style "fg=white,bg=colour235,bold"` | The status line's colours, as tmux writes them (`status-bg` and `status-fg` too): names, `brightred`, `colour123`, `#1e90ff` |
 | `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
 

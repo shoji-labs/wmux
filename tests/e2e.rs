@@ -2144,6 +2144,12 @@ fn status_options_move_the_status_line_to_the_top_and_turn_it_off() {
         "the status line on the top row",
     );
     place(
+        "set -g status-left '<#{session_id}:#{window_index}>'\nset -g status-right 'R=#{pane_index} %%'\n",
+        "sfmt",
+        &|screen| screen.contains("<$") && screen.contains(":0>") && screen.contains("R=0 %"),
+        "status-left and status-right expanded",
+    );
+    place(
         "set -g status off\n",
         "soff",
         &|screen| !screen.contains("STATUS"),
