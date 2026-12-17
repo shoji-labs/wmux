@@ -1,4 +1,6 @@
 /target
+# tmux/ built on its own (CI and the release build it into /target).
+/tmux/target
 **/*.rs.bk
 *.pdb
 # dotnet's, when panes/ is built by hand; build.rs keeps its own under target/.

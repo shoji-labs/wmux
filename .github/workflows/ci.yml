@@ -38,6 +38,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # tmux.exe is its own crate (tmux/Cargo.toml says why).
+      - name: tmux.exe
+        run: |
+          cargo fmt --manifest-path tmux/Cargo.toml -- --check
+          cargo clippy --manifest-path tmux/Cargo.toml --all-targets --target-dir target -- -D warnings
+          cargo test --manifest-path tmux/Cargo.toml --target-dir target
+
       - name: Unit tests
         run: cargo test --lib --bins
 

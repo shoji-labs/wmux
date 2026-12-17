@@ -54,6 +54,8 @@ jobs:
             machine: '0xAA64'
     env:
       EXE: target\${{ matrix.target }}\release\wmux.exe
+      # wmux under tmux's name: a small program that starts the wmux.exe beside it.
+      TMUX_EXE: target\${{ matrix.target }}\release\tmux.exe
       # What draws panes; build.rs compiles it from panes/ and puts it here.
       PANES: target\${{ matrix.target }}\release\wmux-panes.dll
       # A release without it cannot split a window.
@@ -73,14 +75,16 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --target ${{ matrix.target }} --manifest-path tmux/Cargo.toml --target-dir target
 
       # A cross-compile that silently fell back to the host target would ship
       # an x64 binary in the arm64 zip. Read the PE header and refuse.
       - name: Verify architecture
         shell: pwsh
         run: |
-          foreach ($file in $env:EXE, $env:PANES) {
+          foreach ($file in $env:EXE, $env:TMUX_EXE, $env:PANES) {
             $bytes = [IO.File]::ReadAllBytes($file)
             $pe = [BitConverter]::ToInt32($bytes, 0x3C)
             $machine = '0x{0:X4}' -f [BitConverter]::ToUInt16($bytes, $pe + 4)
@@ -92,9 +96,11 @@ jobs:
       - name: Verify the C runtime is linked in
         shell: pwsh
         run: |
-          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($env:EXE))
-          $dlls = [regex]::Matches($text, '(?i)(vcruntime\d+|msvcp\d+|api-ms-win-crt-[a-z-]+\d)\.dll') | ForEach-Object Value | Sort-Object -Unique
-          if ($dlls) { throw "wmux.exe still needs the VC++ runtime: $($dlls -join ', ')" }
+          foreach ($file in $env:EXE, $env:TMUX_EXE) {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file))
+            $dlls = [regex]::Matches($text, '(?i)(vcruntime\d+|msvcp\d+|api-ms-win-crt-[a-z-]+\d)\.dll') | ForEach-Object Value | Sort-Object -Unique
+            if ($dlls) { throw "$file still needs the VC++ runtime: $($dlls -join ', ')" }
+          }
 
       # Signing is optional so a release never fails just because signing is
       # not configured. Once the four AZURE_SIGNING_* secrets exist, every
@@ -118,7 +124,7 @@ jobs:
       # Signs the executable *before* it is zipped, so the signature travels
       # with the binary that users actually run. Signing the archive instead
       # would leave the extracted exe unsigned and still untrusted.
-      - name: Sign wmux.exe and wmux-panes.dll
+      - name: Sign wmux.exe, tmux.exe and wmux-panes.dll
         if: steps.signing.outputs.ready == 'true'
         uses: Azure/artifact-signing-action@v2
         with:
@@ -131,6 +137,7 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE_NAME }}
           files: |
             ${{ github.workspace }}\${{ env.EXE }}
+            ${{ github.workspace }}\${{ env.TMUX_EXE }}
             ${{ github.workspace }}\${{ env.PANES }}
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
@@ -142,7 +149,7 @@ jobs:
         if: steps.signing.outputs.ready == 'true'
         shell: pwsh
         run: |
-          foreach ($file in $env:EXE, $env:PANES) {
+          foreach ($file in $env:EXE, $env:TMUX_EXE, $env:PANES) {
             $sig = Get-AuthenticodeSignature $file
             "File   : $file"
             "Status : $($sig.Status)"
@@ -157,11 +164,7 @@ jobs:
           # The architecture in the name is what winget-releaser reads to
           # label each installer, so keep the x64 / arm64 suffixes.
           $zip = "wmux-$version-${{ matrix.arch }}.zip"
-          # wmux under tmux's name too, for what calls tmux: a copy of the
-          # signed exe, since a zip holds no links.
-          $asTmux = Join-Path (Split-Path $env:EXE) 'tmux.exe'
-          Copy-Item -LiteralPath $env:EXE -Destination $asTmux
-          Compress-Archive -Path $env:EXE, $asTmux, $env:PANES, 'README.md', 'LICENSE' -DestinationPath $zip
+          Compress-Archive -Path $env:EXE, $env:TMUX_EXE, $env:PANES, 'README.md', 'LICENSE' -DestinationPath $zip
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Attach to release
@@ -234,6 +237,18 @@ jobs:
           # unset to use the token owner's own account.
           fork-user: ${{ vars.WINGET_FORK_USER }}
           token: ${{ secrets.WINGET_TOKEN }}
+
+      # WinGet Releaser copies the previous version's list of files to install,
+      # which named only wmux.exe: this lists tmux.exe too, so winget installs
+      # the tmux command.
+      - name: List tmux.exe beside wmux.exe in the manifest
+        if: steps.gate.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          PR_URL: ${{ steps.submit.outputs.pr-url }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: ./scripts/Set-WingetCommandAlias.ps1 -PullRequestUrl $env:PR_URL -Identifier $env:WINGET_ID -Version $env:VERSION -Verbose
 
       # One version waits on winget at a time: an older version's open pull
       # request is closed, with a link to this one, and its release says so.

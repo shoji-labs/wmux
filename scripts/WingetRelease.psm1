@@ -100,4 +100,43 @@ function Get-WingetRelease {
     }
 }
 
-Export-ModuleMember -Function Get-WingetStatus, Set-WingetStatus, Update-WingetReleaseStatus, Get-WingetRelease
+<#
+.SYNOPSIS
+An installer manifest whose NestedInstallerFiles list is replaced by Files,
+each file with its command alias.
+
+.DESCRIPTION
+WinGet Releaser copies the previous version's NestedInstallerFiles, so a file
+added to the zip is not installed as a command until the list names it. The
+list is replaced wherever it appears (the manifest's root or an installer),
+at that place's indentation; a manifest without one is an error.
+
+.EXAMPLE
+Set-WingetNestedInstallerFiles -Manifest $yaml -Files ([ordered]@{ 'wmux.exe' = 'wmux'; 'tmux.exe' = 'tmux' })
+#>
+function Set-WingetNestedInstallerFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Manifest,
+        # Relative file path to its PortableCommandAlias, in the order to list them.
+        [Parameter(Mandatory)][System.Collections.Specialized.OrderedDictionary] $Files
+    )
+
+    $newline = if ($Manifest -match '\r\n') { "`r`n" } else { "`n" }
+    $list = '(?m)^(?<indent>[ ]*)NestedInstallerFiles:\r?\n(?:\k<indent>- .*(?:\r?\n|$)(?:\k<indent>  .*(?:\r?\n|$))*)+'
+    if ($Manifest -notmatch $list) {
+        throw 'The manifest has no NestedInstallerFiles list to replace.'
+    }
+    [regex]::Replace($Manifest, $list, {
+            param($found)
+            $indent = $found.Groups['indent'].Value
+            $lines = @("${indent}NestedInstallerFiles:")
+            foreach ($file in $Files.GetEnumerator()) {
+                $lines += "${indent}- RelativeFilePath: $($file.Key)"
+                $lines += "${indent}  PortableCommandAlias: $($file.Value)"
+            }
+            ($lines -join $newline) + $newline
+        })
+}
+
+Export-ModuleMember -Function Get-WingetStatus, Set-WingetStatus, Update-WingetReleaseStatus, Get-WingetRelease, Set-WingetNestedInstallerFiles
