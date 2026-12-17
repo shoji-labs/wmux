@@ -33,13 +33,54 @@ The server holds no console, so when you close the window that started it, the
 `CTRL_CLOSE_EVENT` conhost sends to that console never reaches the server. That
 is the entire trick.
 
-## What it does not do yet
+## wmux and tmux on Windows
 
-No status line, no copy mode, no `.tmux.conf`, and of tmux's pane commands
-only the ones listed below: no resizing a pane, no layouts, no zoom.
+tmux is a Unix program. On Windows it runs in WSL, or on a POSIX layer such
+as MSYS2 or Cygwin, and the Windows programs in its panes are reached through
+that layer. wmux is native:
 
-wmux is to be tmux for Windows, so these are what comes next, not what is
-left out.
+| | wmux | tmux in WSL | tmux in MSYS2 / Cygwin |
+|---|---|---|---|
+| A pane runs a Windows program in | its own ConPTY, as Windows Terminal does | a Linux pty, through WSL interop | the POSIX layer's pty, ConPTY in recent versions |
+| Programs that refuse a pseudoconsole (ZTreeWin) | `--legacy`: a real, hidden console | no | no |
+| Sessions outlive | the window and the SSH connection | the window, until WSL shuts down | the window |
+| Install | `winget install HomeOps.wmux` | a Linux distribution | MSYS2 or Cygwin |
+| Programs that call it `tmux` | `tmux.exe` ships beside `wmux.exe` | yes | yes |
+| Commands as PowerShell objects | `wmux run` | no | no |
+| The terminal Windows opens a console in | `wmux default-host` | no | no |
+| Screen as JSON with colours | `capture --format json` | no | no |
+
+What wmux does not have yet, and is next: zoom (`resize-pane -Z`),
+layouts (`select-layout`), `swap-pane`, `display-panes`, copy mode from
+the keyboard, and `.tmux.conf` (`set-option`, `bind-key`). The mouse
+already selects, copies, pastes, scrolls back and drags borders.
+
+### Speed
+
+`examples/console_io_bench.rs` measures it the way a person at the terminal
+feels it. It is the terminal: it runs the client in a pseudoconsole of its
+own, types into it and times what comes back, with the same program in the
+session each time, run directly, in wmux, and in tmux 3.4 in WSL.
+
+```powershell
+cargo build --release
+cargo run --release --example console_io_bench -- --keys 300 --burst-lines 50000
+```
+
+On a 120x40 terminal, release builds, three runs (2026-12-16):
+
+| | Attach | A key back on screen, median | 95th percentile | 5 MB of output |
+|---|---|---|---|---|
+| The program, no multiplexer | 10-15 ms | 5.6 ms | 6 ms | 25-27 MB/s |
+| wmux | 26-32 ms | 5.9-6.8 ms | 21 ms | 12-14 MB/s |
+| tmux in WSL, a Windows program | about 100 ms | 5.8 ms | 21 ms | 18 MB/s |
+| tmux in WSL, a Linux program | about 110 ms | 5.6 ms | 6 ms | 18-19 MB/s |
+
+wmux attaches three to four times faster, and a keystroke comes back as fast
+as under tmux. The slow 5% of keystrokes take 21 ms whenever the program is a
+Windows one, in tmux too: that is the pseudoconsole's, not the multiplexer's.
+A burst of output is where wmux is behind, by about a third; that is being
+worked on.
 
 ## Install
 
@@ -95,6 +136,12 @@ tmux bindings, so muscle memory carries over:
 | `Ctrl-B` `%` / `"` | Split the pane: a new one beside it / below it |
 | `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
 | `Ctrl-B` arrow | The pane in that direction |
+| `Ctrl-B` `Ctrl`-arrow / `Alt`-arrow | Resize the pane by 1 / 5 cells |
+
+The mouse works as in tmux with `mouse on`: a click makes a pane active or,
+on the status line, a window current; dragging a border resizes; the wheel
+scrolls back through the pane's history (`[rows back/history]` at its top
+right); dragging selects text and copies it; the right button pastes.
 
 Or, without touching the keyboard at all:
 
@@ -208,7 +255,8 @@ ends, and the session goes with its last window.
 (`-h`) or one above the other, and starts a program in the new part; the
 sizes are the ones tmux gives them. An attached terminal shows every pane of
 the current window, with tmux's lines between them and the active pane's in
-green, and what is typed goes to the active pane. A pane goes when its
+green, and what is typed goes to the active pane. Under them is tmux's status
+line: the session, its windows, the active pane's title and the clock. A pane goes when its
 program ends and leaves its space to the pane before it. The drawing is done
 by `wmux-panes.dll`, which ships beside `wmux.exe`; without it a window has
 one pane. A `--legacy` window cannot be split.
