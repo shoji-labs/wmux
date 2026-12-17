@@ -2052,6 +2052,69 @@ fn prefix_bracket_enters_copy_mode_and_q_leaves_it() {
 }
 
 #[test]
+fn prefix_close_bracket_pastes_what_copy_mode_copied() {
+    const PREFIX: u8 = 0x02;
+    const COPY_MODE: u8 = b'[';
+    const PASTE: u8 = b']';
+    // Copy mode: the start of the line, select, the end of the line, copy.
+    const COPY_THE_LINE: &str = "0v$y";
+    const POSITION_START: &str = "[0/";
+    const TYPED: &str = "zqwk";
+    let session = start_session_with("paste", &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+    let typed = |bytes: &[u8]| {
+        ClientMsg::Input(bytes.to_vec())
+            .write_to(&mut &*conn)
+            .expect("type");
+    };
+    typed(TYPED.as_bytes());
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(TYPED),
+        "the typing",
+    );
+
+    typed(&[PREFIX]);
+    typed(&[COPY_MODE]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(POSITION_START),
+        "copy mode's position",
+    );
+    typed(COPY_THE_LINE.as_bytes());
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(POSITION_START),
+        "copy mode left by the copy",
+    );
+    typed(&[PREFIX]);
+    typed(&[PASTE]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.matches(TYPED).count() > 1,
+        "the copied line pasted after the typing",
+    );
+}
+
+#[test]
 fn prefix_q_numbers_the_panes_and_a_number_makes_its_pane_active() {
     const PREFIX: u8 = 0x02;
     const SPLIT: u8 = b'%';

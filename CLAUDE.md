@@ -82,7 +82,11 @@ key puts the numbers away. Options reach the UI as `option` lines.
 are its `CopyModeCommands`, the copy goes to the terminal's clipboard
 (OSC 52).
 
-Where it is going, in order: paste buffers (`prefix ]`); the status line and the options a `.tmux.conf` sets
+Paste buffers (`prefix ]` `paste-buffer`, `prefix =` `choose-buffer`) are
+kept in the panes UI from ShojiTty's `RelayedProgram.Copied`, newest first,
+at most tmux's buffer-limit (50), and pasted with `RelayedProgram.Paste`.
+
+Where it is going, in order: the status line and the options a `.tmux.conf` sets
 beyond the prefix, at which point every window is drawn.
 
 Differences from tmux that are deliberate:

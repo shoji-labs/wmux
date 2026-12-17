@@ -52,8 +52,7 @@ that layer. wmux is native:
 | What the key after the prefix does | a menu by the cursor, as you type, your own bindings first | `Ctrl-B ?`: a list of every binding | the same |
 | Your `.tmux.conf` | read as it is: prefix, `bind`, `unbind`, `source-file` | yes | yes |
 
-What wmux does not have yet, and is next: paste buffers (`Ctrl-B ]`),
-and the options beyond the prefix and `display-panes-time` (`status-*`,
+What wmux does not have yet, and is next: the options beyond the prefix and `display-panes-time` (`status-*`,
 `base-index`), which a `.tmux.conf` may set but wmux does not apply yet.
 The mouse already selects, copies, pastes, scrolls back and drags borders.
 
@@ -144,6 +143,8 @@ arrows) are one entry that opens to list them. `Esc` puts the menu away.
 | `Ctrl-B` `%` / `"` | Split the pane: a new one beside it / below it |
 | `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
 | `Ctrl-B` `[` | Copy mode: arrows or `hjkl`, `PgUp`/`PgDn`, `g`/`G`, `0`/`$`; `Space` or `v` selects, `r` a rectangle; `Enter` or `y` copies to the clipboard; `q` or `Esc` leaves |
+| `Ctrl-B` `]` | Paste the text copied last (copy mode or a mouse selection) into the pane |
+| `Ctrl-B` `=` | Choose one of the last 50 copies from a menu and paste it |
 | `Ctrl-B` `q` | Number the panes; a number makes its pane active (`display-panes`) |
 | `Ctrl-B` arrow | The pane in that direction |
 | `Ctrl-B` `Ctrl`-arrow / `Alt`-arrow | Resize the pane by 1 / 5 cells |

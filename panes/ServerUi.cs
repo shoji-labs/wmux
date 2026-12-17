@@ -237,8 +237,24 @@ internal static class ServerUi
             MenuItems = () => PaneMenu(pane),
         };
         program.Changed += (_, _) => TitleChanged(pane);
+        program.Copied += (_, text) => KeepBuffer(text);
         Programs[pane] = program;
     });
+
+    // tmux's paste buffers: what any pane copied, the newest first, at most
+    // tmux's buffer-limit.
+    private const int BufferLimit = 50;
+    private static readonly List<string> Buffers = [];
+
+    private static void KeepBuffer(string text)
+    {
+        Buffers.Remove(text);
+        Buffers.Insert(0, text);
+        if (Buffers.Count > BufferLimit)
+        {
+            Buffers.RemoveAt(BufferLimit);
+        }
+    }
 
     /// <summary>
     /// tmux's pane menu, which a right click opens over the pane (after
@@ -913,7 +929,15 @@ internal static class ServerUi
                 },
                 new(new RoutedCommand("{Arrows} Pane that way"), Applies: panes) { Set = Arrows(KeyModifiers.None, string.Empty, way => $"select-pane {way}", "Pane") },
                 Tmux(state.Zoomed ? "&Zoom off" : "&Zoom pane", "resize-pane -Z", panes),
-                new(new RoutedCommand("&[ Copy mode", "Move through the pane and its history from the keyboard, select and copy"), CopyMode),
+                new(new RoutedCommand("{[ ] =} Copy and paste"))
+                {
+                    Set =
+                    [
+                        new(new RoutedCommand("&[ Copy mode", "Move through the pane and its history from the keyboard, select and copy"), CopyMode),
+                        new(new RoutedCommand("&] Paste the last copy", "Paste the text copied last into the pane"), PasteBuffer, Buffers.Count > 0),
+                        new(new RoutedCommand("&= Choose a copy to paste", "Pick one of the texts copied before and paste it into the pane"), ChooseBuffer, Buffers.Count > 0),
+                    ],
+                },
                 new(new RoutedCommand("{{ }} Swap pane"), Applies: panes)
                 {
                     Set = [Tmux("&{ With the previous pane", "swap-pane -U", panes), Tmux("&} With the next pane", "swap-pane -D", panes)],
@@ -1066,6 +1090,47 @@ internal static class ServerUi
             }
         }
 
+        // tmux's paste-buffer: the newest buffer, into the active pane.
+        private void PasteBuffer()
+        {
+            if (Buffers.Count > 0)
+            {
+                Paste(Buffers[0]);
+            }
+        }
+
+        private void Paste(string text)
+        {
+            if (View is { } view && Programs.TryGetValue(_active, out var program))
+            {
+                program.Paste(view, text);
+            }
+        }
+
+        // tmux's choose-buffer: a menu of the buffers by the cursor, newest
+        // first; a number or a click pastes one into the active pane.
+        private void ChooseBuffer()
+        {
+            const int Numbered = 10, Shown = 40;
+            if (View is not { } view || Buffers.Count == 0)
+            {
+                return;
+            }
+
+            var items = Buffers.Select((text, index) =>
+            {
+                var line = text.ReplaceLineEndings(" ").Trim();
+                line = line.Length > Shown ? line[..(Shown - 1)] + "…" : line;
+                var key = index < Numbered ? $"&{index} " : "  ";
+                return new MenuItem(key + Plain(line), () => Paste(text));
+            }).ToList();
+            var menu = new ContextMenu(items) { LabelsMarkKeys = true };
+            menu.Closed += (_, _) => View?.Repaint();
+            var (row, column) = CursorOnScreen();
+            menu.Show(view.Screen, row + 1, column);
+            view.DrawFrame();
+        }
+
         private void RunBound(string command)
         {
             var words = Words(command);
@@ -1079,6 +1144,12 @@ internal static class ServerUi
                     return;
                 case ["copy-mode", ..]:
                     CopyMode();
+                    return;
+                case ["paste-buffer", ..]:
+                    PasteBuffer();
+                    return;
+                case ["choose-buffer", ..]:
+                    ChooseBuffer();
                     return;
                 case ["confirm-before", "-p", var prompt, .. var asked] when asked.Length > 0:
                     Confirm(Question(prompt), string.Join(' ', asked.Select(Quoted)));
