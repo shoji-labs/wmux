@@ -21,7 +21,10 @@ and release it. The same holds in `panes/`: behaviour (placing children,
 dragging a border, selecting text) is a ShojiTty control's, and wmux gives
 it only tmux's look through a template. The window is a tree of
 `SplitContainer`s built from the server's layout cells; a dragged border
-comes back as `resize-cell <cell> <size>`.
+comes back as `resize-cell <cell> <size>`. The window and the status line
+under it are the screen's `Content`: a `Grid` of `*` and one row without
+borders, so ShojiTty places both and keeps them the terminal's size. wmux
+sets no element's `Bounds`.
 
 Where it stands: one server process (`wmux server`, the `Hub` in
 `src/server.rs`) holds every ConPTY session and gives each session, window
