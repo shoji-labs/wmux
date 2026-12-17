@@ -449,10 +449,16 @@ wingetcreate new https://github.com/shoji-labs/wmux/releases/download/v0.3.1/wmu
 
 Identifier is `HomeOps.wmux`. wmux ships a **portable zip**, so the manifest is
 `InstallerType: zip` with `NestedInstallerType: portable` and a
-`PortableCommandAlias` of `wmux`. The zip also holds `tmux.exe`, a copy of
-`wmux.exe` (a `PortableCommandAlias` is lost when winget cannot make links
-and adds the package directory to `PATH` instead), listed as a second nested
-file with the alias `tmux`.
+`PortableCommandAlias` of `wmux`. The zip also holds `tmux.exe`, a small
+program (`tmux/`, its own crate) that starts the `wmux.exe` beside it with
+the same arguments and returns its exit code; a file, not only an alias,
+because a `PortableCommandAlias` is lost when winget cannot make links and
+adds the package directory to `PATH` instead. It is listed as a second
+nested file with the alias `tmux`. WinGet Releaser copies the previous version's
+`NestedInstallerFiles`, which named only `wmux.exe`, so the release job runs
+`scripts/Set-WingetCommandAlias.ps1` after it: that commits the full list to
+the pull request's branch. Both exes must exit 0 when run with no arguments,
+because winget's validator runs every listed file that way.
 
 Two settings that are easy to get wrong:
 
