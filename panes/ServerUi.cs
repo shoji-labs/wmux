@@ -211,6 +211,10 @@ internal static class ServerUi
         {
             _keys = keys;
             (_prefix, _prefixName) = keys.PrefixKey is { } prefix ? (prefix.Key, prefix.Name) : _startPrefix;
+            foreach (var client in Clients.Values)
+            {
+                client.ApplyStatusOptions();
+            }
         });
     }
 
@@ -522,6 +526,12 @@ internal static class ServerUi
         // draws them. ShojiTty places both and keeps them the terminal's size.
         private readonly Grid _screen = new() { RowDefinitions = $"*,{StatusRows}", ShowBorders = false };
 
+        // Where the window and the status line are, as the status options
+        // (status, status-position) put them.
+        private int _windowRow = WindowRow;
+        private int _statusRow = StatusRow;
+        private bool _statusShown = true;
+
         // The window as the server divided it: an element for each of its cells, in their order.
         private Element[] _cells = [];
         private string _division = string.Empty;
@@ -554,6 +564,34 @@ internal static class ServerUi
             _status.Activated += OnWindowClicked;
             ShowStatus(shown);
             ShowWindow(shown);
+            ApplyStatusOptions();
+        }
+
+        // tmux's status, status-position and status-style (with status-bg and
+        // status-fg before it): whether the status line shows, at the top or
+        // the bottom, and its colours. The window takes the rest.
+        public void ApplyStatusOptions()
+        {
+            _statusShown = !string.Equals(_keys.Option("status"), "off", StringComparison.OrdinalIgnoreCase);
+            var top = string.Equals(_keys.Option("status-position"), "top", StringComparison.OrdinalIgnoreCase);
+            var rows = _statusShown ? StatusRows : 0;
+            _screen.RowDefinitions = top ? $"{rows},*" : $"*,{rows}";
+            (_windowRow, _statusRow) = top ? (StatusRow, WindowRow) : (WindowRow, StatusRow);
+
+            if (_status is { } status)
+            {
+                Grid.SetRow(status, _statusRow);
+                var style = StatusStyle;
+                style = style with { Background = TmuxStyle.ColorOf(_keys.Option("status-bg") ?? string.Empty) ?? style.Background };
+                style = style with { Foreground = TmuxStyle.ColorOf(_keys.Option("status-fg") ?? string.Empty) ?? style.Foreground };
+                status.BarStyle = TmuxStyle.Apply(style, _keys.Option("status-style"));
+            }
+
+            if (_cells.Length > 0)
+            {
+                Grid.SetRow(_cells[0], _windowRow);
+            }
+
             ClaimArea();
         }
 
@@ -568,7 +606,7 @@ internal static class ServerUi
 
             unsafe
             {
-                _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - StatusRows));
+                _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - (_statusShown ? StatusRows : 0)));
             }
 
             view.Screen.UpdateLayout();
@@ -708,7 +746,7 @@ internal static class ServerUi
             if (cells.Length > 0)
             {
                 var next = 0;
-                _screen.Add(CellElement(cells, ref next), WindowRow, OnlyColumn);
+                _screen.Add(CellElement(cells, ref next), _windowRow, OnlyColumn);
             }
         }
 

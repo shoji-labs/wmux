@@ -199,6 +199,9 @@ holds tmux's commands:
 | `source-file [-q] FILE` | Reads another file, or the same one again into a running server |
 | `bind x confirm-before -p "kill-pane #P? (y/n)" kill-pane` | A binding that asks first, in a menu by the cursor |
 | `set -g display-panes-time MS` | How long `Ctrl-B q` shows the pane numbers (1000) |
+| `set -g status off` | No status line; the window takes its row |
+| `set -g status-position top` | The status line at the top |
+| `set -g status-style "fg=white,bg=colour235,bold"` | The status line's colours, as tmux writes them (`status-bg` and `status-fg` too): names, `brightred`, `colour123`, `#1e90ff` |
 | `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
 
 Your bindings come first in the `Ctrl-B` menu, with the command they run.
