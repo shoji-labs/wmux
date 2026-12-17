@@ -102,6 +102,11 @@ internal static class ServerUi
     /// <summary>Rows the status line takes, at the bottom as in tmux.</summary>
     private const int StatusRows = 1;
 
+    // The screen's two rows: the window, then the status line under it.
+    private const int WindowRow = 0;
+    private const int StatusRow = 1;
+    private const int OnlyColumn = 0;
+
     /// <summary>
     /// The pane controller's own prefix, moved to a chord no one types: wmux's
     /// prefix is decided before a key reaches the pane.
@@ -417,6 +422,10 @@ internal static class ServerUi
         private readonly Dictionary<uint, (TerminalPane Pane, IDisposable? Showing)> _panes = [];
         private readonly ActivePaneBorders _borders = new();
 
+        // The screen: the window above the status line, touching it as tmux
+        // draws them. ShojiTty places both and keeps them the terminal's size.
+        private readonly Grid _screen = new() { RowDefinitions = $"*,{StatusRows}", ShowBorders = false };
+
         // The window as the server divided it: an element for each of its cells, in their order.
         private Element[] _cells = [];
         private string _division = string.Empty;
@@ -434,7 +443,8 @@ internal static class ServerUi
         {
             View = view;
             view.InputHandler = OnInput;
-            _status = view.Screen.Add(new TaskBar { Position = TaskBarPosition.BottomLeft, BarStyle = StatusStyle });
+            view.Screen.Content = _screen;
+            _status = _screen.Add(new TaskBar { Position = TaskBarPosition.BottomLeft, BarStyle = StatusStyle }, StatusRow, OnlyColumn);
             _status.Activated += OnWindowClicked;
             ShowStatus(shown);
             ShowWindow(shown);
@@ -453,11 +463,6 @@ internal static class ServerUi
             unsafe
             {
                 _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - StatusRows));
-            }
-
-            if (_status is not null)
-            {
-                _status.Bounds = new Rect(Math.Max(0, view.Size.Height - StatusRows), 0, StatusRows, view.Size.Width);
             }
 
             view.Screen.UpdateLayout();
@@ -557,14 +562,14 @@ internal static class ServerUi
             _panes.Clear();
             if (_cells.Length > 0)
             {
-                view.Screen.Remove(_cells[0]);
+                _screen.Remove(_cells[0]);
             }
 
             _cells = new Element[cells.Length];
             if (cells.Length > 0)
             {
                 var next = 0;
-                view.Screen.Add(CellElement(cells, ref next));
+                _screen.Add(CellElement(cells, ref next), WindowRow, OnlyColumn);
             }
         }
 
@@ -592,7 +597,8 @@ internal static class ServerUi
             return _cells[index] = split;
         }
 
-        // Every cell takes the size the server gave it; the window's own cell, its place too.
+        // Every divided cell's part takes the size the server gave it; the
+        // window's own cell fills its row of the screen.
         private void Size(LayoutCell[] cells)
         {
             for (var index = 0; index < cells.Length; index++)
@@ -601,10 +607,6 @@ internal static class ServerUi
                 if (element.Parent is SplitContainer split)
                 {
                     split.Resize(element, split.Orientation == SplitOrientation.Columns ? cell.Columns : cell.Rows);
-                }
-                else
-                {
-                    element.Bounds = new Rect(cell.Top, cell.Left, cell.Rows, cell.Columns);
                 }
             }
         }
