@@ -14,8 +14,11 @@ Windows allows; a difference from tmux is a bug unless this file says why.
 Whatever draws on, or reads from, the attached terminal (panes, borders, the
 status line, mouse and keys, focus) is ShojiTty's: its controls, its UI
 thread, its input parser, hosted in `wmux-panes.dll`. Rust keeps the
-sessions, the ConPTYs, the pipes, the screen model for reattach and
-`capture-pane`, and the tmux commands. Do not write a renderer, a control
+sessions, the ConPTYs, the pipes and the tmux commands. Each pane's screen
+and history are ShojiTty's too (`RelayedProgram.Model`): ShojiTty draws a
+reattaching client from it, scrolls it with the wheel and selects in it,
+and `capture` reads it through the library's exports. wmux has no
+terminal model of its own. Do not write a renderer, a control
 or an input decoder in Rust; when ShojiTty lacks one, add it to ShojiTty
 and release it. The same holds in `panes/`: behaviour (placing children,
 dragging a border, selecting text) is a ShojiTty control's, and wmux gives
@@ -88,7 +91,7 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/protocol.rs` | Length-prefixed frame codec. Hand-rolled; no serde. |
 | `src/pipe.rs` | Named pipe listener and connection, overlapped I/O. |
 | `src/session.rs` | Name validation, pipe paths, discovery, user SID. |
-| `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY + vt100 model) or `Backend::Legacy`, client fanout. |
+| `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY; its screen is the UI's) or `Backend::Legacy`, client fanout. |
 | `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
 | `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
 | `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
@@ -120,10 +123,14 @@ and before the server existed the process exit did all of this.
 
 ## Panes
 
-**A pane's output reaches its model on the UI thread, in draw order.** The
-UI posts each chunk, and on its thread feeds the server's vt100 model first
-(the `modeled` callback), then draws it. A pane shown later starts from the
-model's screen, so the two must never be fed in different orders.
+**A pane's screen lives on the UI thread.** The UI posts each chunk of
+output to the pane's `RelayedProgram`, which keeps the screen and history
+and draws it. `capture` and a kept session's last screen are read with
+`wmux_ui_pane_text`, `wmux_ui_pane_snapshot` and `wmux_ui_pane_screen`,
+which wait (up to 5 s) for the UI thread. Never call them while holding a
+lock that a UI callback takes (a session's, a pane's): the UI thread could
+be waiting on it, and the read would time out. The title comes the other
+way, pushed by the UI (`pane_titled`), so `list-panes` never waits.
 
 **Layout stays in Rust; drawing is the UI's.** tmux's layout is session
 state that `list-panes` needs with no client attached. Rust sends each
@@ -178,8 +185,8 @@ sends when the window closes never reaches it. `CREATE_BREAKAWAY_FROM_JOB` is
 also attempted so it escapes an SSH session's job object; when breakaway is
 refused we warn on stderr rather than silently downgrading.
 
-**vt100 takes `(rows, cols)`, ConPTY's `PtySize` is a struct.** Easy to
-transpose. The wire protocol carries `(cols, rows)`.
+**ShojiTty's `ScreenModel` takes `(rows, columns)`, ConPTY's `PtySize` is a
+struct.** Easy to transpose. The wire protocol carries `(cols, rows)`.
 
 **`capture --wait-for` matches the echoed command, not just its output.** The
 screen holds both. Waiting on a literal that appears in the text you sent
@@ -350,12 +357,6 @@ case register winget's link: the versioned package directory changes on every
 upgrade. A source build must not silently register an older installed wmux.
 
 ## Other gotchas
-
-**vt100 0.15 panics on a scrollback offset larger than the screen.**
-`Grid::visible_rows` computes `rows - scrollback_offset` unchecked.
-`Snapshot::from_vt100` temporarily grows the model by the history it wants
-(blank rows at the bottom, width unchanged, so nothing reflows) and shrinks it
-back. Do not "simplify" this into paging with `set_scrollback`.
 
 **pwsh prints no colour when `NO_COLOR` is set**, and some environments set it
 (Claude Code does). The e2e helper removes it from the server's environment;

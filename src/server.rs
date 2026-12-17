@@ -3,13 +3,14 @@
 //!
 //! Two backends host the program:
 //!
-//! * **ConPTY** (the default). The server keeps a `vt100::Parser` fed with
-//!   everything the pty emits. That parser is the reason reattach works at
-//!   all: ConPTY hands us a stream of VT bytes, and once those bytes have gone
-//!   past there is no way to ask Windows what the screen currently looks like.
-//!   By replaying the stream into a terminal model we can render the *current*
-//!   screen for a client that shows up ten minutes later.
-//!   The same model also serves a **default-terminal handoff**, where Windows
+//! * **ConPTY** (the default). Everything the pty emits goes to the UI
+//!   (`wmux-panes.dll`), whose ShojiTty screen model keeps each pane's screen
+//!   and history. That model is the reason reattach works at all: ConPTY
+//!   hands us a stream of VT bytes, and once those bytes have gone past there
+//!   is no way to ask Windows what the screen currently looks like. The UI
+//!   draws the *current* screen for a client that shows up ten minutes later,
+//!   and `capture` reads it there ([`server_ui::Ui::pane_text`]).
+//!   The same path also serves a **default-terminal handoff**, where Windows
 //!   Terminal's OpenConsole is the pseudoconsole and wmux only receives its
 //!   pipes; see [`crate::handoff`].
 //! * **Legacy console** (`--legacy`). A real conhost with a hidden window, for
@@ -32,17 +33,9 @@ use crate::protocol::{
     Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg, SplitWindow,
     Tree, WindowFacts,
 };
-use crate::server_ui::{self, Selection};
+use crate::server_ui;
 use crate::session;
-use crate::snapshot::{cells, Snapshot};
-
-/// How much scrollback the session model retains, in lines.
-const SCROLLBACK_LINES: usize = 10_000;
-
-/// What a screen model holds after a vt100 panic emptied it, so a capture or
-/// an attach shows why the screen is gone instead of a blank.
-const MODEL_RESET_NOTICE: &str =
-    "[wmux: this screen was lost to an internal error; it fills again as the program draws]";
+use crate::snapshot::Snapshot;
 
 /// Read chunk for pty output.
 const PTY_CHUNK: usize = 8 * 1024;
@@ -135,96 +128,20 @@ impl PtyControl for OwnedPty {
     }
 }
 
-/// A pane's screen model, keeping the title its program gave itself.
-type Model = vt100::Parser<PaneTitle>;
-
-/// The title a program set with OSC 0 or 2, as tmux keeps `pane_title`.
-#[derive(Default)]
-struct PaneTitle {
-    title: String,
-    /// Set when the title changed, until the UI is told.
-    changed: bool,
-}
-
-impl vt100::Callbacks for PaneTitle {
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        let title = String::from_utf8_lossy(title);
-        if self.title != title {
-            self.title = title.into_owned();
-            self.changed = true;
-        }
-    }
-}
-
-/// An empty screen model with `title`. vt100 takes (rows, cols).
-fn new_model(cols: u16, rows: u16, title: String) -> Model {
-    let title = PaneTitle {
-        title,
-        changed: false,
-    };
-    vt100::Parser::new_with_callbacks(cells(rows), cells(cols), SCROLLBACK_LINES, title)
-}
-
 struct Pty {
-    parser: Mutex<Model>,
     writer: Mutex<Box<dyn std::io::Write + Send>>,
     control: Mutex<Box<dyn PtyControl>>,
     size: Mutex<(u16, u16)>,
 }
 
 impl Pty {
-    /// Runs `f` against the screen model without letting a vt100 panic take
-    /// the session down with it.
-    ///
-    /// vt100 0.15 panicked on a write over a wide character that a narrower
-    /// size had cut in half. That panic killed the pane's pump thread while
-    /// the parser's mutex was held: the mutex poisoned, every later lock
-    /// panicked too, the pty was never read again, and the program blocked on
-    /// its next write for good (#17).
-    ///
-    /// A panic inside `f` is caught instead: the model is rebuilt at the size
-    /// the session has now, holding only [`MODEL_RESET_NOTICE`], and `None`
-    /// comes back, so the pump keeps reading and the screen fills again as
-    /// the program draws. Keep `f` small: on a panic everything it did is
-    /// lost.
-    fn with_parser<R>(&self, f: impl FnOnce(&mut Model) -> R) -> Option<R> {
-        // The size first, its lock dropped before the model's is taken: no
-        // path holds both, so the two mutexes can never be taken inverted.
-        let (cols, rows) = *self.size.lock().unwrap_or_else(|e| e.into_inner());
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut parser))) {
-            Ok(r) => Some(r),
-            Err(panic) => {
-                let title = std::mem::take(&mut parser.callbacks_mut().title);
-                *parser = new_model(cols, rows, title);
-                parser.process(MODEL_RESET_NOTICE.as_bytes());
-                parser.process(b"\r\n");
-                let said = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("nothing");
-                log(&format!(
-                    "vt100 panicked ({said}); screen model reset to {cols}x{rows}"
-                ));
-                None
-            }
-        }
-    }
-
-    /// Gives the pane a new size and the model with it. False when the pane
-    /// already had that size.
+    /// Gives the pane a new size. False when the pane already had that size.
     fn sized(&self, cols: u16, rows: u16) -> bool {
-        {
-            let mut size = self.size.lock().unwrap();
-            if *size == (cols, rows) {
-                return false;
-            }
-            *size = (cols, rows);
+        let mut size = self.size.lock().unwrap();
+        if *size == (cols, rows) {
+            return false;
         }
-        // vt100 takes (rows, cols). A panic here rebuilds the model at the
-        // size just stored, which is what the console has.
-        self.with_parser(|p| p.set_size(cells(rows), cells(cols)));
+        *size = (cols, rows);
         true
     }
 }
@@ -261,6 +178,8 @@ struct Pane {
     /// When the pane last became the active one of its window: of the panes
     /// beside another, `select-pane -L` and the like pick the latest.
     active_at: AtomicU64,
+    /// The title its program gave itself, as the UI read it from its output.
+    title: Mutex<String>,
 }
 
 /// Counts the times a pane became active, across the server.
@@ -299,6 +218,7 @@ impl Pane {
             exited: Mutex::new(None),
             killed: AtomicBool::new(false),
             active_at: AtomicU64::new(0),
+            title: Mutex::new(String::new()),
         });
         // A pseudoconsole's output is drawn by the UI; a hidden real
         // console has none to draw.
@@ -310,70 +230,39 @@ impl Pane {
         pane
     }
 
-    /// The program wrote `chunk`. The UI draws it wherever it is shown and
-    /// then has the model take it ([`UiPeers::modeled`]), so a terminal that
-    /// starts showing the pane draws exactly what the model holds.
-    fn wrote(&self, pty: &Pty, chunk: &[u8]) {
-        match server_ui::running() {
-            Some(ui) => ui.pane_output(self.id, chunk),
-            None => {
-                pty.with_parser(|p| p.process(chunk));
-            }
+    /// The program wrote `chunk`: the UI draws it wherever the pane is shown
+    /// and keeps it in the pane's screen and history.
+    fn wrote(&self, chunk: &[u8]) {
+        if let Some(ui) = server_ui::running() {
+            ui.pane_output(self.id, chunk);
         }
-    }
-
-    /// Takes what the program wrote into the model: on the UI thread, in the
-    /// order the UI draws it. True when it changed the pane's title.
-    fn model(&self, chunk: &[u8]) -> bool {
-        let Backend::Pty(pty) = &self.backend else {
-            return false;
-        };
-        pty.with_parser(|p| {
-            p.process(chunk);
-            std::mem::take(&mut p.callbacks_mut().changed)
-        })
-        .unwrap_or(false)
     }
 
     /// The title the program gave itself; empty when it gave none.
     fn title(&self) -> String {
-        match &self.backend {
-            Backend::Pty(pty) => pty
-                .with_parser(|p| p.callbacks().title.clone())
-                .unwrap_or_default(),
-            Backend::Legacy(_) => String::new(),
-        }
+        self.title.lock().unwrap().clone()
     }
 
-    /// The escape sequences that draw the pane's screen from a blank one.
+    /// The UI, which keeps a pseudoconsole pane's screen, or why it is not
+    /// running.
+    fn screens() -> Result<&'static server_ui::Ui> {
+        server_ui::running().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the screen is kept by wmux-panes.dll, which is not running: {}",
+                server_ui::failure().unwrap_or("it was not started")
+            )
+        })
+    }
+
+    /// The escape sequences that draw the pane's screen on a terminal of its
+    /// size, as the UI keeps it; empty for a hidden real console.
     fn screen(&self) -> Vec<u8> {
         match &self.backend {
-            Backend::Pty(pty) => pty
-                .with_parser(|p| screen_bytes(p.screen()))
+            Backend::Pty(_) => Pane::screens()
+                .ok()
+                .and_then(|ui| ui.pane_screen(self.id))
                 .unwrap_or_default(),
             Backend::Legacy(_) => Vec::new(),
-        }
-    }
-
-    /// The pane's screen `offset` rows back in its history, as tmux's copy
-    /// mode shows it, and the offset shown (as far back as the history goes).
-    fn history(&self, offset: usize) -> (Vec<u8>, usize) {
-        match &self.backend {
-            Backend::Pty(pty) => pty
-                .with_parser(|p| history_bytes(p, offset))
-                .unwrap_or_default(),
-            Backend::Legacy(_) => (Vec::new(), 0),
-        }
-    }
-
-    /// The pane's screen `offset` rows back with `selection` shown as
-    /// selected, and the text selected.
-    fn selected(&self, offset: usize, selection: Selection) -> (Vec<u8>, String) {
-        match &self.backend {
-            Backend::Pty(pty) => pty
-                .with_parser(|p| selected_bytes(p, offset, selection))
-                .unwrap_or_default(),
-            Backend::Legacy(_) => (Vec::new(), String::new()),
         }
     }
 
@@ -485,9 +374,10 @@ impl Pane {
 
     fn snapshot(&self, scrollback: usize) -> Result<Snapshot> {
         match &self.backend {
-            Backend::Pty(pty) => pty
-                .with_parser(|p| Snapshot::from_vt100(p, scrollback))
-                .context("the screen model was reset by a vt100 panic"),
+            Backend::Pty(_) => Pane::screens()?
+                .pane_cells(self.id, scrollback)
+                .and_then(|cells| Snapshot::from_cells(&cells))
+                .context("the UI did not give the pane's screen"),
             Backend::Legacy(legacy) => legacy.snapshot(scrollback),
         }
     }
@@ -495,9 +385,12 @@ impl Pane {
     /// The visible screen as plain text, for callers with no terminal.
     fn capture_text(&self) -> String {
         match &self.backend {
-            Backend::Pty(pty) => pty
-                .with_parser(|p| p.screen().contents())
-                .unwrap_or_else(|| MODEL_RESET_NOTICE.to_string()),
+            Backend::Pty(_) => Pane::screens()
+                .and_then(|ui| {
+                    ui.pane_text(self.id)
+                        .context("the UI did not give the pane's screen")
+                })
+                .unwrap_or_else(|e| format!("[wmux: {e:#}]")),
             Backend::Legacy(legacy) => legacy
                 .snapshot(0)
                 .map(|s| s.to_text())
@@ -520,83 +413,6 @@ impl Pane {
             title: self.title(),
         }
     }
-}
-
-/// The escape sequences that draw `screen` from a blank one: the contents,
-/// and the input modes the program asked for.
-fn screen_bytes(screen: &vt100::Screen) -> Vec<u8> {
-    const ERASED: &[u8] = b"\x1b[0m\x1b[H\x1b[2J";
-    let mut bytes = ERASED.to_vec();
-    bytes.extend(screen.state_formatted().into_bytes());
-    bytes
-}
-
-/// The screen `offset` rows back, with tmux's copy-mode position marker,
-/// `[offset/history]`, at the top right in its default `mode-style`
-/// (black on yellow). The model is left showing the live screen.
-fn history_bytes(parser: &mut Model, offset: usize) -> (Vec<u8>, usize) {
-    let (bytes, shown, _) = scrolled_bytes(parser, offset, None);
-    (bytes, shown)
-}
-
-/// The screen `offset` rows back with `selection` shown reversed, as a
-/// terminal shows what the mouse chose, and the text it holds.
-fn selected_bytes(parser: &mut Model, offset: usize, selection: Selection) -> (Vec<u8>, String) {
-    let (bytes, _, text) = scrolled_bytes(parser, offset, Some(selection));
-    (bytes, text)
-}
-
-/// The screen `offset` rows back (no further than the history goes: the
-/// offset shown is returned), a selection reversed on it with its text, and
-/// the position marker when it is scrolled back.
-fn scrolled_bytes(
-    parser: &mut Model,
-    offset: usize,
-    selection: Option<Selection>,
-) -> (Vec<u8>, usize, String) {
-    const ERASED: &[u8] = b"\x1b[0m\x1b[H\x1b[2J\x1b[?25l";
-    const MODE_STYLE: &str = "\x1b[30;43m";
-    // vt100 goes no further back than the history it has.
-    parser.screen_mut().set_scrollback(SCROLLBACK_LINES);
-    let history = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(offset.min(history));
-    let shown = parser.screen().scrollback();
-    let mut bytes = ERASED.to_vec();
-    bytes.extend(parser.screen().contents_formatted().into_bytes());
-    let text = selection
-        .map(|selection| reverse_selected(parser.screen(), selection, &mut bytes))
-        .unwrap_or_default();
-    parser.screen_mut().set_scrollback(0);
-    if shown > 0 {
-        let marker = format!("[{shown}/{history}]");
-        let cols = usize::from(parser.screen().size().1.get());
-        let column = cols.saturating_sub(marker.len()) + 1; // 1-based
-        bytes.extend(format!("\x1b[1;{column}H{MODE_STYLE}{marker}\x1b[0m").into_bytes());
-    }
-    (bytes, shown, text)
-}
-
-/// Draws the selected cells of `screen` again, reversed, after what `bytes`
-/// already draws; the text they hold, a line per row, without the blanks
-/// after each line's last character.
-fn reverse_selected(screen: &vt100::Screen, selection: Selection, bytes: &mut Vec<u8>) -> String {
-    const REVERSED: &str = "\x1b[7m";
-    let (rows, cols) = screen.size();
-    let mut lines = Vec::new();
-    for (row, first, last) in selection.spans(rows.get(), cols.get()) {
-        let mut line = String::new();
-        for col in first..=last {
-            match screen.cell(row, col) {
-                Some(cell) if cell.is_wide_continuation() => {}
-                Some(cell) if cell.has_contents() => line.push_str(cell.contents()),
-                _ => line.push(' '),
-            }
-        }
-        let (at_row, at_column) = (row + 1, first + 1); // 1-based
-        bytes.extend(format!("\x1b[{at_row};{at_column}H{REVERSED}{line}\x1b[0m").into_bytes());
-        lines.push(line.trim_end().to_string());
-    }
-    lines.join("\r\n")
 }
 
 /// A window of a session.
@@ -1723,32 +1539,10 @@ impl server_ui::Server for UiPeers {
         }
     }
 
-    fn pane_screen(&self, pane: u32) -> Vec<u8> {
-        UiPeers::pane(pane)
-            .map(|pane| pane.screen())
-            .unwrap_or_default()
-    }
-
-    fn modeled(&self, pane: u32, bytes: &[u8]) -> bool {
-        UiPeers::pane(pane).is_some_and(|pane| pane.model(bytes))
-    }
-
-    fn pane_title(&self, pane: u32) -> String {
-        UiPeers::pane(pane)
-            .map(|pane| pane.title())
-            .unwrap_or_default()
-    }
-
-    fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize) {
-        UiPeers::pane(pane)
-            .map(|pane| pane.history(offset))
-            .unwrap_or_default()
-    }
-
-    fn pane_selected(&self, pane: u32, offset: usize, selection: Selection) -> (Vec<u8>, String) {
-        UiPeers::pane(pane)
-            .map(|pane| pane.selected(offset, selection))
-            .unwrap_or_default()
+    fn pane_titled(&self, pane: u32, title: &str) {
+        if let Some(pane) = UiPeers::pane(pane) {
+            *pane.title.lock().unwrap() = title.to_string();
+        }
     }
 
     fn window_area(&self, client: u32, cols: u16, rows: u16) {
@@ -2053,14 +1847,13 @@ fn foreign_pane(
     let rows = rows.max(1);
     let mut control = pty.control;
     // The console was created at whatever size its program asked for. Make it
-    // agree with the model before the first byte is parsed.
+    // agree with the pane before the first byte is drawn.
     if let Err(e) = control.resize(cols, rows) {
         log(&format!("initial resize to {cols}x{rows} failed: {e:#}"));
     }
     let pane = Pane::new(
         seat,
         Backend::Pty(Box::new(Pty {
-            parser: Mutex::new(new_model(cols, rows, String::new())),
             writer: Mutex::new(pty.writer),
             control: Mutex::new(control),
             size: Mutex::new((cols, rows)),
@@ -2171,7 +1964,6 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
     let pane = Pane::new(
         seat,
         Backend::Pty(Box::new(Pty {
-            parser: Mutex::new(new_model(cols, rows, String::new())),
             writer: Mutex::new(writer),
             control: Mutex::new(Box::new(OwnedPty {
                 master: Some(pair.master),
@@ -2222,20 +2014,17 @@ fn start_legacy(program: &Program, history: u16, seat: Seat) -> Result<Arc<Pane>
     Ok(pane)
 }
 
-/// Streams pty output to the UI, which draws it and has the model take it.
+/// Streams pty output to the UI, which draws it and keeps the pane's screen.
 fn spawn_pty_pump(
     pane: Arc<Pane>,
     mut reader: Box<dyn Read + Send>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let Backend::Pty(pty) = &pane.backend else {
-            return;
-        };
         let mut buf = vec![0u8; PTY_CHUNK];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => pane.wrote(pty, &buf[..n]),
+                Ok(n) => pane.wrote(&buf[..n]),
                 Err(e) => {
                     log(&format!("pty read failed: {e}"));
                     break;
@@ -2494,64 +2283,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pane_s_history_is_shown_as_far_back_as_it_goes_with_tmux_s_marker() {
-        const COLS: u16 = 20;
-        const ROWS: u16 = 3;
-        const LINES: usize = 5;
-        const HISTORY: usize = LINES - ROWS as usize; // the lines that scrolled off
-        const FURTHER_THAN_IT_GOES: usize = 10;
-        const OLDEST: &str = "line-1";
-        let mut model = new_model(COLS, ROWS, String::new());
-        let written = (1..=LINES)
-            .map(|line| format!("line-{line}"))
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        model.process(written.as_bytes());
-
-        let (bytes, shown) = history_bytes(&mut model, FURTHER_THAN_IT_GOES);
-        let drawn = String::from_utf8_lossy(&bytes);
-
-        assert_eq!(shown, HISTORY);
-        assert!(drawn.contains(OLDEST), "{drawn:?}");
-        assert!(
-            drawn.contains(&format!("[{HISTORY}/{HISTORY}]")),
-            "{drawn:?}"
-        );
-        assert_eq!(
-            model.screen().scrollback(),
-            0,
-            "the model shows the live screen"
-        );
-    }
-
-    #[test]
-    fn a_selection_is_drawn_reversed_and_gives_the_text_it_covers() {
-        const COLS: u16 = 20;
-        const ROWS: u16 = 3;
-        const NOT_SCROLLED: usize = 0;
-        const UPPER: &str = "first line";
-        const LOWER: &str = "second";
-        const FROM: u16 = 6; // where "line" starts in `UPPER`
-        const UP_TO: u16 = 2; // the "c" of `LOWER`
-        const REVERSED: &str = "\x1b[7m";
-        let mut model = new_model(COLS, ROWS, String::new());
-        model.process(format!("{UPPER}\r\n{LOWER}").as_bytes());
-        let selection = Selection {
-            anchor: (0, FROM),
-            focus: (1, UP_TO),
-            block: false,
-        };
-
-        let (bytes, text) = selected_bytes(&mut model, NOT_SCROLLED, selection);
-        let drawn = String::from_utf8_lossy(&bytes);
-
-        let upper = &UPPER[usize::from(FROM)..];
-        let lower = &LOWER[..=usize::from(UP_TO)];
-        assert_eq!(text, format!("{upper}\r\n{lower}"));
-        assert!(drawn.contains(&format!("{REVERSED}{lower}")), "{drawn:?}");
-    }
-
-    #[test]
     fn resize_pane_takes_tmux_s_arguments() {
         const CURRENT: u32 = 3;
         const NAMED: u32 = 7;
@@ -2574,98 +2305,5 @@ mod tests {
         );
         assert!(ResizePane::parse(&["5"], CURRENT).is_err(), "no direction");
         assert!(ResizePane::parse(&["-R", "far"], CURRENT).is_err());
-    }
-
-    struct StubControl;
-
-    impl PtyControl for StubControl {
-        fn resize(&mut self, _cols: u16, _rows: u16) -> Result<()> {
-            Ok(())
-        }
-        fn kill(&mut self) {}
-    }
-
-    /// A `Pty` whose pty side is stubbed: these tests only use the model.
-    fn pty(cols: u16, rows: u16) -> Pty {
-        Pty {
-            parser: Mutex::new(new_model(cols, rows, String::new())),
-            writer: Mutex::new(Box::new(Vec::<u8>::new()) as Box<dyn std::io::Write + Send>),
-            control: Mutex::new(Box::new(StubControl) as Box<dyn PtyControl>),
-            size: Mutex::new((cols, rows)),
-        }
-    }
-
-    /// A panic inside the model must neither escape nor poison the lock: the
-    /// model comes back holding only the notice and the next use succeeds.
-    /// Before `with_parser` that panic killed the pump thread and froze the
-    /// session for good (#17).
-    #[test]
-    fn a_panicking_model_use_rebuilds_the_model_and_survives() {
-        const ROWS: u16 = 24;
-        // Wide enough that the notice is one row.
-        let cols = MODEL_RESET_NOTICE.len() as u16 + 1;
-        const LOST: &[u8] = b"hello";
-        let pty = pty(cols, ROWS);
-        assert!(
-            pty.with_parser(|p| {
-                p.process(LOST);
-                panic!("a panic inside vt100");
-            })
-            .is_none(),
-            "the caller sees the panic as None"
-        );
-
-        let text = pty
-            .with_parser(|p| p.screen().contents())
-            .expect("the next lock is not poisoned");
-        assert_eq!(text.trim_end(), MODEL_RESET_NOTICE);
-    }
-
-    /// The rebuilt model follows the size the session has now, so a program
-    /// that repaints repaints to what the terminal actually is.
-    #[test]
-    fn the_rebuilt_model_takes_the_current_size() {
-        const BUILT: (u16, u16) = (80, 24);
-        const CURRENT: (u16, u16) = (100, 30);
-        let (current_cols, current_rows) = CURRENT;
-        let pty = pty(BUILT.0, BUILT.1);
-        *pty.size.lock().unwrap() = CURRENT;
-        assert!(pty
-            .with_parser(|p| {
-                p.process(b"x");
-                panic!("a panic inside vt100");
-            })
-            .is_none());
-
-        // vt100 gives (rows, cols).
-        let (rows, cols) = pty.with_parser(|p| p.screen().size()).unwrap();
-        assert_eq!((cols.get(), rows.get()), (current_cols, current_rows));
-    }
-
-    /// The input behind #17: a narrower size cuts a wide character in half
-    /// at the right edge, and the program then writes over what is left of
-    /// it. The model must take that and keep the screen, not be reset.
-    #[test]
-    fn writing_over_a_wide_character_cut_by_a_resize_keeps_the_screen() {
-        const ROWS: u16 = 2;
-        const KEPT: &str = "あ";
-        const CUT: &str = "い";
-        const WIDE_CELLS: u16 = 2;
-        const FULL_COLS: u16 = 2 * WIDE_CELLS;
-        // One column short: the left half of `CUT` becomes the last cell.
-        const CUT_COLS: u16 = FULL_COLS - 1;
-        const OVER: &str = "x";
-        let pty = pty(FULL_COLS, ROWS);
-        pty.with_parser(|p| p.process(format!("{KEPT}{CUT}").as_bytes()))
-            .expect("two wide characters fill the row");
-
-        assert!(pty.sized(CUT_COLS, ROWS), "the size changed");
-        // Cursor positions are 1-based, so the last column is `CUT_COLS`.
-        let over_the_cut_half = format!("\x1b[1;{CUT_COLS}H{OVER}");
-        pty.with_parser(|p| p.process(over_the_cut_half.as_bytes()))
-            .expect("the model takes a write over half a wide character");
-
-        let text = pty.with_parser(|p| p.screen().contents()).unwrap();
-        assert_eq!(text.trim_end(), format!("{KEPT}{OVER}"));
     }
 }

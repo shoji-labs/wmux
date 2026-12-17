@@ -9,10 +9,8 @@
 //! that is what a legacy program actually writes: the low nibble is the
 //! foreground colour, the high nibble the background, each `IRGB` (bit 3 is
 //! intensity, then red, green, blue). `0x1E` is bright yellow on blue. ConPTY
-//! sessions are converted to the same encoding from the vt100 model, mapping
+//! sessions are converted to the same encoding from the UI's screen model, mapping
 //! 256-colour and RGB values to the nearest of the 16.
-
-use std::num::NonZeroU16;
 
 /// One character cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,98 +207,107 @@ impl Snapshot {
         })
     }
 
-    /// Builds a snapshot from the vt100 model of a ConPTY session.
-    ///
-    /// `scrollback` rows of history above the screen are included when the
-    /// model has them. vt100 only exposes history through its scrollback
-    /// *offset*, so this pages the view upward and restores it afterwards.
-    pub fn from_vt100<CB: vt100::Callbacks>(
-        parser: &mut vt100::Parser<CB>,
-        scrollback: usize,
-    ) -> Snapshot {
-        let (model_rows, model_cols) = parser.screen().size();
-        let (rows, cols) = (model_rows.get(), model_cols.get());
-        let (cy, cx) = parser.screen().cursor_position();
-
-        let mut out: Vec<Cell> = Vec::new();
-        let want = scrollback.min((u16::MAX - rows) as usize);
-        let mut available = 0u16;
-        if want > 0 {
-            // vt100 clamps the offset to the history it has.
-            parser.screen_mut().set_scrollback(want);
-            let mut offset = parser.screen().scrollback();
-            available = offset as u16;
-            // At offset `n` the view starts `n` rows back, so its first rows
-            // are history, oldest first: a screenful at a time down to 0.
-            while offset > 0 {
-                parser.screen_mut().set_scrollback(offset);
-                let history_rows = offset.min(rows as usize) as u16;
-                for y in 0..history_rows {
-                    push_vt_row(&mut out, parser.screen(), y, cols);
-                }
-                offset -= history_rows as usize;
-            }
-            parser.screen_mut().set_scrollback(0);
+    /// Reads a pane's cells as the UI gives them (`PaneCells` in
+    /// `panes/PaneCells.cs`): a header of five little-endian u16s (columns,
+    /// rows, history rows, cursor column, cursor row), then each cell as its
+    /// character (u32), its foreground and background (each a colour kind,
+    /// an index and red, green, blue) and a byte of flags. `None` when the
+    /// bytes are not that.
+    pub fn from_cells(b: &[u8]) -> Option<Snapshot> {
+        const HEADER: usize = 10;
+        const COLOUR: usize = 5;
+        const CELL: usize = 4 + 2 * COLOUR + 1;
+        if b.len() < HEADER {
+            return None;
         }
-        for y in 0..rows {
-            push_vt_row(&mut out, parser.screen(), y, cols);
+        let u = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        let (cols, rows, history, cursor_x, cursor_y) = (u(0), u(2), u(4), u(6), u(8));
+        let body = &b[HEADER..];
+        if body.len() != usize::from(cols) * usize::from(rows) * CELL || history > rows {
+            return None;
         }
-
-        Snapshot {
+        let colour = |c: &[u8]| Colour::of(c[0], c[1], (c[2], c[3], c[4]));
+        let cells = body
+            .chunks_exact(CELL)
+            .map(|c| {
+                let ch = char::from_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .filter(|ch| *ch != '\0')
+                    .unwrap_or(' ');
+                let flags = c[CELL - 1];
+                let attr = console_attr(
+                    colour(&c[4..4 + COLOUR]),
+                    colour(&c[4 + COLOUR..4 + 2 * COLOUR]),
+                    flags & BOLD != 0,
+                    flags & INVERSE != 0,
+                );
+                Cell { ch, attr }
+            })
+            .collect();
+        Some(Snapshot {
             cols,
-            rows: rows + available,
-            history: available,
-            cursor_x: cx,
-            cursor_y: cy,
-            cells: out,
+            rows,
+            history,
+            cursor_x,
+            cursor_y,
+            cells,
+        })
+    }
+}
+
+/// A cell's flags as the UI gives them.
+const BOLD: u8 = 1;
+const INVERSE: u8 = 2;
+
+/// A cell's colour as the UI gives it (ShojiTty's `ColorKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Colour {
+    Default,
+    /// One of the 16, in ANSI order.
+    Basic(u8),
+    /// An entry of the 256-colour palette.
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl Colour {
+    fn of(kind: u8, index: u8, (r, g, b): (u8, u8, u8)) -> Colour {
+        match kind {
+            1 => Colour::Basic(index),
+            2 => Colour::Indexed(index),
+            3 => Colour::Rgb(r, g, b),
+            _ => Colour::Default,
         }
     }
 }
 
-/// A count of rows or columns as vt100 takes it: never zero.
-pub(crate) fn cells(count: u16) -> NonZeroU16 {
-    NonZeroU16::new(count).unwrap_or(NonZeroU16::MIN)
-}
-
-fn push_vt_row(out: &mut Vec<Cell>, screen: &vt100::Screen, y: u16, cols: u16) {
-    for x in 0..cols {
-        let cell = screen.cell(y, x);
-        let ch = cell
-            .map(|c| c.contents())
-            .and_then(|s| s.chars().next())
-            .unwrap_or(' ');
-        let attr = cell.map_or(DEFAULT_ATTR, vt_attr);
-        out.push(Cell { ch, attr });
-    }
-}
-
-/// Maps a vt100 cell's colours onto a console attribute byte.
-fn vt_attr(cell: &vt100::Cell) -> u8 {
-    let mut fg = match cell.fgcolor() {
-        vt100::Color::Default => 0x7,
+/// A cell's colours as a console attribute byte.
+fn console_attr(foreground: Colour, background: Colour, bold: bool, inverse: bool) -> u8 {
+    let mut fg = match foreground {
+        Colour::Default => 0x7,
         c => to_console16(c),
     };
-    let mut bg = match cell.bgcolor() {
-        vt100::Color::Default => 0x0,
+    let mut bg = match background {
+        Colour::Default => 0x0,
         c => to_console16(c),
     };
     // Bold on a basic colour is how most terminals show "bright".
-    if cell.bold() && fg < 8 {
+    if bold && fg < 8 {
         fg |= 8;
     }
-    if cell.inverse() {
+    if inverse {
         std::mem::swap(&mut fg, &mut bg);
     }
     (bg << 4) | fg
 }
 
 /// Converts an indexed or RGB colour to the nearest console colour.
-fn to_console16(c: vt100::Color) -> u8 {
+fn to_console16(c: Colour) -> u8 {
     let (r, g, b) = match c {
-        vt100::Color::Default => return 7,
-        vt100::Color::Idx(i) if i < 16 => return ansi_to_console(i),
-        vt100::Color::Idx(i) => xterm256_rgb(i),
-        vt100::Color::Rgb(r, g, b) => (r, g, b),
+        Colour::Default => return 7,
+        Colour::Basic(i) => return ansi_to_console(i & 15),
+        Colour::Indexed(i) if i < 16 => return ansi_to_console(i),
+        Colour::Indexed(i) => xterm256_rgb(i),
+        Colour::Rgb(r, g, b) => (r, g, b),
     };
     nearest16(r, g, b)
 }
@@ -454,12 +461,46 @@ mod tests {
         assert_eq!(ansi_to_console(7), 7);
     }
 
+    /// A cell as the UI gives it: its character, foreground and background
+    /// (kind, index, red, green, blue), and flags.
+    fn ui_cell(ch: char, foreground: [u8; 5], background: [u8; 5], flags: u8) -> Vec<u8> {
+        let mut cell = (ch as u32).to_le_bytes().to_vec();
+        cell.extend(foreground);
+        cell.extend(background);
+        cell.push(flags);
+        cell
+    }
+
+    /// The UI's cells for a screen `cols` wide: the header, then `cells`.
+    fn ui_cells(cols: u16, history: u16, cells: &[Vec<u8>]) -> Vec<u8> {
+        let rows = u16::try_from(cells.len()).unwrap() / cols;
+        let mut bytes = Vec::new();
+        for n in [cols, rows, history, 0, 0] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend(cells.concat());
+        bytes
+    }
+
+    const DEFAULT: [u8; 5] = [0, 0, 0, 0, 0];
+    const fn basic(index: u8) -> [u8; 5] {
+        [1, index, 0, 0, 0]
+    }
+
     #[test]
-    fn vt100_colours_become_console_attributes() {
-        let mut p = vt100::Parser::new(cells(2), cells(10), 0);
-        // Bright yellow on blue, then reverse video.
-        p.process(b"\x1b[93;44mZ\x1b[0m\x1b[7mR");
-        let s = Snapshot::from_vt100(&mut p, 0);
+    fn the_ui_s_colours_become_console_attributes() {
+        const BRIGHT_YELLOW: u8 = 11;
+        const BLUE: u8 = 4;
+        let bytes = ui_cells(
+            3,
+            0,
+            &[
+                ui_cell('Z', basic(BRIGHT_YELLOW), basic(BLUE), 0),
+                ui_cell('R', DEFAULT, DEFAULT, INVERSE),
+                ui_cell('\0', DEFAULT, DEFAULT, 0),
+            ],
+        );
+        let s = Snapshot::from_cells(&bytes).expect("cells the snapshot reads");
         assert_eq!(
             s.cells[0],
             Cell {
@@ -474,35 +515,33 @@ mod tests {
                 attr: 0x70
             }
         );
-        assert_eq!(s.cells[2].attr, DEFAULT_ATTR);
+        assert_eq!(s.cells[2], Cell::default());
+    }
+
+    #[test]
+    fn the_ui_s_history_rows_come_first() {
+        const COLS: u16 = 1;
+        const HISTORY: u16 = 2;
+        let rows: Vec<Vec<u8>> = ['a', 'b', 'c']
+            .into_iter()
+            .map(|ch| ui_cell(ch, DEFAULT, DEFAULT, 0))
+            .collect();
+        let s = Snapshot::from_cells(&ui_cells(COLS, HISTORY, &rows))
+            .expect("cells the snapshot reads");
+        assert_eq!(s.history, HISTORY);
+        assert_eq!(s.lines(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn cells_of_the_wrong_length_are_refused() {
+        let mut bytes = ui_cells(1, 0, &[ui_cell('a', DEFAULT, DEFAULT, 0)]);
+        bytes.pop();
+        assert_eq!(Snapshot::from_cells(&bytes), None);
     }
 
     #[test]
     fn rgb_maps_to_the_nearest_console_colour() {
-        assert_eq!(to_console16(vt100::Color::Rgb(250, 5, 5)), 12);
-        assert_eq!(to_console16(vt100::Color::Idx(21)), 9); // 256-colour blue
-    }
-
-    #[test]
-    fn scrollback_rows_precede_the_screen() {
-        let mut p = vt100::Parser::new(cells(2), cells(5), 100);
-        p.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
-        let s = Snapshot::from_vt100(&mut p, 10);
-        assert_eq!(s.history, 3);
-        assert_eq!(s.lines(), vec!["one", "two", "three", "four", "five"]);
-        // The live view is restored.
-        assert_eq!(p.screen().scrollback(), 0);
-        assert_eq!(p.screen().contents(), "four\nfive");
-    }
-
-    #[test]
-    fn scrollback_pages_when_history_exceeds_the_screen() {
-        let mut p = vt100::Parser::new(cells(2), cells(4), 100);
-        for i in 0..9 {
-            p.process(format!("{i}\r\n").as_bytes());
-        }
-        let s = Snapshot::from_vt100(&mut p, 5);
-        assert_eq!(s.history, 5);
-        assert_eq!(s.lines(), vec!["3", "4", "5", "6", "7", "8", ""]);
+        assert_eq!(to_console16(Colour::Rgb(250, 5, 5)), 12);
+        assert_eq!(to_console16(Colour::Indexed(21)), 9); // 256-colour blue
     }
 }

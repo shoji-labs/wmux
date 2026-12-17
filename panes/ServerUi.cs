@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using ShojiTty.Controls;
@@ -26,39 +25,16 @@ internal unsafe struct UiCallbacks
     /// <summary>A pane's console is to take a size: (pane, columns, rows).</summary>
     public delegate* unmanaged<uint, int, int, void> ResizePane;
 
-    /// <summary>A pane's screen as escape sequences: (pane, destination, capacity) → its length, which may exceed the capacity.</summary>
-    public delegate* unmanaged<uint, byte*, int, int> PaneScreen;
-
-    /// <summary>What a pane's program wrote, for the server's copy of its screen, in the order the panes draw it: (pane, bytes, length) → 1 when it changed the pane's title.</summary>
-    public delegate* unmanaged<uint, byte*, int, int> Modeled;
-
     /// <summary>The room a client's terminal has for its session's windows: (client, columns, rows).</summary>
     public delegate* unmanaged<uint, int, int, void> WindowArea;
 
     /// <summary>A tmux command for a client's session, as UTF-8 words: (client, bytes, length).</summary>
     public delegate* unmanaged<uint, byte*, int, void> Command;
 
-    /// <summary>The title a pane's program gave itself, UTF-8: (pane, destination, capacity) → its length, which may exceed the capacity.</summary>
-    public delegate* unmanaged<uint, byte*, int, int> PaneTitle;
-
-    /// <summary>A pane's screen some rows back in its history, as escape sequences: (pane, rows back, the rows back shown, destination, capacity) → its length, which may exceed the capacity.</summary>
-    public delegate* unmanaged<uint, int, int*, byte*, int, int> PaneHistory;
-
-    /// <summary>A pane's screen with a selection shown, after the text it holds (its UTF-8 length as four little-endian bytes, then the text): (pane, rows back, selection, destination, capacity) → the length of it all, which may exceed the capacity.</summary>
-    public delegate* unmanaged<uint, int, SelectedCells*, byte*, int, int> PaneSelected;
+    /// <summary>The title a pane's program gave itself changed (tmux's <c>pane_title</c>), UTF-8: (pane, bytes, length).</summary>
+    public delegate* unmanaged<uint, byte*, int, void> PaneTitled;
 }
 #pragma warning restore CS0649
-
-/// <summary>What the mouse selected in a pane, in its cells from zero (<c>SelectedCells</c> in src/server_ui.rs).</summary>
-[StructLayout(LayoutKind.Sequential)]
-internal struct SelectedCells
-{
-    public int AnchorRow;
-    public int AnchorColumn;
-    public int FocusRow;
-    public int FocusColumn;
-    public int Block;
-}
 
 /// <summary>
 /// A cell of a window as the server divided it (<c>LayoutCell</c> in
@@ -124,6 +100,15 @@ internal static class ServerUi
 
     /// <summary>tmux scrolls five rows a notch of the wheel (<c>send -X -N 5 scroll-up</c>).</summary>
     private const int WheelRows = 5;
+
+    /// <summary>Rows of each pane's history kept for the wheel and <c>capture-pane -S</c>.</summary>
+    private const int HistoryRows = 10_000;
+
+    /// <summary>tmux's copy-mode position, <c>[rows back/history]</c> at the top right: black on yellow.</summary>
+    private static readonly Style ScrollPositionStyle = new() { Foreground = Color.Black, Background = Color.Yellow };
+
+    /// <summary>How long the server waits for the UI thread to read a pane's screen before it gives up.</summary>
+    private static readonly TimeSpan ReadPatience = TimeSpan.FromSeconds(5);
 
     /// <summary>tmux binds prefix + Alt-arrow to <c>resize-pane -L/-R/-U/-D 5</c>.</summary>
     private const int AltResizeCells = 5;
@@ -193,30 +178,69 @@ internal static class ServerUi
     }
 
     /// <summary>A pane's program started, <paramref name="columns"/> by <paramref name="rows"/>.</summary>
-    public static void PaneStarted(uint pane, int columns, int rows) =>
-        App.Ui.Post(() => Programs[pane] = new RelayedProgram(App.Ui, new PaneRelay(pane), columns, rows) { WheelRows = WheelRows, MouseSelection = true });
+    /// <remarks>
+    /// The program keeps the pane's screen and history (ShojiTty's
+    /// <see cref="RelayedProgram.Model"/>): what a terminal that starts
+    /// showing the pane draws, what the wheel scrolls through and a drag
+    /// selects, and what <c>capture-pane</c> reads (<see cref="PaneText"/>,
+    /// <see cref="PaneSnapshot"/>).
+    /// </remarks>
+    public static void PaneStarted(uint pane, int columns, int rows) => App.Ui.Post(() =>
+    {
+        var program = new RelayedProgram(App.Ui, new PaneRelay(pane), columns, rows, HistoryRows)
+        {
+            WheelRows = WheelRows,
+            MouseSelection = true,
+            ScrollPositionStyle = ScrollPositionStyle,
+        };
+        program.Changed += (_, _) => TitleChanged(pane);
+        Programs[pane] = program;
+    });
 
-    /// <summary>
-    /// A pane's program wrote; from the pane's own thread. On the UI thread
-    /// the server's copy of the screen takes it, then the panes showing it:
-    /// a pane that starts showing it draws that copy, which then holds what
-    /// it has drawn, no more and no less.
-    /// </summary>
-    public static unsafe void PaneWrote(uint pane, ReadOnlySpan<byte> output)
+    /// <summary>A pane's program wrote; from the pane's own thread. Drawn, and kept, on the UI thread in order.</summary>
+    public static void PaneWrote(uint pane, ReadOnlySpan<byte> output)
     {
         var chunk = output.ToArray();
         App.Ui.Post(() =>
         {
-            if (Model(pane, chunk))
-            {
-                TitleChanged(pane);
-            }
-
             if (Programs.TryGetValue(pane, out var program))
             {
                 program.Output(chunk);
             }
         });
+    }
+
+    /// <summary>
+    /// A pane's screen as the escape sequences that draw it on a terminal of
+    /// its size (ShojiTty's <see cref="ScreenModel.Formatted"/>): what a
+    /// client attaching to a session whose program has ended is shown before
+    /// it is let go. Null when there is no such pane. From any thread.
+    /// </summary>
+    public static string? PaneScreen(uint pane) => OnUi(() => Programs.TryGetValue(pane, out var program) ? program.Model!.Formatted() : null);
+
+    /// <summary>A pane's screen as text, a line per row as <c>capture-pane -p</c> prints it; null when there is no such pane. From any thread.</summary>
+    public static string? PaneText(uint pane) => OnUi(() => Programs.TryGetValue(pane, out var program) ? program.Model!.Text() : null);
+
+    /// <summary>
+    /// A pane's screen and up to <paramref name="historyRows"/> rows of its
+    /// history above it, cell by cell, for <c>capture --json</c> and
+    /// <c>--ansi</c> (<c>Snapshot::from_cells</c> in src/snapshot.rs reads
+    /// it); null when there is no such pane. From any thread.
+    /// </summary>
+    public static byte[]? PaneSnapshot(uint pane, int historyRows) =>
+        OnUi(() => Programs.TryGetValue(pane, out var program) ? PaneCells.Encode(program.Model!, historyRows) : null);
+
+    // Read on the UI thread, where the screens are kept, and waited for.
+    private static T? OnUi<T>(Func<T?> read)
+        where T : class
+    {
+        if (App.Ui.CheckAccess())
+        {
+            return read();
+        }
+
+        var reading = App.Ui.InvokeAsync(read);
+        return reading.Wait(ReadPatience) ? reading.Result : throw new TimeoutException("the UI thread did not answer");
     }
 
     /// <summary>A pane is gone.</summary>
@@ -226,18 +250,18 @@ internal static class ServerUi
         Titles.Remove(pane);
     });
 
-    // The server's copy of the screen takes the chunk; true when the title changed.
-    private static unsafe bool Model(uint pane, byte[] chunk)
-    {
-        fixed (byte* start = chunk)
-        {
-            return _server.Modeled(pane, start, chunk.Length) != 0;
-        }
-    }
-
+    // The program's title or progress changed: a new title goes to the
+    // server (for pane_title) and to the status lines showing the pane.
     private static unsafe void TitleChanged(uint pane)
     {
-        Titles[pane] = Encoding.UTF8.GetString(Fetch(_server.PaneTitle, pane).Span);
+        var title = Programs.TryGetValue(pane, out var program) ? program.Title ?? string.Empty : string.Empty;
+        if (Titles.TryGetValue(pane, out var was) && was == title)
+        {
+            return;
+        }
+
+        Titles[pane] = title;
+        Call(_server.PaneTitled, pane, Encoding.UTF8.GetBytes(title));
         foreach (var client in Clients.Values.Where(client => client.Shows(pane)))
         {
             client.ShowRight();
@@ -247,27 +271,6 @@ internal static class ServerUi
     /// <summary>The title tmux shows for <paramref name="pane"/>.</summary>
     private static string TitleOf(uint pane) =>
         Titles.TryGetValue(pane, out var title) && title.Length > 0 ? title : UntitledPane;
-
-    // A buffer the server fills: asked again with room enough when it did not fit.
-    private static unsafe ReadOnlyMemory<byte> Fetch(delegate* unmanaged<uint, byte*, int, int> callback, uint id, int firstGuess = 256)
-    {
-        var buffer = new byte[firstGuess];
-        while (true)
-        {
-            int length;
-            fixed (byte* start = buffer)
-            {
-                length = callback(id, start, buffer.Length);
-            }
-
-            if (length <= buffer.Length)
-            {
-                return buffer.AsMemory(0, Math.Max(0, length));
-            }
-
-            buffer = new byte[length];
-        }
-    }
 
     /// <summary>A session's name and its windows as its status line lists them.</summary>
     public static void SessionNamed(uint session, string name, IReadOnlyList<string> windows) => App.Ui.Post(() =>
@@ -806,84 +809,15 @@ internal static class ServerUi
         }
     }
 
-    // What a pane's program needs from the server.
-    private sealed unsafe class PaneRelay(uint pane) : IProgramRelay, IProgramHistory, IProgramSelection
+    // What a pane's program needs from the server: its console. Its screen
+    // is kept by the program itself, so the server is never asked for one.
+    private sealed unsafe class PaneRelay(uint pane) : IProgramRelay
     {
-        private const int FirstGuess = 64 * 1024;
-
         public void Write(ReadOnlySpan<byte> input) => Call(_server.ToPane, pane, input);
 
         public unsafe void Resize(int columns, int rows) => _server.ResizePane(pane, columns, rows);
 
-        public unsafe ReadOnlyMemory<byte> Screen() => Fetch(_server.PaneScreen, pane, FirstGuess);
-
-        // The server's copy of the screen keeps the history: asked again
-        // with room enough when it did not fit.
-        public unsafe ReadOnlyMemory<byte> ScreenBack(int rowsBack, out int shown)
-        {
-            var buffer = new byte[FirstGuess];
-            while (true)
-            {
-                int length, at;
-                fixed (byte* start = buffer)
-                {
-                    length = _server.PaneHistory(pane, rowsBack, &at, start, buffer.Length);
-                }
-
-                if (length <= buffer.Length)
-                {
-                    shown = at;
-                    return buffer.AsMemory(0, Math.Max(0, length));
-                }
-
-                buffer = new byte[length];
-            }
-        }
-
-        // The server has the cells, so it shows the selection and says what
-        // text it holds.
-        public unsafe ReadOnlyMemory<byte> ScreenSelected(int rowsBack, TextSelection selection, out string text)
-        {
-            var cells = new SelectedCells
-            {
-                AnchorRow = selection.Anchor.Row,
-                AnchorColumn = selection.Anchor.Column,
-                FocusRow = selection.Focus.Row,
-                FocusColumn = selection.Focus.Column,
-                Block = selection.IsBlock ? 1 : 0,
-            };
-            var buffer = new byte[FirstGuess];
-            while (true)
-            {
-                int length;
-                fixed (byte* start = buffer)
-                {
-                    length = _server.PaneSelected(pane, rowsBack, &cells, start, buffer.Length);
-                }
-
-                if (length <= buffer.Length)
-                {
-                    return SelectedText(buffer.AsMemory(0, Math.Max(0, length)), out text);
-                }
-
-                buffer = new byte[length];
-            }
-        }
-
-        // The answer is the text's length, the text, then the screen.
-        private static ReadOnlyMemory<byte> SelectedText(ReadOnlyMemory<byte> answer, out string text)
-        {
-            text = string.Empty;
-            if (answer.Length < sizeof(uint))
-            {
-                return answer;
-            }
-
-            var textLength = (int)BinaryPrimitives.ReadUInt32LittleEndian(answer.Span);
-            var screenAt = Math.Min(sizeof(uint) + textLength, answer.Length);
-            text = Encoding.UTF8.GetString(answer.Span[sizeof(uint)..screenAt]);
-            return answer[screenAt..];
-        }
+        public ReadOnlyMemory<byte> Screen() => ReadOnlyMemory<byte>.Empty;
     }
 
     // The borders between the panes of a window as tmux draws them: lines,

@@ -40,6 +40,30 @@ internal static unsafe class UiExports
         }
     }
 
+    /// <summary>
+    /// A pane's screen as UTF-8 text into <paramref name="destination"/>:
+    /// its length, which may exceed <paramref name="capacity"/> (then ask
+    /// again with room enough), or -1 when there is no such pane or the UI
+    /// did not answer. Waits for the UI thread.
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_text")]
+    public static int PaneText(uint pane, byte* destination, int capacity) =>
+        Answer(() => ServerUi.PaneText(pane) is { } text ? Encoding.UTF8.GetBytes(text) : null, destination, capacity);
+
+    /// <summary>A pane's screen as escape sequences (<see cref="ServerUi.PaneScreen"/>), as <see cref="PaneText"/> answers.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_screen")]
+    public static int PaneScreen(uint pane, byte* destination, int capacity) =>
+        Answer(() => ServerUi.PaneScreen(pane) is { } screen ? Encoding.UTF8.GetBytes(screen) : null, destination, capacity);
+
+    /// <summary>
+    /// A pane's cells with up to <paramref name="historyRows"/> rows of its
+    /// history (<see cref="PaneCells"/>) into <paramref name="destination"/>,
+    /// as <see cref="PaneText"/> answers.
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_snapshot")]
+    public static int PaneSnapshot(uint pane, int historyRows, byte* destination, int capacity) =>
+        Answer(() => ServerUi.PaneSnapshot(pane, historyRows), destination, capacity);
+
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_end")]
     public static int PaneEnd(uint pane) => Run(() => ServerUi.PaneEnded(pane));
 
@@ -103,6 +127,31 @@ internal static unsafe class UiExports
 
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_client_leave")]
     public static int ClientLeave(uint client) => Run(() => ServerUi.ClientLeft(client));
+
+    // An answer copied out when it fits; its length either way.
+    private static int Answer(Func<byte[]?> read, byte* destination, int capacity)
+    {
+        try
+        {
+            if (read() is not { } answer)
+            {
+                return Failed;
+            }
+
+            if (answer.Length <= capacity)
+            {
+                answer.CopyTo(new Span<byte>(destination, capacity));
+            }
+
+            return answer.Length;
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return Failed;
+        }
+    }
 
     private static int Run(Action call)
     {

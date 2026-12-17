@@ -23,7 +23,6 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 portable-pty = "0.8"
-vt100 = "0.18"
 
 [build-dependencies]
 # Embeds a Windows version resource and application manifest. An executable
@@ -33,8 +32,9 @@ vt100 = "0.18"
 winresource = "0.1"
 
 [dev-dependencies]
-# The end-to-end tests render the session's output stream to check what a user
-# would actually see, rather than substring-matching raw VT bytes.
+# The tests render what a client's terminal was sent to check what a user would
+# actually see, rather than substring-matching raw VT bytes. wmux itself keeps
+# no screen model: the UI (ShojiTty, in wmux-panes.dll) does.
 vt100 = "0.18"
 
 [target.'cfg(windows)'.dependencies.windows-sys]

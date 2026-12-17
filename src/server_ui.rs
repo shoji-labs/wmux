@@ -89,21 +89,8 @@ pub trait Server: Send + Sync + 'static {
     fn to_pane(&self, pane: u32, bytes: &[u8]);
     /// A pane's console is to take a size.
     fn resize_pane(&self, pane: u32, cols: u16, rows: u16);
-    /// A pane's screen, as the escape sequences that draw it from a blank one.
-    fn pane_screen(&self, pane: u32) -> Vec<u8>;
-    /// What a pane's program wrote, for the copy of its screen: given in
-    /// the order the UI draws it, so the copy holds what is drawn. True when
-    /// it changed the pane's title.
-    fn modeled(&self, pane: u32, bytes: &[u8]) -> bool;
-    /// The title a pane's program gave itself (tmux's `pane_title`).
-    fn pane_title(&self, pane: u32) -> String;
-    /// A pane's screen `offset` rows back in its history, as tmux's copy
-    /// mode shows it, and the offset shown (no further back than it goes):
-    /// what the mouse wheel scrolls through.
-    fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize);
-    /// A pane's screen `offset` rows back with `selection` shown as
-    /// selected, and the text it holds: what a mouse drag selects.
-    fn pane_selected(&self, pane: u32, offset: usize, selection: Selection) -> (Vec<u8>, String);
+    /// The title a pane's program gave itself changed (tmux's `pane_title`).
+    fn pane_titled(&self, pane: u32, title: &str);
     /// The room a client's terminal has for its session's windows.
     fn window_area(&self, client: u32, cols: u16, rows: u16);
     /// A tmux command for the client's session, a key binding's.
@@ -118,59 +105,9 @@ struct Callbacks {
     detach_client: extern "C" fn(u32),
     to_pane: extern "C" fn(u32, *const u8, i32),
     resize_pane: extern "C" fn(u32, i32, i32),
-    pane_screen: extern "C" fn(u32, *mut u8, i32) -> i32,
-    modeled: extern "C" fn(u32, *const u8, i32) -> i32,
     window_area: extern "C" fn(u32, i32, i32),
     command: extern "C" fn(u32, *const u8, i32),
-    pane_title: extern "C" fn(u32, *mut u8, i32) -> i32,
-    pane_history: extern "C" fn(u32, i32, *mut i32, *mut u8, i32) -> i32,
-    pane_selected: extern "C" fn(u32, i32, *const SelectedCells, *mut u8, i32) -> i32,
-}
-
-/// What a mouse drag selected in a pane's screen, in its cells as
-/// `(row, column)`: from where the button went down to where the pointer is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Selection {
-    pub anchor: (u16, u16),
-    pub focus: (u16, u16),
-    /// A rectangle, not lines (Ctrl or Alt held at the press).
-    pub block: bool,
-}
-
-impl Selection {
-    /// The cells selected on each row of a screen `rows` by `cols`, as
-    /// `(row, first column, last column)`. Lines run from the earlier end to
-    /// the later one, whole rows between; a block is the rectangle between
-    /// the two.
-    pub fn spans(&self, rows: u16, cols: u16) -> Vec<(u16, u16, u16)> {
-        let (last_row, last_col) = (rows.saturating_sub(1), cols.saturating_sub(1));
-        let inside = |(row, col): (u16, u16)| (row.min(last_row), col.min(last_col));
-        let (anchor, focus) = (inside(self.anchor), inside(self.focus));
-        let (start, end) = (anchor.min(focus), anchor.max(focus));
-        let (left, right) = (anchor.1.min(focus.1), anchor.1.max(focus.1));
-        (start.0..=end.0)
-            .map(|row| {
-                if self.block {
-                    (row, left, right)
-                } else {
-                    let first = if row == start.0 { start.1 } else { 0 };
-                    let last = if row == end.0 { end.1 } else { last_col };
-                    (row, first, last)
-                }
-            })
-            .collect()
-    }
-}
-
-/// A [`Selection`] as the library passes it (`SelectedCells` in
-/// `panes/ServerUi.cs`).
-#[repr(C)]
-struct SelectedCells {
-    anchor_row: i32,
-    anchor_column: i32,
-    focus_row: i32,
-    focus_column: i32,
-    block: i32,
+    pane_titled: extern "C" fn(u32, *const u8, i32),
 }
 
 /// A cell of a window's layout (`LayoutCell` in `panes/ServerUi.cs`): a
@@ -220,6 +157,8 @@ type One = unsafe extern "C" fn(u32) -> i32;
 type Window = unsafe extern "C" fn(u32, *const LayoutCell, i32, u32) -> i32;
 type ClientAttach = unsafe extern "C" fn(u32, u32, i32, i32) -> i32;
 type Size = unsafe extern "C" fn(u32, i32, i32) -> i32;
+type Read = unsafe extern "C" fn(u32, *mut u8, i32) -> i32;
+type ReadBack = unsafe extern "C" fn(u32, i32, *mut u8, i32) -> i32;
 
 /// The started UI: the library's exports (`panes/UiExports.cs`). Every call
 /// only queues work for the UI thread.
@@ -233,6 +172,9 @@ pub struct Ui {
     client_input: Bytes,
     client_resize: Size,
     client_leave: One,
+    pane_text: Read,
+    pane_screen: Read,
+    pane_snapshot: ReadBack,
 }
 
 static SERVER: OnceLock<Box<dyn Server>> = OnceLock::new();
@@ -289,6 +231,13 @@ impl Ui {
                     client_leave: std::mem::transmute::<Export, One>(export(
                         "wmux_ui_client_leave",
                     )?),
+                    pane_text: std::mem::transmute::<Export, Read>(export("wmux_ui_pane_text")?),
+                    pane_screen: std::mem::transmute::<Export, Read>(export(
+                        "wmux_ui_pane_screen",
+                    )?),
+                    pane_snapshot: std::mem::transmute::<Export, ReadBack>(export(
+                        "wmux_ui_pane_snapshot",
+                    )?),
                 },
             )
         };
@@ -297,13 +246,9 @@ impl Ui {
             detach_client,
             to_pane,
             resize_pane,
-            pane_screen,
-            modeled,
             window_area,
             command,
-            pane_title,
-            pane_history,
-            pane_selected,
+            pane_titled,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
@@ -318,8 +263,8 @@ impl Ui {
         unsafe { (self.pane_new)(pane, i32::from(cols), i32::from(rows)) };
     }
 
-    /// A pane's program wrote `bytes`. The copy of its screen takes them
-    /// from [`Server::modeled`], in step with what is drawn.
+    /// A pane's program wrote `bytes`: drawn wherever the pane is shown,
+    /// and kept in the pane's screen and history, which the UI holds.
     pub fn pane_output(&self, pane: u32, bytes: &[u8]) {
         // SAFETY: a buffer of the length given, copied before the call returns.
         unsafe { (self.pane_output)(pane, bytes.as_ptr(), len(bytes)) };
@@ -377,6 +322,45 @@ impl Ui {
         // SAFETY: an integer only.
         unsafe { (self.client_leave)(client) };
     }
+
+    /// A pane's screen as text, a line per row (`capture-pane -p`). Waits
+    /// for the UI thread; `None` when it has no such pane or did not answer.
+    pub fn pane_text(&self, pane: u32) -> Option<String> {
+        // SAFETY: a buffer of the capacity given, filled before the call returns.
+        let text = read_out(|to, capacity| unsafe { (self.pane_text)(pane, to, capacity) })?;
+        Some(String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// A pane's screen as the escape sequences that draw it on a terminal of
+    /// its size, as [`Ui::pane_text`] reads it.
+    pub fn pane_screen(&self, pane: u32) -> Option<Vec<u8>> {
+        // SAFETY: a buffer of the capacity given, filled before the call returns.
+        read_out(|to, capacity| unsafe { (self.pane_screen)(pane, to, capacity) })
+    }
+
+    /// A pane's cells, with up to `history` rows of its history above its
+    /// screen, as [`crate::snapshot::Snapshot::from_cells`] reads them.
+    /// Waits for the UI thread, as [`Ui::pane_text`] does.
+    pub fn pane_cells(&self, pane: u32, history: usize) -> Option<Vec<u8>> {
+        let history = i32::try_from(history).unwrap_or(i32::MAX);
+        // SAFETY: a buffer of the capacity given, filled before the call returns.
+        read_out(|to, capacity| unsafe { (self.pane_snapshot)(pane, history, to, capacity) })
+    }
+}
+
+/// What a read export answers: asked again with room enough when it did
+/// not fit; `None` when it failed.
+fn read_out(mut read: impl FnMut(*mut u8, i32) -> i32) -> Option<Vec<u8>> {
+    const FIRST_GUESS: usize = 64 * 1024;
+    let mut buffer = vec![0u8; FIRST_GUESS];
+    loop {
+        let length = usize::try_from(read(buffer.as_mut_ptr(), len(&buffer))).ok()?;
+        if length <= buffer.len() {
+            buffer.truncate(length);
+            return Some(buffer);
+        }
+        buffer = vec![0u8; length];
+    }
 }
 
 fn len(bytes: &[u8]) -> i32 {
@@ -421,92 +405,16 @@ extern "C" fn resize_pane(pane: u32, cols: i32, rows: i32) {
     server().resize_pane(pane, size(cols), size(rows));
 }
 
-/// Copies as much of the screen as fits and returns its whole length; the
-/// library asks again with room for it when it did not fit.
-extern "C" fn pane_screen(pane: u32, destination: *mut u8, capacity: i32) -> i32 {
-    copy_out(&server().pane_screen(pane), destination, capacity)
-}
-
-/// The title as UTF-8, in the same way as [`pane_screen`].
-extern "C" fn pane_title(pane: u32, destination: *mut u8, capacity: i32) -> i32 {
-    copy_out(server().pane_title(pane).as_bytes(), destination, capacity)
-}
-
-/// The pane's screen `offset` rows back in its history, in the same way as
-/// [`pane_screen`]; the offset shown goes to `shown`.
-extern "C" fn pane_history(
-    pane: u32,
-    offset: i32,
-    shown: *mut i32,
-    destination: *mut u8,
-    capacity: i32,
-) -> i32 {
-    let (screen, at) = server().pane_history(pane, usize::try_from(offset).unwrap_or(0));
-    if !shown.is_null() {
-        // SAFETY: the library passes a place for one integer.
-        unsafe { *shown = i32::try_from(at).unwrap_or(i32::MAX) };
-    }
-    copy_out(&screen, destination, capacity)
-}
-
-/// A row or column the library counts from zero.
-fn cell(n: i32) -> u16 {
-    u16::try_from(n.max(0)).unwrap_or(u16::MAX)
-}
-
-/// The pane's screen with a selection shown, in the same way as
-/// [`pane_screen`]: the selected text's length as four little-endian bytes,
-/// the text as UTF-8, then the screen.
-extern "C" fn pane_selected(
-    pane: u32,
-    offset: i32,
-    selection: *const SelectedCells,
-    destination: *mut u8,
-    capacity: i32,
-) -> i32 {
-    if selection.is_null() {
-        return 0;
-    }
-    // SAFETY: the library passes one `SelectedCells`, valid for the call.
-    let cells = unsafe { &*selection };
-    let selection = Selection {
-        anchor: (cell(cells.anchor_row), cell(cells.anchor_column)),
-        focus: (cell(cells.focus_row), cell(cells.focus_column)),
-        block: cells.block != 0,
-    };
-    let (screen, text) =
-        server().pane_selected(pane, usize::try_from(offset).unwrap_or(0), selection);
-    let mut answer = u32::try_from(text.len())
-        .unwrap_or(0)
-        .to_le_bytes()
-        .to_vec();
-    answer.extend(text.as_bytes());
-    answer.extend(screen);
-    copy_out(&answer, destination, capacity)
-}
-
-/// Copies as much of `source` as fits in the library's buffer; returns its
-/// whole length.
-fn copy_out(source: &[u8], destination: *mut u8, capacity: i32) -> i32 {
-    let fits = source.len().min(usize::try_from(capacity).unwrap_or(0));
-    if fits > 0 && !destination.is_null() {
-        // SAFETY: the library's buffer holds `capacity` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), destination, fits) };
-    }
-    len(source)
-}
-
-/// 1 when the output changed the pane's title, else 0.
-extern "C" fn modeled(pane: u32, start: *const u8, length: i32) -> i32 {
-    i32::from(server().modeled(pane, bytes(start, length)))
-}
-
 extern "C" fn window_area(client: u32, cols: i32, rows: i32) {
     server().window_area(client, size(cols), size(rows));
 }
 
 extern "C" fn command(client: u32, start: *const u8, length: i32) {
     server().command(client, &String::from_utf8_lossy(bytes(start, length)));
+}
+
+extern "C" fn pane_titled(pane: u32, start: *const u8, length: i32) {
+    server().pane_titled(pane, &String::from_utf8_lossy(bytes(start, length)));
 }
 
 #[cfg(test)]
@@ -522,13 +430,9 @@ mod tests {
         ToClient(u32, Vec<u8>),
         Detach(u32),
         ToPane(u32, Vec<u8>),
-        Modeled(u32, Vec<u8>),
         WindowArea(u32, u16, u16),
         Command(u32, String),
-        /// A pane's history was drawn this many rows back.
-        History(u32, usize),
-        /// A pane's screen was drawn with these cells selected.
-        Selected(u32, Selection),
+        Titled(u32, String),
     }
 
     static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
@@ -550,35 +454,8 @@ mod tests {
             record(Asked::ToPane(pane, bytes.to_vec()));
         }
         fn resize_pane(&self, _pane: u32, _cols: u16, _rows: u16) {}
-        fn pane_screen(&self, _pane: u32) -> Vec<u8> {
-            REMEMBERED.as_bytes().to_vec()
-        }
-        fn modeled(&self, pane: u32, bytes: &[u8]) -> bool {
-            record(Asked::Modeled(pane, bytes.to_vec()));
-            bytes == TITLE_SET.as_bytes()
-        }
-        fn pane_title(&self, _pane: u32) -> String {
-            TITLE.to_string()
-        }
-        fn pane_history(&self, pane: u32, offset: usize) -> (Vec<u8>, usize) {
-            let shown = offset.min(HISTORY_ROWS);
-            record(Asked::History(pane, shown));
-            (
-                format!("\x1b[H\x1b[2J{HISTORY_AT}{shown}").into_bytes(),
-                shown,
-            )
-        }
-        fn pane_selected(
-            &self,
-            pane: u32,
-            _offset: usize,
-            selection: Selection,
-        ) -> (Vec<u8>, String) {
-            record(Asked::Selected(pane, selection));
-            (
-                format!("\x1b[H\x1b[2J{SELECTED_SCREEN}").into_bytes(),
-                SELECTED_TEXT.to_string(),
-            )
+        fn pane_titled(&self, pane: u32, title: &str) {
+            record(Asked::Titled(pane, title.to_string()));
         }
         fn window_area(&self, client: u32, cols: u16, rows: u16) {
             record(Asked::WindowArea(client, cols, rows));
@@ -588,24 +465,12 @@ mod tests {
         }
     }
 
-    /// What the server remembers of every pane's screen.
-    const REMEMBERED: &str = "\x1b[H\x1b[Jremembered";
     const SESSION_NAME: &str = "work";
     /// A pane title no host name or clock digit is likely to share a cell
     /// with, so the redrawn status line carries it whole.
     const TITLE: &str = "ZQXJK";
     /// What a program writes to set it (OSC 2).
     const TITLE_SET: &str = "\x1b]2;ZQXJK\x07";
-    /// How far back every test pane's history goes.
-    const HISTORY_ROWS: usize = 12;
-    /// What a pane's history view says, followed by its offset.
-    const HISTORY_AT: &str = "history at ";
-    /// What a pane's screen says while a selection is shown in it.
-    const SELECTED_SCREEN: &str = "with the selection";
-    /// The text every selection in a test pane holds.
-    const SELECTED_TEXT: &str = "picked";
-    /// `SELECTED_TEXT` as the clipboard sequence (OSC 52) carries it: base64.
-    const SELECTED_TEXT_ENCODED: &str = "cGlja2Vk";
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
     /// The row tmux's status line takes.
@@ -684,12 +549,15 @@ mod tests {
         ui.session(session, SESSION_NAME, &["0:pwsh*".to_string()]);
         ui.window(session, &layout.cells(), panes[0]);
         ui.client_attach(client, session, COLS, ROWS);
-        until(shown(client, "remembered"), "drew the remembered screen");
+        until(
+            shown(client, &format!("[{SESSION_NAME}]")),
+            "drew the status line",
+        );
         ui
     }
 
     #[test]
-    fn a_pane_s_output_is_modeled_then_shown() {
+    fn a_pane_s_output_is_shown_and_kept_for_capture() {
         const SESSION: u32 = 1;
         const PANE: u32 = 101;
         const CLIENT: u32 = 201;
@@ -697,10 +565,36 @@ mod tests {
         let ui = attached(SESSION, &[PANE], CLIENT);
         ui.pane_output(PANE, SAID.as_bytes());
         until(shown(CLIENT, SAID), "showed the output");
-        until(
-            |asked| *asked == Asked::Modeled(PANE, SAID.as_bytes().to_vec()),
-            "modeled the output",
-        );
+        let text = ui.pane_text(PANE).expect("the UI has the pane");
+        assert_eq!(text.lines().next(), Some(SAID));
+    }
+
+    #[test]
+    fn a_pane_s_cells_and_history_are_read_from_the_ui() {
+        const PANE: u32 = 120;
+        const COLS: u16 = 10;
+        const ROWS: u16 = 2;
+        const WRITTEN: [&str; 4] = ["one", "two", "three", "four"];
+        /// Red (ANSI 1) is the console's 4.
+        const RED_ON_BLACK: u8 = 0x04;
+        let ui = ui();
+        ui.pane_new(PANE, COLS, ROWS);
+        ui.pane_output(PANE, format!("\x1b[31m{}", WRITTEN.join("\r\n")).as_bytes());
+        let history = WRITTEN.len() - usize::from(ROWS);
+        let deadline = Instant::now() + PATIENCE;
+        let snapshot = loop {
+            let cells = ui.pane_cells(PANE, history).expect("the UI has the pane");
+            let snapshot =
+                crate::snapshot::Snapshot::from_cells(&cells).expect("cells the snapshot reads");
+            if snapshot.to_text().ends_with(WRITTEN[WRITTEN.len() - 1]) || Instant::now() > deadline
+            {
+                break snapshot;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(snapshot.to_text(), WRITTEN.join("\n"));
+        assert_eq!(usize::from(snapshot.history), history);
+        assert_eq!(snapshot.row(0)[0].attr, RED_ON_BLACK);
     }
 
     #[test]
@@ -837,15 +731,20 @@ mod tests {
         const WHEEL_UP: u8 = 64;
         /// tmux scrolls five rows a notch.
         const WHEEL_ROWS: usize = 5;
+        const HISTORY_ROWS: usize = 12;
         const INSIDE_THE_PANE: (u16, u16) = (10, 5);
         let ui = attached(SESSION, &[PANE], CLIENT);
+        let pane_rows = usize::from(ROWS - STATUS_ROWS);
+        let lines: Vec<String> = (0..pane_rows + HISTORY_ROWS)
+            .map(|n| format!("line {n:02}"))
+            .collect();
+        ui.pane_output(PANE, lines.join("\r\n").as_bytes());
+        until_on_screen(CLIENT, &lines[lines.len() - 1]);
         let (column, row) = INSIDE_THE_PANE;
         ui.client_input(CLIENT, &mouse(WHEEL_UP, column, row, 'M'));
-        until(
-            |asked| *asked == Asked::History(PANE, WHEEL_ROWS),
-            "asked for the history",
-        );
-        until_on_screen(CLIENT, &format!("{HISTORY_AT}{WHEEL_ROWS}"));
+        // tmux's copy-mode position, and a row that had scrolled off.
+        until_on_screen(CLIENT, &format!("[{WHEEL_ROWS}/{HISTORY_ROWS}]"));
+        until_on_screen(CLIENT, &lines[HISTORY_ROWS - WHEEL_ROWS]);
     }
 
     #[test]
@@ -856,22 +755,17 @@ mod tests {
         const LEFT_BUTTON: u8 = 0;
         /// xterm adds 32 to the button of a motion report.
         const LEFT_DRAGGED: u8 = LEFT_BUTTON + 32;
+        const ROW: &str = "0123456789ABCDEFGHIJ";
         /// `(row, column)`: the pane fills the window from its first cell.
-        const PRESSED: (u16, u16) = (3, 10);
-        const LET_GO: (u16, u16) = (5, 20);
+        const PRESSED: (u16, u16) = (0, 10);
+        const LET_GO: (u16, u16) = (0, 15);
+        /// What the drag takes of `ROW`, as OSC 52 carries it: base64 of "ABCDEF".
+        const SELECTED_TEXT_ENCODED: &str = "QUJDREVG";
         let ui = attached(SESSION, &[PANE], CLIENT);
+        ui.pane_output(PANE, ROW.as_bytes());
+        until_on_screen(CLIENT, ROW);
         ui.client_input(CLIENT, &mouse(LEFT_BUTTON, PRESSED.1, PRESSED.0, 'M'));
         ui.client_input(CLIENT, &mouse(LEFT_DRAGGED, LET_GO.1, LET_GO.0, 'M'));
-        let selection = Selection {
-            anchor: PRESSED,
-            focus: LET_GO,
-            block: false,
-        };
-        until(
-            |asked| *asked == Asked::Selected(PANE, selection),
-            "asked for the selection",
-        );
-        until_on_screen(CLIENT, SELECTED_SCREEN);
         ui.client_input(CLIENT, &mouse(LEFT_BUTTON, LET_GO.1, LET_GO.0, 'm'));
         until(
             shown(CLIENT, &format!("\x1b]52;c;{SELECTED_TEXT_ENCODED}")),
@@ -903,47 +797,6 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_takes_lines_from_its_earlier_end_to_its_later_one() {
-        const ROWS: u16 = 10;
-        const COLS: u16 = 40;
-        const FIRST: (u16, u16) = (2, 30);
-        const LAST: (u16, u16) = (4, 5);
-        let backwards = Selection {
-            anchor: LAST,
-            focus: FIRST,
-            block: false,
-        };
-        assert_eq!(
-            backwards.spans(ROWS, COLS),
-            [
-                (FIRST.0, FIRST.1, COLS - 1),
-                (FIRST.0 + 1, 0, COLS - 1),
-                (LAST.0, 0, LAST.1),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_block_selection_takes_the_rectangle_between_its_ends() {
-        const ROWS: u16 = 10;
-        const COLS: u16 = 40;
-        const TOP_RIGHT: (u16, u16) = (2, 30);
-        const BOTTOM_LEFT: (u16, u16) = (3, 5);
-        let block = Selection {
-            anchor: TOP_RIGHT,
-            focus: BOTTOM_LEFT,
-            block: true,
-        };
-        assert_eq!(
-            block.spans(ROWS, COLS),
-            [
-                (TOP_RIGHT.0, BOTTOM_LEFT.1, TOP_RIGHT.1),
-                (BOTTOM_LEFT.0, BOTTOM_LEFT.1, TOP_RIGHT.1),
-            ]
-        );
-    }
-
-    #[test]
     fn prefix_then_ctrl_or_alt_arrow_resizes_the_pane() {
         const SESSION: u32 = 9;
         const PANE: u32 = 111;
@@ -971,5 +824,9 @@ mod tests {
         let ui = attached(SESSION, &[PANE], CLIENT);
         ui.pane_output(PANE, TITLE_SET.as_bytes());
         until_on_screen(CLIENT, &format!("\"{TITLE}\""));
+        until(
+            |asked| *asked == Asked::Titled(PANE, TITLE.to_string()),
+            "told the server the title",
+        );
     }
 }

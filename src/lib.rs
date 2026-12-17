@@ -11,14 +11,15 @@
 //!   wmux new ──spawns──> wmux server (DETACHED_PROCESS, no console)
 //!                             │
 //!                             ├── ConPTY ──> pwsh.exe
-//!                             ├── vt100::Parser  (screen model for repaint)
+//!                             ├── wmux-panes.dll (ShojiTty: screen models, drawing, input)
 //!                             └── named pipe ──< wmux attach (any terminal)
 //! ```
 //!
-//! The server keeps the terminal model because ConPTY only ever hands out a
-//! *stream*. Once bytes have gone by there is no way to ask Windows what the
-//! screen looks like now, so wmux replays the stream into a terminal model and
-//! serialises that model back to VT for each new client.
+//! The server keeps a terminal model of every pane because ConPTY only ever
+//! hands out a *stream*. Once bytes have gone by there is no way to ask
+//! Windows what the screen looks like now, so the server's UI (ShojiTty, in
+//! `wmux-panes.dll`) replays the stream into a screen model per pane, draws
+//! each new client from it, and answers `capture` from it.
 
 pub mod client;
 pub mod clipboard;
