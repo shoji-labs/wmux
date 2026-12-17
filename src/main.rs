@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use wmux::protocol::{BufferRequest, ServerMsg};
 use wmux::{client, console, default_host, launch, protocol, run, server, session, target, tmux};
 
 /// Default screen for `wmux new -d`. A legacy console that cannot be this
@@ -599,6 +600,91 @@ enum Command {
         /// into the scrollback, and - is the start of it.
         #[arg(short = 'S', allow_hyphen_values = true)]
         start: Option<String>,
+    },
+
+    /// Set a paste buffer to DATA, tmux's set-buffer: a new buffer, or the
+    /// one -b names.
+    #[command(name = "set-buffer", alias = "setb")]
+    SetBuffer {
+        /// The buffer's name. Without it, a new buffer (buffer0, buffer1, ...).
+        #[arg(short = 'b')]
+        name: Option<String>,
+
+        /// Add DATA to the end of the buffer.
+        #[arg(short = 'a')]
+        append: bool,
+
+        /// The text.
+        #[arg(allow_hyphen_values = true)]
+        data: String,
+    },
+
+    /// Print a paste buffer, tmux's show-buffer: the newest, or the one -b names.
+    #[command(name = "show-buffer", alias = "showb")]
+    ShowBuffer {
+        #[arg(short = 'b')]
+        name: Option<String>,
+    },
+
+    /// List the paste buffers, the newest first, tmux's list-buffers.
+    #[command(name = "list-buffers", alias = "lsb")]
+    ListBuffers {
+        /// Each buffer's line: #{buffer_name}, #{buffer_size}, #{buffer_sample}.
+        #[arg(short = 'F')]
+        format: Option<String>,
+    },
+
+    /// Delete a paste buffer, tmux's delete-buffer: the newest, or the one -b names.
+    #[command(name = "delete-buffer", alias = "deleteb")]
+    DeleteBuffer {
+        #[arg(short = 'b')]
+        name: Option<String>,
+    },
+
+    /// Set a paste buffer from a file, or from standard input for -, tmux's load-buffer.
+    #[command(name = "load-buffer", alias = "loadb")]
+    LoadBuffer {
+        #[arg(short = 'b')]
+        name: Option<String>,
+
+        path: String,
+    },
+
+    /// Write a paste buffer to a file, or to standard output for -, tmux's save-buffer.
+    #[command(name = "save-buffer", alias = "saveb")]
+    SaveBuffer {
+        /// Add to the end of the file.
+        #[arg(short = 'a')]
+        append: bool,
+
+        #[arg(short = 'b')]
+        name: Option<String>,
+
+        path: String,
+    },
+
+    /// Paste a paste buffer into a pane, tmux's paste-buffer: bracketed when
+    /// the pane's program asked for that.
+    #[command(name = "paste-buffer", alias = "pasteb")]
+    PasteBuffer {
+        /// The pane. Defaults to the pane this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        #[arg(short = 'b')]
+        name: Option<String>,
+
+        /// Delete the buffer after pasting it.
+        #[arg(short = 'd')]
+        delete: bool,
+
+        /// Accepted for tmux's sake: wmux brackets whenever the program asked.
+        #[arg(short = 'p')]
+        _bracket: bool,
+
+        /// Accepted for tmux's sake.
+        #[arg(short = 'r')]
+        _raw: bool,
     },
 
     /// Print a message in tmux's format language: #{session_name},
@@ -1234,6 +1320,76 @@ fn run() -> Result<()> {
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
         Command::KillServer => cmd_kill_server(),
+        Command::SetBuffer { name, append, data } => buffer_done(BufferRequest::Set {
+            name,
+            text: data,
+            append,
+        }),
+        Command::ShowBuffer { name } => {
+            for (_, text) in buffers_of(BufferRequest::Show { name })? {
+                print!("{text}");
+            }
+            Ok(())
+        }
+        Command::ListBuffers { format } => {
+            let format = format.unwrap_or_else(|| wmux::buffers::LIST_FORMAT.to_string());
+            for (name, text) in buffers_of(BufferRequest::List)? {
+                let buffer = wmux::buffers::Buffer::named(name, text);
+                println!("{}", wmux::format::expand(&format, &buffer.variables()));
+            }
+            Ok(())
+        }
+        Command::DeleteBuffer { name } => buffer_done(BufferRequest::Delete { name }),
+        Command::LoadBuffer { name, path } => {
+            let text = match path.as_str() {
+                "-" => {
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                    text
+                }
+                path => {
+                    std::fs::read_to_string(path).with_context(|| format!("can't read {path}"))?
+                }
+            };
+            buffer_done(BufferRequest::Set {
+                name,
+                text,
+                append: false,
+            })
+        }
+        Command::SaveBuffer { append, name, path } => {
+            let text: String = buffers_of(BufferRequest::Show { name })?
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect();
+            match path.as_str() {
+                "-" => print!("{text}"),
+                path => {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(append)
+                        .truncate(!append)
+                        .open(path)
+                        .with_context(|| format!("can't write {path}"))?;
+                    std::io::Write::write_all(&mut file, text.as_bytes())?;
+                }
+            }
+            Ok(())
+        }
+        Command::PasteBuffer {
+            target,
+            name,
+            delete,
+            ..
+        } => {
+            let place = place(target, target::Kind::Pane)?;
+            buffer_done(BufferRequest::Paste {
+                pane: place.pane().id,
+                name,
+                delete,
+            })
+        }
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
             DefaultHostAction::Disable => default_host::disable(),
@@ -1353,6 +1509,19 @@ fn use_socket(named: Option<String>) -> Result<()> {
     session::validate_name(&socket).context("the server name given by -L or WMUX_SOCKET")?;
     std::env::set_var(session::SOCKET_ENV, &socket);
     Ok(())
+}
+
+/// A buffer command whose reply says only that it was carried out.
+fn buffer_done(request: BufferRequest) -> Result<()> {
+    client::buffer(request).map(|_| ())
+}
+
+/// The buffers a buffer command answered with: each name and text.
+fn buffers_of(request: BufferRequest) -> Result<Vec<(String, String)>> {
+    match client::buffer(request)? {
+        ServerMsg::Buffers(buffers) => Ok(buffers),
+        other => bail!("unexpected reply to a buffer command: {other:?}"),
+    }
 }
 
 fn cmd_kill_server() -> Result<()> {

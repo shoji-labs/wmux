@@ -264,6 +264,12 @@ tmux kill-session -t build
 | `swap-pane [-t] [-U] [-D]` | trades the pane's place with the one before or after it |
 | `rotate-window [-t] [-U] [-D]` | moves every pane of the window one place |
 | `select-layout [-t] [-n] [-p] [layout]`, `next-layout`, `previous-layout` | lays the panes out as one of tmux's five presets |
+| `set-buffer [-b] [-a] <data>` | sets a paste buffer: a new one (`buffer0`, `buffer1`, ...) or the one `-b` names |
+| `show-buffer [-b]`, `save-buffer [-a] [-b] <path or ->` | prints a buffer, or writes it to a file |
+| `load-buffer [-b] <path or ->` | sets a buffer from a file or standard input |
+| `list-buffers [-F]` | the buffers, the newest first (`#{buffer_name}`, `#{buffer_size}`, `#{buffer_sample}`) |
+| `delete-buffer [-b]` | deletes the newest buffer, or the one `-b` names |
+| `paste-buffer [-t] [-b] [-d]` | pastes a buffer into a pane, bracketed when its program asked for that; `-d` deletes it after |
 
 A session sets `TMUX`, `TMUX_PANE`, `TERM_PROGRAM=tmux` and
 `TERM_PROGRAM_VERSION` for the program it runs, as tmux does, which is how

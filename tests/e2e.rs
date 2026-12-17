@@ -151,6 +151,7 @@ fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duratio
             | Ok(ServerMsg::Adopted(_))
             | Ok(ServerMsg::Tree(_))
             | Ok(ServerMsg::Opened { .. })
+            | Ok(ServerMsg::Buffers(_))
             | Ok(ServerMsg::Detached) => {}
             Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
             Err(RecvTimeoutError::Timeout) => {}
@@ -1262,6 +1263,54 @@ fn a_legacy_session_lives_in_the_server_with_ids_of_its_own() {
     assert!(server.wmux(&["kill-session", "-t", &name]).0);
     server.wait_until_gone(&name);
     assert!(server.has_session(&filler));
+}
+
+#[test]
+fn buffers_are_set_listed_shown_pasted_and_deleted_from_the_command_line() {
+    const FIRST: &str = "first-zqwk";
+    const SECOND: &str = "second-zqwk";
+    const NAMED: &str = "mine";
+    let server = TestServer::named("buffers");
+    let name = server.start("buffers", &IDLE_PROGRAM);
+    let wait_for = |text: &str| {
+        let (appeared, screen, error) = server.wmux(&[
+            "capture",
+            "-t",
+            &name,
+            "--wait-for",
+            text,
+            "--timeout",
+            "60",
+        ]);
+        assert!(appeared, "{text:?} never showed: {error}\n{screen}");
+    };
+    wait_for(">");
+    let ok = |args: &[&str]| {
+        let (done, out, error) = server.wmux(args);
+        assert!(done, "{args:?} failed: {error}");
+        out
+    };
+
+    ok(&["set-buffer", FIRST]);
+    ok(&["set-buffer", "-b", NAMED, SECOND]);
+    assert_eq!(
+        ok(&["list-buffers", "-F", "#{buffer_name}=#{buffer_sample}"])
+            .lines()
+            .collect::<Vec<_>>(),
+        [format!("{NAMED}={SECOND}"), format!("buffer0={FIRST}")]
+    );
+    assert_eq!(ok(&["show-buffer", "-b", "buffer0"]), FIRST);
+
+    let target = format!("{name}:0.0");
+    ok(&["paste-buffer", "-t", &target, "-b", "buffer0", "-d"]);
+    wait_for(FIRST);
+    assert_eq!(ok(&["list-buffers", "-F", "#{buffer_name}"]).trim(), NAMED);
+
+    ok(&["delete-buffer", "-b", NAMED]);
+    assert!(
+        !server.wmux(&["show-buffer"]).0,
+        "no buffer is left to show"
+    );
 }
 
 /// What `format` expands to for each window of a session.

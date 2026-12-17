@@ -109,6 +109,8 @@ pub trait Server: Send + Sync + 'static {
     fn window_area(&self, client: u32, cols: u16, rows: u16);
     /// A tmux command for the client's session, a key binding's.
     fn command(&self, client: u32, command: &str);
+    /// A pane copied `text` (copy mode, a mouse selection): tmux's new buffer.
+    fn copied(&self, pane: u32, text: &str);
 }
 
 /// What the library is given to reach the server (`UiCallbacks` in
@@ -122,6 +124,7 @@ struct Callbacks {
     window_area: extern "C" fn(u32, i32, i32),
     command: extern "C" fn(u32, *const u8, i32),
     pane_titled: extern "C" fn(u32, *const u8, i32),
+    copied: extern "C" fn(u32, *const u8, i32),
 }
 
 /// A cell of a window's layout (`LayoutCell` in `panes/ServerUi.cs`): a
@@ -191,6 +194,8 @@ pub struct Ui {
     pane_screen: Read,
     pane_snapshot: ReadBack,
     keys_bound: Text,
+    paste: Bytes,
+    buffers: Text,
 }
 
 static SERVER: OnceLock<Box<dyn Server>> = OnceLock::new();
@@ -255,6 +260,8 @@ impl Ui {
                         "wmux_ui_pane_snapshot",
                     )?),
                     keys_bound: std::mem::transmute::<Export, Text>(export("wmux_ui_keys_bound")?),
+                    paste: std::mem::transmute::<Export, Bytes>(export("wmux_ui_paste")?),
+                    buffers: std::mem::transmute::<Export, Text>(export("wmux_ui_buffers")?),
                 },
             )
         };
@@ -266,6 +273,7 @@ impl Ui {
             window_area,
             command,
             pane_titled,
+            copied,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
@@ -291,6 +299,27 @@ impl Ui {
     pub fn pane_end(&self, pane: u32) {
         // SAFETY: an integer only.
         unsafe { (self.pane_end)(pane) };
+    }
+
+    /// Pastes `text` into a pane's program, bracketed when it asked for
+    /// that (tmux's paste-buffer). False when the UI failed to take it.
+    pub fn paste(&self, pane: u32, text: &str) -> bool {
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.paste)(pane, text.as_ptr(), len(text.as_bytes())) == 0 }
+    }
+
+    /// The server's paste buffers, the newest first, for the menu that
+    /// chooses one (tmux's choose-buffer): each name and text ended by NUL.
+    pub fn buffers(&self, buffers: &[(String, String)]) {
+        let mut listed = String::new();
+        for (name, text) in buffers {
+            listed.push_str(name);
+            listed.push('\0');
+            listed.push_str(&text.replace('\0', ""));
+            listed.push('\0');
+        }
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.buffers)(listed.as_ptr(), len(listed.as_bytes())) };
     }
 
     /// The key tables a configuration file or a command set, as
@@ -441,6 +470,10 @@ extern "C" fn pane_titled(pane: u32, start: *const u8, length: i32) {
     server().pane_titled(pane, &String::from_utf8_lossy(bytes(start, length)));
 }
 
+extern "C" fn copied(pane: u32, start: *const u8, length: i32) {
+    server().copied(pane, &String::from_utf8_lossy(bytes(start, length)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +520,7 @@ mod tests {
         fn command(&self, client: u32, command: &str) {
             record(Asked::Command(client, command.to_string()));
         }
+        fn copied(&self, _pane: u32, _text: &str) {}
     }
 
     const SESSION_NAME: &str = "work";

@@ -21,6 +21,7 @@
 //! `wmux-panes.dll`) replays the stream into a screen model per pane, draws
 //! each new client from it, and answers `capture` from it.
 
+pub mod buffers;
 pub mod client;
 pub mod client_ui;
 pub mod config;
