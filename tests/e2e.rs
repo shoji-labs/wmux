@@ -1919,6 +1919,79 @@ fn a_tmux_conf_moves_the_prefix_and_binds_keys_the_menu_shows() {
 }
 
 #[test]
+fn prefix_x_asks_before_it_kills_the_pane() {
+    const PREFIX: u8 = 0x02;
+    const SPLIT: u8 = b'%';
+    const KILL: u8 = b'x';
+    const NO: u8 = b'n';
+    const YES: u8 = b'y';
+    const BORDER: char = '│';
+    const QUESTION: &str = "Kill pane %";
+    let session = start_session_with("confirm", &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+    let typed = |bytes: &[u8]| {
+        ClientMsg::Input(bytes.to_vec())
+            .write_to(&mut &*conn)
+            .expect("type");
+    };
+
+    typed(&[PREFIX]);
+    typed(&[SPLIT]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(BORDER),
+        "two panes",
+    );
+
+    typed(&[PREFIX]);
+    typed(&[KILL]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(QUESTION),
+        "the question",
+    );
+    typed(&[NO]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(QUESTION) && screen.contains(BORDER),
+        "no: both panes left",
+    );
+
+    typed(&[PREFIX]);
+    typed(&[KILL]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(QUESTION),
+        "the question again",
+    );
+    typed(&[YES]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(QUESTION) && !screen.contains(BORDER),
+        "yes: one pane left",
+    );
+}
+
+#[test]
 fn a_right_click_opens_tmux_s_pane_menu_whose_keys_run_it() {
     const BORDER: char = '│';
     const ENTRY: &str = "ertical split";

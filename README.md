@@ -150,6 +150,7 @@ arrows) are one entry that opens to list them. `Esc` puts the menu away.
 | `Ctrl-B` `Ctrl-O` / `Alt-O` | Rotate the window's panes one place up / down |
 | `Ctrl-B` `Space` | Lay the panes out as the next preset layout |
 | `Ctrl-B` `Alt-1` ... `Alt-5` | even-horizontal, even-vertical, main-horizontal, main-vertical, tiled |
+| `Ctrl-B` `x` / `&` | Kill the pane / the window, after asking: `y`, or `n` and `Esc` to keep it |
 
 The mouse works as in tmux with `mouse on`: a click makes a pane active or,
 on the status line, a window current; dragging a border resizes; the wheel
@@ -193,6 +194,7 @@ holds tmux's commands:
 | `bind [-n] [-T table] KEY COMMAND` | The key after the prefix, or on its own with `-n`, runs the command; it replaces wmux's binding of the key |
 | `unbind [-a] [-n] KEY` | The key no longer does anything; `-a` unbinds every key of the table |
 | `source-file [-q] FILE` | Reads another file, or the same one again into a running server |
+| `bind x confirm-before -p "kill-pane #P? (y/n)" kill-pane` | A binding that asks first, in a menu by the cursor |
 | `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
 
 Your bindings come first in the `Ctrl-B` menu, with the command they run.

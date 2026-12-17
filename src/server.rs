@@ -1359,6 +1359,10 @@ impl Session {
                 true => Ok(()),
                 false => Err(format!("can't find pane: %{}", pane.id)),
             },
+            ["kill-window"] => match self.kill_window(pane.window) {
+                true => Ok(()),
+                false => Err(format!("can't find window: @{}", pane.window)),
+            },
             ["resize-pane", "-Z"] => self.toggle_zoom(pane.id),
             ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
                 .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),
