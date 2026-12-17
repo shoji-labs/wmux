@@ -1328,16 +1328,33 @@ fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
     };
 
     let printed = ok(&["run-shell", "-t", &name, "echo #{session_name}"]);
-    assert_eq!(printed.trim(), name, "the format was not expanded for the target");
-    assert!(!server.wmux(&["run-shell", FAILS]).0, "a failing command fails run-shell");
+    assert_eq!(
+        printed.trim(),
+        name,
+        "the format was not expanded for the target"
+    );
+    assert!(
+        !server.wmux(&["run-shell", FAILS]).0,
+        "a failing command fails run-shell"
+    );
 
     ok(&["if-shell", "-t", &name, HOLDS, THEN, OTHERWISE]);
     assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "then");
     ok(&["if-shell", "-t", &name, FAILS, THEN, OTHERWISE]);
     assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
-    ok(&["if-shell", "-F", "-t", &name, "#{==:#{session_name},nobody}", THEN, OTHERWISE]);
+    ok(&[
+        "if-shell",
+        "-F",
+        "-t",
+        &name,
+        "#{==:#{session_name},nobody}",
+        THEN,
+        OTHERWISE,
+    ]);
     assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
+}
 
+#[test]
 fn a_new_session_runs_powershell_whatever_shell_names() {
     // Git Bash and Claude Code set SHELL to bash; wmux's sessions (and `run`)
     // are PowerShell's unless WMUX_SHELL says otherwise.
