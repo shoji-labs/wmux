@@ -1499,6 +1499,41 @@ const PANE_AND_PLACE: &str =
 const PANE_AND_ACTIVE: &str = "#{pane_id}#{?pane_active,*,}";
 
 #[test]
+fn select_layout_lays_the_panes_out_as_tmux_s_presets() {
+    const PANE_AND_SIZE: &str = "#{pane_width}x#{pane_height} at #{pane_left},#{pane_top}";
+    let server = TestServer::named("layout");
+    // tmux's own default size, so the panes are the sizes tmux gives them.
+    let name = server.start("layout", &["-x", "80", "-y", "24", "cmd.exe"]);
+    for _ in 0..2 {
+        let (split, _, error) = server.wmux(&["split-window", "-h", "-d", "-t", &name, "cmd.exe"]);
+        assert!(split, "split-window failed: {error}");
+    }
+
+    let (laid, _, error) = server.wmux(&["select-layout", "-t", &name, "even-vertical"]);
+    assert!(laid, "select-layout failed: {error}");
+    // 24 rows less two borders, 22, in three.
+    assert_eq!(
+        panes(&server, &name, PANE_AND_SIZE),
+        ["80x8 at 0,0", "80x7 at 0,9", "80x7 at 0,17"]
+    );
+
+    // The preset after even-vertical is main-horizontal: the main pane's
+    // 24 rows, less the border and the one row the others need at least.
+    let (laid, _, error) = server.wmux(&["next-layout", "-t", &name]);
+    assert!(laid, "next-layout failed: {error}");
+    assert_eq!(
+        panes(&server, &name, PANE_AND_SIZE),
+        ["80x22 at 0,0", "40x1 at 0,23", "39x1 at 41,23"]
+    );
+
+    let (refused, _, _) = server.wmux(&["select-layout", "-t", &name, "sideways"]);
+    assert!(!refused, "an unknown layout was accepted");
+
+    assert!(server.wmux(&["kill-session", "-t", &name]).0);
+    server.wait_until_gone(&name);
+}
+
+#[test]
 fn panes_swap_rotate_and_zoom_from_the_command_line() {
     const PANE_ID: &str = "#{pane_id}";
     const WIDTH: &str = "#{pane_width}";

@@ -113,6 +113,9 @@ internal static class ServerUi
     /// <summary>tmux binds prefix + Alt-arrow to <c>resize-pane -L/-R/-U/-D 5</c>.</summary>
     private const int AltResizeCells = 5;
 
+    /// <summary>tmux binds prefix + Alt-1 to Alt-5 to its preset layouts, in this order.</summary>
+    private static readonly string[] Layouts = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"];
+
     /// <summary>tmux's <c>PANE_MINIMUM</c>: a dragged border leaves a pane a cell.</summary>
     private const int SmallestPane = 1;
 
@@ -704,6 +707,7 @@ internal static class ServerUi
             KeyCode.Left or KeyCode.Right or KeyCode.Up or KeyCode.Down => ArrowCommand(key),
             KeyCode.Character when (key.Modifiers & KeyModifiers.Control) != 0 && key.Character is 'o' or 'O' => "rotate-window",
             KeyCode.Character when (key.Modifiers & KeyModifiers.Alt) != 0 && key.Character is 'o' or 'O' => "rotate-window -D",
+            KeyCode.Character when (key.Modifiers & KeyModifiers.Alt) != 0 && key.Character is >= '1' and <= '5' => $"select-layout {Layouts[key.Character - '1']}",
             KeyCode.Character => key.Character switch
             {
                 'c' => "new-window",
@@ -718,6 +722,7 @@ internal static class ServerUi
                 'z' => "resize-pane -Z",
                 '{' => "swap-pane -U",
                 '}' => "swap-pane -D",
+                ' ' => "next-layout",
                 _ => null,
             },
             _ => null,

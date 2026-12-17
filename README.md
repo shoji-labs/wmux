@@ -50,9 +50,8 @@ that layer. wmux is native:
 | The terminal Windows opens a console in | `wmux default-host` | no | no |
 | Screen as JSON with colours | `capture --format json` | no | no |
 
-What wmux does not have yet, and is next: layouts (`select-layout`),
-`display-panes`, copy mode from the keyboard, and `.tmux.conf`
-(`set-option`, `bind-key`). The mouse
+What wmux does not have yet, and is next: `display-panes`, copy mode
+from the keyboard, and `.tmux.conf` (`set-option`, `bind-key`). The mouse
 already selects, copies, pastes, scrolls back and drags borders.
 
 ### Speed
@@ -140,6 +139,8 @@ tmux bindings, so muscle memory carries over:
 | `Ctrl-B` `z` | Zoom: the pane has the whole window, until `z` again or another pane is chosen (`Z` on the status line) |
 | `Ctrl-B` `{` / `}` | Swap the pane with the one before / after it |
 | `Ctrl-B` `Ctrl-O` / `Alt-O` | Rotate the window's panes one place up / down |
+| `Ctrl-B` `Space` | Lay the panes out as the next preset layout |
+| `Ctrl-B` `Alt-1` ... `Alt-5` | even-horizontal, even-vertical, main-horizontal, main-vertical, tiled |
 
 The mouse works as in tmux with `mouse on`: a click makes a pane active or,
 on the status line, a window current; dragging a border resizes; the wheel
@@ -215,6 +216,7 @@ tmux kill-session -t build
 | `resize-pane [-t] -L/-R/-U/-D [N]`, `resize-pane -Z` | moves the pane's border, or zooms the pane |
 | `swap-pane [-t] [-U] [-D]` | trades the pane's place with the one before or after it |
 | `rotate-window [-t] [-U] [-D]` | moves every pane of the window one place |
+| `select-layout [-t] [-n] [-p] [layout]`, `next-layout`, `previous-layout` | lays the panes out as one of tmux's five presets |
 
 A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
 tools decide they are inside tmux.
