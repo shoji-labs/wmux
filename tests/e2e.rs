@@ -1992,6 +1992,89 @@ fn prefix_x_asks_before_it_kills_the_pane() {
 }
 
 #[test]
+fn prefix_q_numbers_the_panes_and_a_number_makes_its_pane_active() {
+    const PREFIX: u8 = 0x02;
+    const SPLIT: u8 = b'%';
+    const NUMBERS: u8 = b'q';
+    const FIRST_PANE: u8 = b'0';
+    const BORDER: char = '│';
+    // The large digits' block glyphs.
+    const GLYPH: char = '█';
+    const TYPED: &str = "zqwk";
+    // Long enough that a busy machine still finds the numbers up when the key comes.
+    const SHOWN_FOR: &str = "set -g display-panes-time 30000\n";
+    let config = std::env::temp_dir().join(format!("wmux-e2e-numbers-{}.conf", std::process::id()));
+    std::fs::write(&config, SHOWN_FOR).expect("write the configuration file");
+    let config_path = config.display().to_string();
+    let session = start_session_in(
+        "numbers",
+        &[("WMUX_CONFIG", &config_path)],
+        &[],
+        &IDLE_PROGRAM,
+    );
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+    let typed = |bytes: &[u8]| {
+        ClientMsg::Input(bytes.to_vec())
+            .write_to(&mut &*conn)
+            .expect("type");
+    };
+
+    // The new pane, at the right, is active after the split.
+    typed(&[PREFIX]);
+    typed(&[SPLIT]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(BORDER),
+        "two panes",
+    );
+
+    typed(&[PREFIX]);
+    typed(&[NUMBERS]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(GLYPH),
+        "the pane numbers",
+    );
+    typed(&[FIRST_PANE]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(GLYPH),
+        "the numbers put away",
+    );
+
+    // What is typed now goes to the first pane: left of the border.
+    typed(TYPED.as_bytes());
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| {
+            screen.lines().any(|line| {
+                matches!((line.find(TYPED), line.find(BORDER)), (Some(text), Some(border)) if text < border)
+            })
+        },
+        "the typing in the first pane",
+    );
+    let _ = std::fs::remove_file(&config);
+}
+
+#[test]
 fn a_right_click_opens_tmux_s_pane_menu_whose_keys_run_it() {
     const BORDER: char = '│';
     const ENTRY: &str = "ertical split";

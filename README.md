@@ -52,8 +52,8 @@ that layer. wmux is native:
 | What the key after the prefix does | a menu by the cursor, as you type, your own bindings first | `Ctrl-B ?`: a list of every binding | the same |
 | Your `.tmux.conf` | read as it is: prefix, `bind`, `unbind`, `source-file` | yes | yes |
 
-What wmux does not have yet, and is next: `display-panes`, copy mode
-from the keyboard, and the options beyond the prefix (`status-*`,
+What wmux does not have yet, and is next: copy mode from the keyboard,
+and the options beyond the prefix and `display-panes-time` (`status-*`,
 `base-index`), which a `.tmux.conf` may set but wmux does not apply yet.
 The mouse already selects, copies, pastes, scrolls back and drags borders.
 
@@ -143,6 +143,7 @@ arrows) are one entry that opens to list them. `Esc` puts the menu away.
 | `Ctrl-B` `0`–`9` | The window with that index |
 | `Ctrl-B` `%` / `"` | Split the pane: a new one beside it / below it |
 | `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
+| `Ctrl-B` `q` | Number the panes; a number makes its pane active (`display-panes`) |
 | `Ctrl-B` arrow | The pane in that direction |
 | `Ctrl-B` `Ctrl`-arrow / `Alt`-arrow | Resize the pane by 1 / 5 cells |
 | `Ctrl-B` `z` | Zoom: the pane has the whole window, until `z` again or another pane is chosen (`Z` on the status line) |
@@ -195,6 +196,7 @@ holds tmux's commands:
 | `unbind [-a] [-n] KEY` | The key no longer does anything; `-a` unbinds every key of the table |
 | `source-file [-q] FILE` | Reads another file, or the same one again into a running server |
 | `bind x confirm-before -p "kill-pane #P? (y/n)" kill-pane` | A binding that asks first, in a menu by the cursor |
+| `set -g display-panes-time MS` | How long `Ctrl-B q` shows the pane numbers (1000) |
 | `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
 
 Your bindings come first in the `Ctrl-B` menu, with the command they run.

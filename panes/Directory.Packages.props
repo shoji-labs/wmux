@@ -4,7 +4,7 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <!-- The ShojiTty packages (shoji-labs/ShojiTty), one version for all of them. -->
-    <ShojiTtyVersion>0.16.0</ShojiTtyVersion>
+    <ShojiTtyVersion>0.17.0</ShojiTtyVersion>
   </PropertyGroup>
 
   <ItemGroup>

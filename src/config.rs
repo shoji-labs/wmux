@@ -114,7 +114,8 @@ fn expand(path: &str) -> PathBuf {
 }
 
 /// The settings for the UI, one line each, tab separated: the prefix
-/// (`prefix`, key), a table cleared (`cleared`, table), and each key of
+/// (`prefix`, key), each other option (`option`, name, value), a table
+/// cleared (`cleared`, table), and each key of
 /// each table (`bind`, table, key, command; no command when unbound). A
 /// key is its modifier bits (as ShojiTty's: Shift 1, Alt 2, Ctrl 4), what
 /// it is (`c:x` for a character, else its name: `Enter`, `F5`) and how tmux
@@ -132,6 +133,9 @@ impl Settings {
         let mut lines = Vec::new();
         if let Some(prefix) = self.prefix {
             lines.push(format!("prefix\t{}", described_key(prefix)));
+        }
+        for (name, value) in &self.options {
+            lines.push(format!("option\t{name}\t{value}"));
         }
         for (name, table) in &self.tables {
             if table.cleared {
@@ -542,6 +546,12 @@ mod tests {
             lines.contains(&"bind\troot\t2\tc:z\tM-z\tresize-pane -Z"),
             "{described}"
         );
+    }
+
+    #[test]
+    fn options_are_described_for_the_ui() {
+        let described = applied("set -g display-panes-time 4000").described();
+        assert_eq!(described, "option\tdisplay-panes-time\t4000");
     }
 
     #[test]

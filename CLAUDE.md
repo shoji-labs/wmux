@@ -73,7 +73,12 @@ separated by `;` runs each in turn.
 does, in a `ContextMenu` by the cursor (Yes, No); `confirm-before` and
 `send-prefix` in a binding are the UI's, every other command the server's.
 
-Where it is going, in order: `display-panes`; the status line and the options a `.tmux.conf` sets
+`prefix q` (`display-panes`) puts a ShojiTty `Badge` over each pane for
+`display-panes-time`; the next key is the UI's: a number focuses its pane
+as a click does (so the keys after it are already that pane's), any other
+key puts the numbers away. Options reach the UI as `option` lines.
+
+Where it is going, in order: the status line and the options a `.tmux.conf` sets
 beyond the prefix, at which point every window is drawn; copy mode.
 
 Differences from tmux that are deliberate:
