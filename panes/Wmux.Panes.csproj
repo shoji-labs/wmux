@@ -2,9 +2,11 @@
 
   <!--
     wmux-panes.dll: the server's UI, one ShojiTty application that draws every
-    attached terminal and reads its keys. This project compiles it ahead of
-    time into a native library with C exports, which the wmux server loads
-    (src/server_ui.rs). build.rs publishes it.
+    attached terminal and reads its keys, and the attach client's side, which
+    reads and writes the terminal the client runs in (ShojiTty's ConsoleRelay).
+    This project compiles it ahead of time into a native library with C
+    exports, which the wmux server (src/server_ui.rs) and client
+    (src/client_ui.rs) load. build.rs publishes it.
   -->
   <PropertyGroup>
     <AssemblyName>wmux-panes</AssemblyName>
@@ -28,6 +30,7 @@
     <PackageReference Include="ShojiTty.Terminal" />
     <PackageReference Include="ShojiTty.Hosting" />
     <PackageReference Include="ShojiTty.Controls" />
+    <PackageReference Include="ShojiTty.Pty" />
   </ItemGroup>
 
 </Project>

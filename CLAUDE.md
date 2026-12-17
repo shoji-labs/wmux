@@ -38,7 +38,9 @@ panes (`split-window`, `select-pane`, `kill-pane`, the prefix keys `%` `"`
 Every attached terminal is drawn and read by one headless ShojiTty
 application inside the server (`wmux-panes.dll`, loaded by
 `src/server_ui.rs`): the panes, the lines between them, the status line, the
-prefix keys and the mouse. The client only carries bytes. tmux's command names, targets and formats work against that
+prefix keys and the mouse. The client only carries bytes: the terminal it
+runs in is read and written by ShojiTty's `ConsoleRelay`, loaded from the
+same library (`src/client_ui.rs`). tmux's command names, targets and formats work against that
 (`src/tmux.rs`, `src/target.rs`, `src/format.rs`). A default-terminal handoff
 reaches the server too:
 the `com-server` process Windows starts duplicates the console's handles into
@@ -97,15 +99,16 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
 | `src/layout.rs` | tmux's layout cells: how a window is divided among its panes and the pane beside another. |
 | `src/server_ui.rs` | Loads `wmux-panes.dll`; the calls into the UI and the `Server` callbacks it makes back. |
-| `panes/` | `wmux-panes.dll`: the server's ShojiTty application (NuGet `ShojiTty.*`), compiled ahead of time with C exports. One view per attached client: panes, borders, status line, prefix keys. `build.rs` publishes it beside the exe. |
+| `panes/` | `wmux-panes.dll`: the server's ShojiTty application (NuGet `ShojiTty.*`), compiled ahead of time with C exports. One view per attached client: panes, borders, status line, prefix keys. Also the attach client's terminal (`ClientExports.cs`: ShojiTty's `ConsoleRelay`). `build.rs` publishes it beside the exe. |
 | `src/keys.rs` | Key names (`F1`, `Alt-F10`, `C-x`) to xterm VT bytes or console key records. |
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
 | `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
 | `src/target.rs` | tmux's targets (`session:window.pane`, `=name`, patterns, ids), resolved against the running sessions. |
 | `src/tmux.rs` | The rest of tmux's vocabulary: command strings, `send-keys` arguments, the format variables of a session. |
-| `src/client.rs` | Attach loop: console input to the server, the server's drawing to the console, resize polling. |
+| `src/client.rs` | The client's requests; `attach` carries bytes between the session's pipe and the terminal relay. |
+| `src/client_ui.rs` | Loads the attach client's terminal relay from `wmux-panes.dll` (ShojiTty's `ConsoleRelay`: console modes, VT input, size, alternate screen, clipboard answers) and gives it the session as a `Peer`. |
 | `src/run.rs` | PowerShell command execution with structured results. |
-| `src/console.rs` | Raw-mode guard and console size. |
+| `src/console.rs` | The console's size, getting a console, keeping std handles from children. No reading or writing it: that is the relay's. |
 | `src/main.rs` | CLI only. Keep logic in the library. |
 
 The crate is deliberately split into a lib and a thin bin so integration tests
@@ -218,12 +221,12 @@ is cancelled by the release and can never detach.
 catch this class of bug.** They still cover byte plumbing, but key encoding
 must be tested against captured real-terminal sequences.
 
-**Never read console input with `std::io::stdin()`.** Rust's Windows
-implementation goes through `ReadConsoleW`, the legacy console path, which does
-not deliver `ENABLE_VIRTUAL_TERMINAL_INPUT` bytes. The Ctrl-B prefix fell
-straight through to the session, PSReadLine treated it as backward-char, and
-detaching was impossible. Use `console::read_console_input`, which calls
-`ReadFile` on the console handle — the documented path for VT input.
+**Console input is read with `ReadFile`, never `ReadConsoleW`.** The legacy
+path (`std::io::stdin()` in Rust) does not deliver
+`ENABLE_VIRTUAL_TERMINAL_INPUT` bytes: the Ctrl-B prefix fell straight through
+to the session, PSReadLine treated it as backward-char, and detaching was
+impossible. ShojiTty's `ConsoleRelay` reads the console handle with `ReadFile`,
+the documented path for VT input; wmux reads no console itself.
 `ctrl_b_then_d_is_intercepted_by_the_client_not_the_session` guards this.
 
 **A session's ConPTY is a real console, so wmux can test its own client.**

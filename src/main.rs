@@ -1358,8 +1358,6 @@ fn cmd_detach(name: Option<String>) -> Result<()> {
 }
 
 fn cmd_keys() -> Result<()> {
-    use std::io::Write;
-
     let prefix = client::configured_prefix();
     println!("wmux keys — press keys to see the bytes wmux receives.");
     println!(
@@ -1367,17 +1365,32 @@ fn cmd_keys() -> Result<()> {
         (prefix + b'@') as char
     );
     println!("Ctrl-Q quits.\n");
+    // ShojiTty reads the console as an attached session's terminal is read;
+    // each read comes back as a line to show.
+    wmux::client_ui::relay(&KeysShown::new(prefix), wmux::client_ui::options::NONE)
+}
 
-    let _raw = console::RawMode::enter()?;
-    let mut stdout = std::io::stdout();
-    let mut buf = [0u8; 256];
+/// `wmux keys`: each read from the terminal, shown back as a line of hex.
+struct KeysShown {
+    prefix: u8,
+    lines: std::sync::Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
+    next: std::sync::Mutex<std::sync::mpsc::Sender<Option<Vec<u8>>>>,
+}
 
-    loop {
-        let n = console::read_console_input(&mut buf)?;
-        if n == 0 {
-            break;
+impl KeysShown {
+    /// Ctrl-Q.
+    const QUIT: u8 = 0x11;
+
+    fn new(prefix: u8) -> KeysShown {
+        let (next, lines) = std::sync::mpsc::channel();
+        KeysShown {
+            prefix,
+            lines: std::sync::Mutex::new(lines),
+            next: std::sync::Mutex::new(next),
         }
-        let bytes = &buf[..n];
+    }
+
+    fn line(&self, bytes: &[u8]) -> String {
         let hex = bytes
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1393,20 +1406,37 @@ fn cmd_keys() -> Result<()> {
                 }
             })
             .collect();
-        let note = if bytes.contains(&prefix) {
+        let note = if bytes.contains(&self.prefix) {
             "  <- prefix seen"
         } else {
             ""
         };
-        // \r\n because the console is in raw mode.
-        write!(stdout, "  {hex:<40} {printable}{note}\r\n")?;
-        stdout.flush()?;
+        // \r\n: nothing turns a line feed into a new line here.
+        format!("  {hex:<40} {printable}{note}\r\n")
+    }
+}
 
-        if bytes.contains(&0x11) {
-            break;
+impl wmux::client_ui::Peer for KeysShown {
+    fn read(&self, into: &mut [u8]) -> usize {
+        match self.lines.lock().unwrap().recv() {
+            Ok(Some(line)) => {
+                let n = line.len().min(into.len());
+                into[..n].copy_from_slice(&line[..n]);
+                n
+            }
+            Ok(None) | Err(_) => 0,
         }
     }
-    Ok(())
+
+    fn typed(&self, bytes: &[u8]) {
+        let next = self.next.lock().unwrap();
+        let _ = next.send(Some(self.line(bytes).into_bytes()));
+        if bytes.contains(&Self::QUIT) {
+            let _ = next.send(None);
+        }
+    }
+
+    fn resized(&self, _cols: u16, _rows: u16) {}
 }
 
 /// Starts a session in the server, starting the server first when none is

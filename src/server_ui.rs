@@ -13,15 +13,29 @@ use crate::layout::{Rect, Shape, Split};
 const LIBRARY: &str = "wmux-panes.dll";
 
 /// An export before it is known for what it is.
-type Export = unsafe extern "system" fn() -> isize;
+pub(crate) type Export = unsafe extern "system" fn() -> isize;
 
 /// `wmux-panes.dll` (`panes/`), compiled ahead of time from .NET and
 /// published beside `wmux.exe` by `build.rs`; loaded for the life of the
-/// process.
-struct Module {
+/// process, by the server for its UI and by the attach client for its
+/// terminal ([`crate::client_ui`]).
+pub(crate) struct Module {
     handle: windows_sys::Win32::Foundation::HMODULE,
     path: std::path::PathBuf,
 }
+
+/// The library, loaded once per process.
+pub(crate) fn library() -> Result<&'static Module, &'static str> {
+    static LIBRARY: OnceLock<Result<Module, String>> = OnceLock::new();
+    LIBRARY
+        .get_or_init(Module::load)
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+// SAFETY: a module handle is valid on any thread, for the life of the process.
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
 
 impl Module {
     fn load() -> Result<Module, String> {
@@ -67,7 +81,7 @@ impl Module {
     }
 
     /// An export, to be transmuted to its signature by the caller.
-    fn export(&self, name: &str) -> Result<Export, String> {
+    pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
         let symbol = format!("{name}\0");
         // SAFETY: a loaded module and a NUL-terminated name.
         unsafe {
@@ -204,7 +218,7 @@ pub fn failure() -> Option<&'static str> {
 
 impl Ui {
     fn start(prefix: u8) -> Result<Ui, String> {
-        let module = Module::load()?;
+        let module = library()?;
         let export = |name: &'static str| module.export(name);
         // SAFETY: each export has the signature its type declares
         // (panes/UiExports.cs).
@@ -787,7 +801,9 @@ mod tests {
         let (column, row) = INSIDE_THE_PANE;
         ui.client_input(CLIENT, &mouse(RIGHT_BUTTON, column, row, 'M'));
         ui.client_input(CLIENT, &mouse(RIGHT_BUTTON, column, row, 'm'));
-        let request = String::from_utf8_lossy(crate::clipboard::REQUEST).into_owned();
+        /// What ShojiTty writes to ask the terminal what its clipboard holds (OSC 52).
+        const CLIPBOARD_REQUEST: &str = "\x1b]52;c;?\x07";
+        let request = CLIPBOARD_REQUEST.to_string();
         until(shown(CLIENT, &request), "asked for the clipboard");
         ui.client_input(CLIENT, format!("\x1b]52;c;{COPIED_ENCODED}\x07").as_bytes());
         until(
