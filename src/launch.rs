@@ -121,6 +121,41 @@ pub fn default_shell() -> String {
     }
 }
 
+/// A shell command line, as tmux's run-shell and if-shell run it: by the
+/// default shell (`default_shell`), the way that shell takes one: `-Command`
+/// for PowerShell, `/c` for cmd, `-c` for any other (sh, bash).
+pub fn shell_command(command: &str) -> std::process::Command {
+    let shell = default_shell();
+    // A path with spaces in it is one program; anything else may carry arguments.
+    let shell = match std::path::Path::new(&shell).is_file() {
+        true => vec![shell],
+        false => crate::tmux::split_command(&shell),
+    };
+    let (program, arguments) = shell
+        .split_first()
+        .map_or(("pwsh.exe", &[][..]), |(p, a)| (p.as_str(), a));
+    let mut process = std::process::Command::new(program);
+    process.args(arguments);
+    let stem = std::path::Path::new(program)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match stem.as_str() {
+        "pwsh" | "powershell" => {
+            process.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        }
+        "cmd" => {
+            use std::os::windows::process::CommandExt;
+            // cmd reads its own command line, not argv: given as it is.
+            process.args(["/d", "/c"]).raw_arg(command);
+        }
+        _ => {
+            process.args(["-c", command]);
+        }
+    }
+    process
+}
+
 /// Cheap PATH lookup; avoids pulling in a crate for one call.
 fn which(exe: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {

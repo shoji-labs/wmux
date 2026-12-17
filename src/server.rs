@@ -1387,6 +1387,52 @@ impl Session {
                     _ => Err(format!("can't find window: {target}")),
                 }
             }
+            ["run-shell", rest @ ..] => {
+                let flags = crate::tmux::shell_flags(rest)?;
+                let [command] = flags.arguments.as_slice() else {
+                    return Err("run-shell takes one command".into());
+                };
+                let (sess, pane, command) = (self.clone(), pane.clone(), command.clone());
+                let tmux_command = flags.tmux_command;
+                let run = move || {
+                    let result = match tmux_command {
+                        true => sess.pane_command(&pane, &command),
+                        false => run_shell(&command).and_then(|succeeded| match succeeded {
+                            true => Ok(()),
+                            false => Err("returned an error".into()),
+                        }),
+                    };
+                    if let Err(why) = result {
+                        log(&format!("run-shell {command}: {why}"));
+                    }
+                };
+                match flags.background {
+                    true => drop(std::thread::spawn(run)),
+                    false => run(),
+                }
+                Ok(())
+            }
+            ["if-shell", rest @ ..] => {
+                let flags = crate::tmux::shell_flags(rest)?;
+                let (condition, then, otherwise) = match flags.arguments.as_slice() {
+                    [condition, then] => (condition, then, None),
+                    [condition, then, otherwise] => (condition, then, Some(otherwise)),
+                    _ => return Err("if-shell takes a condition and one or two commands".into()),
+                };
+                // A binding's format names nothing here yet: it is taken as written.
+                let holds = match flags.format {
+                    true => crate::format::is_true(&crate::format::expand(
+                        condition,
+                        &Default::default(),
+                    )),
+                    false => run_shell(condition)?,
+                };
+                match (holds, otherwise) {
+                    (true, _) => self.pane_command(pane, then),
+                    (false, Some(otherwise)) => self.pane_command(pane, otherwise),
+                    (false, None) => Ok(()),
+                }
+            }
             ["paste-buffer", flags @ ..] => {
                 let (name, delete) = crate::tmux::paste_buffer_flags(flags)?;
                 match buffer_request(BufferRequest::Paste {
@@ -1841,6 +1887,23 @@ fn buffer_request(request: BufferRequest) -> ServerMsg {
         }
     }
     reply.unwrap_or_else(ServerMsg::Error)
+}
+
+/// A shell command a binding runs (run-shell, if-shell's condition), with no
+/// console of its own and its output going nowhere (tmux would show it in
+/// the pane): whether it succeeded.
+fn run_shell(command: &str) -> std::result::Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    crate::launch::shell_command(command)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .map_err(|e| format!("{e}"))
 }
 
 /// Text into a pane's program as a paste: by the UI, which brackets it when
