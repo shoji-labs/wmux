@@ -883,6 +883,15 @@ internal static class ServerUi
                 {
                     Set = [.. Arrows(KeyModifiers.Control, "C-", way => $"resize-pane {way}", "1 cell"), .. Arrows(KeyModifiers.Alt, "M-", way => $"resize-pane {way} {AltResizeCells}", "5 cells")],
                 },
+                // tmux's x and &: each asks first, as tmux's confirm-before does.
+                new(new RoutedCommand("{x &} Kill pane or window"))
+                {
+                    Set =
+                    [
+                        new(new RoutedCommand("&x Kill pane", "Kill the pane, after asking") { EitherCase = false }, () => Confirm($"Kill pane %{_active}?", "kill-pane")),
+                        new(new RoutedCommand("&& Kill window", "Kill the window and its panes, after asking"), () => Confirm($"Kill window {Plain(CurrentWindow(state))}?", "kill-window")),
+                    ],
+                },
                 null,
                 new(new RoutedCommand("&Detach", "Detach this client; the session runs on"), () => Leave(id)),
                 new(new RoutedCommand($"{Braced(_prefixName)} Send the prefix", "The prefix key, to the pane's program", _prefix), SendPrefix),
@@ -939,18 +948,123 @@ internal static class ServerUi
         // The prefix on to the pane's program, as the program reads it.
         private void SendPrefix() => View?.Screen.Dispatch(_prefix);
 
-        // A bound key's command: tmux's send-prefix is the UI's, which knows
-        // the prefix and types it; any other is the server's.
+        // A bound key's command: tmux's send-prefix and confirm-before are the
+        // UI's, which knows the prefix and asks; any other is the server's.
         private void RunBound(string command)
         {
-            if (command == "send-prefix")
+            var words = Words(command);
+            switch (words)
             {
-                SendPrefix();
+                case ["send-prefix"]:
+                    SendPrefix();
+                    return;
+                case ["confirm-before", "-p", var prompt, .. var asked] when asked.Length > 0:
+                    Confirm(Question(prompt), string.Join(' ', asked.Select(Quoted)));
+                    return;
+                case ["confirm-before", .. var asked] when asked.Length > 0:
+                    Confirm($"{string.Join(' ', asked)}?", string.Join(' ', asked.Select(Quoted)));
+                    return;
+                default:
+                    RunCommand(command);
+                    return;
+            }
+        }
+
+        // tmux's prompt for this pane and window, less the (y/n) the menu's
+        // Yes and No take the place of.
+        private string Question(string prompt)
+        {
+            const string YesOrNo = "(y/n)";
+            var question = prompt.Replace(YesOrNo, string.Empty, StringComparison.Ordinal).Trim()
+                .Replace("#P", $"%{_active}", StringComparison.Ordinal)
+                .Replace("#W", CurrentWindow(HintState.Of(_shown, _panes.Count)), StringComparison.Ordinal);
+            return Plain(question);
+        }
+
+        // Asks, in a menu by the cursor, whether to run the command: y runs
+        // it; n, Esc or a click elsewhere leaves things as they are.
+        private void Confirm(string question, string command)
+        {
+            if (View is not { } view)
+            {
                 return;
             }
 
-            RunCommand(command);
+            var ask = new ContextMenu([new MenuItem(question, null) { IsEnabled = false }, new MenuItem("&Yes", () => RunCommand(command)), new MenuItem("&No", () => { })])
+            {
+                LabelsMarkKeys = true,
+            };
+            ask.Closed += (_, _) => View?.Repaint();
+            var (row, column) = CursorOnScreen();
+            ask.Show(view.Screen, row + 1, column);
+            view.DrawFrame();
         }
+
+        // The current window's name, as the status line lists it (0:pwsh*).
+        private static string CurrentWindow(HintState state)
+        {
+            const string CurrentMark = "*";
+            var current = state.Windows.FirstOrDefault(window => window.Contains(CurrentMark, StringComparison.Ordinal)) ?? string.Empty;
+            return current.TrimEnd('*', '-', 'Z');
+        }
+
+        // Text shown as it is in a menu whose labels mark keys.
+        private static string Plain(string text) =>
+            text.Replace("&", "and", StringComparison.Ordinal).Replace("{", "(", StringComparison.Ordinal).Replace("}", ")", StringComparison.Ordinal);
+
+        // A command line split as the server splits it: whitespace, and
+        // quotes that keep what they hold in one word.
+        private static string[] Words(string line)
+        {
+            var words = new List<string>();
+            var word = new StringBuilder();
+            var inWord = false;
+            char? quote = null;
+            foreach (var c in line)
+            {
+                if (quote is { } open)
+                {
+                    if (c == open)
+                    {
+                        quote = null;
+                    }
+                    else
+                    {
+                        word.Append(c);
+                    }
+                }
+                else if (c is '\'' or '"')
+                {
+                    quote = c;
+                    inWord = true;
+                }
+                else if (char.IsWhiteSpace(c))
+                {
+                    if (inWord)
+                    {
+                        words.Add(word.ToString());
+                        word.Clear();
+                        inWord = false;
+                    }
+                }
+                else
+                {
+                    word.Append(c);
+                    inWord = true;
+                }
+            }
+
+            if (inWord)
+            {
+                words.Add(word.ToString());
+            }
+
+            return [.. words];
+        }
+
+        // A word as the server's splitter reads it back.
+        private static string Quoted(string word) =>
+            word.Length > 0 && !word.Any(c => char.IsWhiteSpace(c) || c is '\'' or '"') ? word : word.Contains('\'', StringComparison.Ordinal) ? $"\"{word}\"" : $"'{word}'";
 
         // The menu's entries: the bindings, with what they apply to now.
         private List<MenuItem> HintsFor(HintState state) =>

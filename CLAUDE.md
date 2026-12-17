@@ -69,8 +69,11 @@ any key the user bound or unbound, and a root-table key (`bind -n`) runs
 before the prefix is looked for. A command line of several commands
 separated by `;` runs each in turn.
 
-Where it is going, in order: `confirm-before` for `prefix x`,
-`display-panes`; the status line and the options a `.tmux.conf` sets
+`prefix x` and `prefix &` ask before they kill, as tmux's `confirm-before`
+does, in a `ContextMenu` by the cursor (Yes, No); `confirm-before` and
+`send-prefix` in a binding are the UI's, every other command the server's.
+
+Where it is going, in order: `display-panes`; the status line and the options a `.tmux.conf` sets
 beyond the prefix, at which point every window is drawn; copy mode.
 
 Differences from tmux that are deliberate:
