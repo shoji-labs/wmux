@@ -49,11 +49,13 @@ that layer. wmux is native:
 | Commands as PowerShell objects | `wmux run` | no | no |
 | The terminal Windows opens a console in | `wmux default-host` | no | no |
 | Screen as JSON with colours | `capture --format json` | no | no |
-| What the key after the prefix does | a menu by the cursor, as you type | `Ctrl-B ?`: a list of every binding | the same |
+| What the key after the prefix does | a menu by the cursor, as you type, your own bindings first | `Ctrl-B ?`: a list of every binding | the same |
+| Your `.tmux.conf` | read as it is: prefix, `bind`, `unbind`, `source-file` | yes | yes |
 
 What wmux does not have yet, and is next: `display-panes`, copy mode
-from the keyboard, and `.tmux.conf` (`set-option`, `bind-key`). The mouse
-already selects, copies, pastes, scrolls back and drags borders.
+from the keyboard, and the options beyond the prefix (`status-*`,
+`base-index`), which a `.tmux.conf` may set but wmux does not apply yet.
+The mouse already selects, copies, pastes, scrolls back and drags borders.
 
 ### Speed
 
@@ -164,11 +166,41 @@ wmux detach build    # from any other terminal
 ```
 
 PSReadLine binds `Ctrl-B` to backward-char, which is the same tradeoff tmux
-users already live with. To rebind:
+users already live with. To rebind, as in tmux:
 
-```powershell
-$env:WMUX_PREFIX = '^A'    # or any ^X form, or a literal control byte
+```tmux
+# ~/.tmux.conf, or ~/.wmux.conf to keep wmux's apart
+set -g prefix C-a
+unbind C-b
+bind C-a send-prefix
+bind | split-window -h
+bind - split-window -v
+bind -n M-z resize-pane -Z          # Alt-Z alone, no prefix
+bind r source-file ~/.tmux.conf     # reload
 ```
+
+### Configuration
+
+A server reads one file when it starts, as tmux's does: `wmux -f FILE` (or
+`WMUX_CONFIG`), else the first of `~/.wmux.conf`, `~/.tmux.conf` and
+`~/.config/tmux/tmux.conf`. It is written as tmux's is (comments, quotes,
+`\\` at the end of a line, `\\;` between the commands of one binding) and
+holds tmux's commands:
+
+| Command | Effect |
+|---|---|
+| `set -g prefix KEY` | The prefix key: `C-a`, `C-Space`, `M-a`, `F12` |
+| `bind [-n] [-T table] KEY COMMAND` | The key after the prefix, or on its own with `-n`, runs the command; it replaces wmux's binding of the key |
+| `unbind [-a] [-n] KEY` | The key no longer does anything; `-a` unbinds every key of the table |
+| `source-file [-q] FILE` | Reads another file, or the same one again into a running server |
+| `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
+
+Your bindings come first in the `Ctrl-B` menu, with the command they run.
+The same commands run from the command line against the running server
+(`wmux bind-key | split-window -h`, `wmux source-file ~/.tmux.conf`) and
+from a binding. A line wmux cannot run is logged (`WMUX_LOG`) and the rest
+of the file still applies. `WMUX_PREFIX` (`^A`) still sets the prefix
+when no file does.
 
 ### Named keys
 
@@ -366,7 +398,8 @@ Everything is registered under `HKCU`, so no administrator rights are needed.
 
 | Variable | Effect |
 |---|---|
-| `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. |
+| `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. A file's `set -g prefix` wins. |
+| `WMUX_CONFIG` | The configuration file a server reads, as `-f` names it. |
 | `WMUX_SHELL` | Program `wmux new` runs. Defaults to `pwsh.exe`, then `powershell.exe`. |
 | `WMUX_LOG` | Set to anything to log to `%LOCALAPPDATA%\wmux\wmux.log`. |
 | `WMUX_SESSION` | Set *inside* a session to its name. |

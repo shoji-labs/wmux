@@ -72,8 +72,14 @@ internal static class ServerUi
     /// <summary>tmux's prefix key, Ctrl-B, unless the server was given another.</summary>
     private static KeyInput _prefix = new(KeyCode.Character, 'b', KeyModifiers.Control);
 
-    /// <summary>The control byte the prefix key types when it is sent on (prefix twice).</summary>
-    private static byte _prefixByte = 0x02;
+    /// <summary>The prefix as tmux writes it, for the menu.</summary>
+    private static string _prefixName = "C-b";
+
+    /// <summary>The prefix the server started with, which a file's prefix replaces.</summary>
+    private static (KeyInput Key, string Name) _startPrefix = (_prefix, _prefixName);
+
+    /// <summary>The keys a configuration file or a command bound and unbound.</summary>
+    private static volatile KeyTables _keys = KeyTables.None;
 
     /// <summary>Rows the status line takes, at the bottom as in tmux.</summary>
     private const int StatusRows = 1;
@@ -153,8 +159,9 @@ internal static class ServerUi
         }
 
         _server = server;
-        _prefixByte = prefix;
         _prefix = new KeyInput(KeyCode.Character, KeyOf(prefix), KeyModifiers.Control);
+        _prefixName = $"C-{KeyOf(prefix)}";
+        _startPrefix = (_prefix, _prefixName);
         _app = new HeadlessApplication("wmux UI");
         _clock = new Timer(OnClockTick, null, UntilNextMinute(), ClockTick);
     }
@@ -173,6 +180,17 @@ internal static class ServerUi
         {
             client.ShowRight();
         }
+    }
+
+    /// <summary>The key tables a configuration file or a command set: the prefix, and the keys bound and unbound.</summary>
+    public static void KeysBound(string described)
+    {
+        var keys = KeyTables.Parse(described);
+        App.Ui.Post(() =>
+        {
+            _keys = keys;
+            (_prefix, _prefixName) = keys.PrefixKey is { } prefix ? (prefix.Key, prefix.Name) : _startPrefix;
+        });
     }
 
     /// <summary>The key typed with Ctrl to give a control byte: ^A is a, ^\ is \.</summary>
@@ -714,6 +732,13 @@ internal static class ServerUi
         {
             if (input is KeyInput key)
             {
+                // A key bound on its own (bind -n) runs before anything sees it.
+                if (!_prefixPending && _keys.CommandFor(KeyTables.Root, key) is { } bound)
+                {
+                    Post(() => RunBound(bound));
+                    return Task.CompletedTask;
+                }
+
                 if (_prefixPending)
                 {
                     _prefixPending = false;
@@ -830,7 +855,7 @@ internal static class ServerUi
             }).ToList();
             var layouts = Layouts.Select((layout, at) =>
                 Tmux($"{{M-{at + 1}}} {char.ToUpperInvariant(layout[0])}{layout[1..].Replace('-', ' ')}", $"select-layout {layout}", panes, Key((char)('1' + at), KeyModifiers.Alt))).ToList();
-            return
+            List<Binding?> standard =
             [
                 Tmux("&Create window", "new-window"),
                 Tmux("&Next window", "next-window", state.Windows.Count > 1),
@@ -860,9 +885,71 @@ internal static class ServerUi
                 },
                 null,
                 new(new RoutedCommand("&Detach", "Detach this client; the session runs on"), () => Leave(id)),
-                new(new RoutedCommand("{C-b} Send the prefix", "The prefix key, to the pane's program", _prefix), () => TypeIntoActivePane([_prefixByte])),
-                new(CloseHintsCommand),
+                new(new RoutedCommand($"{Braced(_prefixName)} Send the prefix", "The prefix key, to the pane's program", _prefix), SendPrefix),
             ];
+            return [.. Yours(), .. WithoutReplaced(standard), new(CloseHintsCommand)];
+        }
+
+        // The keys the user bound after the prefix, first: in the menu as
+        // they are when there are few, else as one entry that expands.
+        private List<Binding?> Yours()
+        {
+            const int MostShownAsThey = 6;
+            var yours = _keys.In(KeyTables.Prefix)
+                .Where(bound => bound.Command is not null)
+                .Select(bound => new Binding(
+                    new RoutedCommand($"{Braced(bound.Name)} {bound.Command!.Replace("&", "and", StringComparison.Ordinal)}", bound.Command, bound.Key) { EitherCase = false },
+                    () => RunBound(bound.Command!)))
+                .ToList();
+            if (yours.Count == 0)
+            {
+                return [];
+            }
+
+            return yours.Count <= MostShownAsThey ? [.. yours, null] : [new(new RoutedCommand("{…} Your bindings")) { Set = yours }, null];
+        }
+
+        // wmux's bindings less those the user bound again or unbound; a set
+        // keeps the members left, and goes when none is.
+        private static List<Binding?> WithoutReplaced(List<Binding?> standard)
+        {
+            bool Replaced(Binding binding) => binding.Command.Keys.Any(key => _keys.Replaces(KeyTables.Prefix, key));
+            var kept = new List<Binding?>();
+            foreach (var binding in standard)
+            {
+                var left = binding switch
+                {
+                    null => null,
+                    { Set.Count: > 0 } set => set with { Set = set.Set.Where(member => !Replaced(member)).ToList() } is { Set.Count: > 0 } some ? some : null,
+                    _ => Replaced(binding) ? null : binding,
+                };
+                // A line only between entries, never two together.
+                if (left is not null || (binding is null && kept.Count > 0 && kept[^1] is not null))
+                {
+                    kept.Add(left);
+                }
+            }
+
+            return kept;
+        }
+
+        // A key name in braces, marked in the menu; one that holds a brace is written plainly.
+        private static string Braced(string name) => name.Contains('{', StringComparison.Ordinal) || name.Contains('}', StringComparison.Ordinal) ? name : $"{{{name}}}";
+
+        // The prefix on to the pane's program, as the program reads it.
+        private void SendPrefix() => View?.Screen.Dispatch(_prefix);
+
+        // A bound key's command: tmux's send-prefix is the UI's, which knows
+        // the prefix and types it; any other is the server's.
+        private void RunBound(string command)
+        {
+            if (command == "send-prefix")
+            {
+                SendPrefix();
+                return;
+            }
+
+            RunCommand(command);
         }
 
         // The menu's entries: the bindings, with what they apply to now.
@@ -880,21 +967,13 @@ internal static class ServerUi
             }
 
             // An unbound key after the prefix: both go on, as typed.
-            TypeIntoActivePane([_prefixByte]);
+            SendPrefix();
             View?.Screen.Dispatch(key);
         }
 
         private static void Post(Action action) => App.Ui.Post(action);
 
         private void RunCommand(string command) => Call(_server.Command, id, Encoding.UTF8.GetBytes(command));
-
-        private void TypeIntoActivePane(byte[] bytes)
-        {
-            if (_panes.ContainsKey(_active))
-            {
-                Call(_server.ToPane, _active, bytes);
-            }
-        }
     }
 
     // A client's terminal at the other end of the server's pipe: frames go

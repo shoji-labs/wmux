@@ -23,6 +23,7 @@
 
 pub mod client;
 pub mod client_ui;
+pub mod config;
 pub mod console;
 pub mod default_host;
 pub mod format;
