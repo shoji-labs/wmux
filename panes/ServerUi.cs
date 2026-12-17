@@ -636,7 +636,12 @@ internal static class ServerUi
             UpdateRight();
             var active = _panes.GetValueOrDefault(shown.Active).Pane;
             _borders.Active = active;
-            if (active is not null)
+            // A menu open (the Ctrl-B keys, a question) keeps the focus; the pane gets it when the menu closes.
+            if (active is not null && view.Screen.Focus.Focused is ContextMenu menu)
+            {
+                menu.ReturnFocus = active;
+            }
+            else if (active is not null)
             {
                 view.Screen.Focus.Focus(active);
             }
