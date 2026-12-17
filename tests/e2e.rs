@@ -1992,6 +1992,64 @@ fn prefix_x_asks_before_it_kills_the_pane() {
 }
 
 #[test]
+fn prefix_bracket_enters_copy_mode_and_q_leaves_it() {
+    const PREFIX: u8 = 0x02;
+    const COPY_MODE: u8 = b'[';
+    const UP: u8 = b'k';
+    const LEAVE: u8 = b'q';
+    // Copy mode's position at the pane's top right: rows back / history rows.
+    const POSITION_START: &str = "[0/";
+    const TYPED: &str = "zqwk";
+    let session = start_session_with("copy", &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+    let typed = |bytes: &[u8]| {
+        ClientMsg::Input(bytes.to_vec())
+            .write_to(&mut &*conn)
+            .expect("type");
+    };
+
+    typed(&[PREFIX]);
+    typed(&[COPY_MODE]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(POSITION_START),
+        "copy mode's position",
+    );
+
+    // Keys move the cursor; none of them reaches the program.
+    typed(&[UP]);
+    typed(&[LEAVE]);
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(POSITION_START),
+        "copy mode left",
+    );
+    typed(TYPED.as_bytes());
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(TYPED) && !screen.contains("kq"),
+        "the typing reaches the program, and the copy-mode keys did not",
+    );
+}
+
+#[test]
 fn prefix_q_numbers_the_panes_and_a_number_makes_its_pane_active() {
     const PREFIX: u8 = 0x02;
     const SPLIT: u8 = b'%';

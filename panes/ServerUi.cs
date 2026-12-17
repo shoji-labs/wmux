@@ -913,6 +913,7 @@ internal static class ServerUi
                 },
                 new(new RoutedCommand("{Arrows} Pane that way"), Applies: panes) { Set = Arrows(KeyModifiers.None, string.Empty, way => $"select-pane {way}", "Pane") },
                 Tmux(state.Zoomed ? "&Zoom off" : "&Zoom pane", "resize-pane -Z", panes),
+                new(new RoutedCommand("&[ Copy mode", "Move through the pane and its history from the keyboard, select and copy"), CopyMode),
                 new(new RoutedCommand("{{ }} Swap pane"), Applies: panes)
                 {
                     Set = [Tmux("&{ With the previous pane", "swap-pane -U", panes), Tmux("&} With the next pane", "swap-pane -D", panes)],
@@ -1056,6 +1057,15 @@ internal static class ServerUi
 
         // A bound key's command: tmux's send-prefix and confirm-before are the
         // UI's, which knows the prefix and asks; any other is the server's.
+        // tmux's copy mode, ShojiTty's: in the active pane, until q, Esc or a copy.
+        private void CopyMode()
+        {
+            if (View is { } view && Programs.TryGetValue(_active, out var program))
+            {
+                program.CopyMode(view);
+            }
+        }
+
         private void RunBound(string command)
         {
             var words = Words(command);
@@ -1066,6 +1076,9 @@ internal static class ServerUi
                     return;
                 case ["display-panes", ..]:
                     ShowPaneNumbers();
+                    return;
+                case ["copy-mode", ..]:
+                    CopyMode();
                     return;
                 case ["confirm-before", "-p", var prompt, .. var asked] when asked.Length > 0:
                     Confirm(Question(prompt), string.Join(' ', asked.Select(Quoted)));
