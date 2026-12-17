@@ -687,6 +687,25 @@ enum Command {
         _raw: bool,
     },
 
+    /// Wait on a channel until another command signals it, tmux's wait-for:
+    /// how scripts wait for each other.
+    #[command(name = "wait-for", alias = "wait")]
+    WaitFor {
+        /// Wake everyone waiting on the channel.
+        #[arg(short = 'S', group = "step")]
+        signal: bool,
+
+        /// Take the channel's lock, waiting until no one else holds it.
+        #[arg(short = 'L', group = "step")]
+        lock: bool,
+
+        /// Let the channel's lock go.
+        #[arg(short = 'U', group = "step")]
+        unlock: bool,
+
+        channel: String,
+    },
+
     /// Run a shell command, tmux's run-shell: its formats (#{pane_id})
     /// expanded for the target pane, its output printed.
     #[command(name = "run-shell")]
@@ -1364,6 +1383,20 @@ fn run() -> Result<()> {
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
         Command::KillServer => cmd_kill_server(),
+        Command::WaitFor {
+            signal,
+            lock,
+            unlock,
+            channel,
+        } => {
+            let step = match (signal, lock, unlock) {
+                (true, _, _) => protocol::WaitStep::Signal,
+                (_, true, _) => protocol::WaitStep::Lock,
+                (_, _, true) => protocol::WaitStep::Unlock,
+                _ => protocol::WaitStep::Wait,
+            };
+            client::wait_for(&channel, step)
+        }
         Command::RunShell {
             target,
             background,

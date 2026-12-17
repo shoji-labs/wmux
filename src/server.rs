@@ -32,7 +32,7 @@ use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{
     Adoption, BufferRequest, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg,
-    SplitWindow, Tree, WindowFacts,
+    SplitWindow, Tree, WaitStep, WindowFacts,
 };
 use crate::server_ui;
 use crate::session;
@@ -1433,6 +1433,13 @@ impl Session {
                     (false, None) => Ok(()),
                 }
             }
+            ["wait-for", rest @ ..] => {
+                let (step, channel) = crate::tmux::wait_for_words(rest)?;
+                match wait_for(&channel, step) {
+                    ServerMsg::Error(why) => Err(why),
+                    _ => Ok(()),
+                }
+            }
             ["paste-buffer", flags @ ..] => {
                 let (name, delete) = crate::tmux::paste_buffer_flags(flags)?;
                 match buffer_request(BufferRequest::Paste {
@@ -1889,6 +1896,72 @@ fn buffer_request(request: BufferRequest) -> ServerMsg {
     reply.unwrap_or_else(ServerMsg::Error)
 }
 
+/// A wait-for channel: who waits on it, whether it was signalled with no one
+/// waiting, how many times it was signalled, and whether its lock is held.
+#[derive(Debug, Default)]
+struct Channel {
+    waiters: usize,
+    woken: bool,
+    signals: u64,
+    locked: bool,
+}
+
+/// tmux's wait-for channels, the server's, and the change every waiter
+/// waits on.
+static CHANNELS: std::sync::LazyLock<(
+    Mutex<std::collections::HashMap<String, Channel>>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(Default::default);
+
+/// Carries out a wait-for, blocking the caller until it is done.
+fn wait_for(name: &str, step: WaitStep) -> ServerMsg {
+    let (lock, changed) = &*CHANNELS;
+    let mut channels = lock.lock().unwrap();
+    match step {
+        WaitStep::Signal => {
+            let channel = channels.entry(name.to_string()).or_default();
+            match channel.waiters {
+                0 => channel.woken = true,
+                _ => channel.signals += 1,
+            }
+            changed.notify_all();
+        }
+        WaitStep::Wait => {
+            let channel = channels.entry(name.to_string()).or_default();
+            if channel.woken {
+                channel.woken = false;
+                return ServerMsg::Done;
+            }
+            channel.waiters += 1;
+            let signals = channel.signals;
+            channels = changed
+                .wait_while(channels, |channels| {
+                    channels.get(name).is_some_and(|c| c.signals == signals)
+                })
+                .unwrap();
+            if let Some(channel) = channels.get_mut(name) {
+                channel.waiters -= 1;
+            }
+        }
+        WaitStep::Lock => {
+            channels = changed
+                .wait_while(channels, |channels| {
+                    channels.get(name).is_some_and(|c| c.locked)
+                })
+                .unwrap();
+            channels.entry(name.to_string()).or_default().locked = true;
+        }
+        WaitStep::Unlock => match channels.get_mut(name) {
+            Some(channel) if channel.locked => {
+                channel.locked = false;
+                changed.notify_all();
+            }
+            _ => return ServerMsg::Error(format!("channel {name} not locked")),
+        },
+    }
+    ServerMsg::Done
+}
+
 /// A shell command a binding runs (run-shell, if-shell's condition), with no
 /// console of its own and its output going nowhere (tmux would show it in
 /// the pane): whether it succeeded.
@@ -2051,6 +2124,7 @@ impl Hub {
                 return;
             }
             ClientMsg::Buffer(request) => buffer_request(request),
+            ClientMsg::WaitFor { channel, step } => wait_for(&channel, step),
             _ => ServerMsg::Error("that is asked of a session, not of the server".into()),
         };
         let _ = reply.write_to(&mut &conn);
@@ -2584,6 +2658,9 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     reply.write_to(&mut &*conn)?;
                 }
                 ClientMsg::Buffer(request) => buffer_request(request).write_to(&mut &*conn)?,
+                ClientMsg::WaitFor { channel, step } => {
+                    wait_for(&channel, step).write_to(&mut &*conn)?
+                }
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
                         .write_to(&mut &*conn)?;

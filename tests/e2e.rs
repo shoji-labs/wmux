@@ -1382,6 +1382,70 @@ fn a_new_session_runs_powershell_whatever_shell_names() {
     );
 }
 
+#[test]
+fn wait_for_blocks_until_signalled_and_locks_take_turns() {
+    const CHANNEL: &str = "built";
+    const EARLY: &str = "early";
+    const LOCK: &str = "turn";
+    const STILL_WAITING: Duration = Duration::from_millis(700);
+    const WOKEN_WITHIN: Duration = Duration::from_secs(15);
+    let server = TestServer::named("waitfor");
+    let _name = server.start("waitfor", &IDLE_PROGRAM);
+    let ok = |args: &[&str]| {
+        let (done, _, error) = server.wmux(args);
+        assert!(done, "{args:?} failed: {error}");
+    };
+    let waiting = |args: &[&str]| {
+        Command::new(wmux_exe())
+            .args(["-L", &server.socket])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start wmux wait-for")
+    };
+    let ends = |child: &mut std::process::Child| {
+        let deadline = Instant::now() + WOKEN_WITHIN;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("poll the waiter") {
+                return status.success();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        false
+    };
+
+    let mut waiter = waiting(&["wait-for", CHANNEL]);
+    std::thread::sleep(STILL_WAITING);
+    assert!(
+        waiter.try_wait().unwrap().is_none(),
+        "wait-for returned before the signal"
+    );
+    ok(&["wait-for", "-S", CHANNEL]);
+    assert!(ends(&mut waiter), "the signal did not wake the waiter");
+
+    // A signal no one waited for wakes the next wait at once.
+    ok(&["wait-for", "-S", EARLY]);
+    ok(&["wait-for", EARLY]);
+
+    ok(&["wait-for", "-L", LOCK]);
+    let mut next = waiting(&["wait-for", "-L", LOCK]);
+    std::thread::sleep(STILL_WAITING);
+    assert!(
+        next.try_wait().unwrap().is_none(),
+        "the lock was taken twice"
+    );
+    ok(&["wait-for", "-U", LOCK]);
+    assert!(ends(&mut next), "unlocking did not hand the lock on");
+    ok(&["wait-for", "-U", LOCK]);
+    assert!(
+        !server.wmux(&["wait-for", "-U", LOCK]).0,
+        "a lock no one holds cannot be let go"
+    );
+}
+
 /// What `format` expands to for each window of a session.
 fn windows(server: &TestServer, name: &str, format: &str) -> Vec<String> {
     let (listed, windows, error) = server.wmux(&["list-windows", "-t", name, "-F", format]);
