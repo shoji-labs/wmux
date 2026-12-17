@@ -713,6 +713,7 @@ internal static class ServerUi
                 '"' => "split-window -v",
                 'o' => "select-pane -t :.+",
                 ';' => "last-pane",
+                'z' => "resize-pane -Z",
                 _ => null,
             },
             _ => null,

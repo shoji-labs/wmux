@@ -50,9 +50,9 @@ that layer. wmux is native:
 | The terminal Windows opens a console in | `wmux default-host` | no | no |
 | Screen as JSON with colours | `capture --format json` | no | no |
 
-What wmux does not have yet, and is next: zoom (`resize-pane -Z`),
-layouts (`select-layout`), `swap-pane`, `display-panes`, copy mode from
-the keyboard, and `.tmux.conf` (`set-option`, `bind-key`). The mouse
+What wmux does not have yet, and is next: layouts (`select-layout`),
+`swap-pane`, `display-panes`, copy mode from the keyboard, and
+`.tmux.conf` (`set-option`, `bind-key`). The mouse
 already selects, copies, pastes, scrolls back and drags borders.
 
 ### Speed
@@ -137,6 +137,7 @@ tmux bindings, so muscle memory carries over:
 | `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
 | `Ctrl-B` arrow | The pane in that direction |
 | `Ctrl-B` `Ctrl`-arrow / `Alt`-arrow | Resize the pane by 1 / 5 cells |
+| `Ctrl-B` `z` | Zoom: the pane has the whole window, until `z` again or another pane is chosen (`Z` on the status line) |
 
 The mouse works as in tmux with `mouse on`: a click makes a pane active or,
 on the status line, a window current; dragging a border resizes; the wheel
