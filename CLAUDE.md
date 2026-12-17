@@ -91,6 +91,13 @@ key or the command line, runs in the server and has the UI paste
 (`wmux_ui_paste`, ShojiTty's `RelayedProgram.Paste(text)`, which brackets
 it when the program asked for that).
 
+`run-shell` and `if-shell` run their shell commands through
+`launch::shell_command` (the default shell: `-Command` for PowerShell,
+`/c` for cmd, `-c` for sh). From the command line they run in the client,
+with formats expanded for the target, and run tmux commands as `wmux`
+child processes. A key binding's run in the server, with no console and no
+output shown yet (tmux shows it in the pane), and its formats not expanded.
+
 Where it is going, in order: the status line and the options a `.tmux.conf` sets
 beyond the prefix, at which point every window is drawn.
 

@@ -269,6 +269,8 @@ tmux kill-session -t build
 | `load-buffer [-b] <path or ->` | sets a buffer from a file or standard input |
 | `list-buffers [-F]` | the buffers, the newest first (`#{buffer_name}`, `#{buffer_size}`, `#{buffer_sample}`) |
 | `delete-buffer [-b]` | deletes the newest buffer, or the one `-b` names |
+| `run-shell [-b] [-C] [-t] <command>` | runs a command in PowerShell (or `WMUX_SHELL`) with its `#{...}` formats expanded for the pane, and prints its output; `-C` runs a tmux command instead |
+| `if-shell [-F] [-t] <condition> <command> [<command>]` | runs the first tmux command when the condition succeeds (with `-F`, when the format is not empty or 0), the other when it fails |
 | `paste-buffer [-t] [-b] [-d]` | pastes a buffer into a pane, bracketed when its program asked for that; `-d` deletes it after |
 
 A session sets `TMUX`, `TMUX_PANE`, `TERM_PROGRAM=tmux` and

@@ -1357,8 +1357,9 @@ fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
 #[test]
 fn a_new_session_runs_powershell_whatever_shell_names() {
     // Git Bash and Claude Code set SHELL to bash; wmux's sessions (and `run`)
-    // are PowerShell's unless WMUX_SHELL says otherwise.
-    const POWERSHELL_PROMPT: &str = "PS ";
+    // are PowerShell's unless WMUX_SHELL says otherwise. The program is read
+    // from the pane, not from a prompt a PowerShell profile may change.
+    const POWERSHELLS: [&str; 2] = ["pwsh", "powershell"];
     let server = TestServer::named("noshell");
     let name = format!("noshell-{}", std::process::id());
     let cmd = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
@@ -1372,18 +1373,12 @@ fn a_new_session_runs_powershell_whatever_shell_names() {
         .status()
         .expect("run wmux new-session");
     assert!(started.success(), "could not start {name}");
-    let (appeared, screen, error) = server.wmux(&[
-        "capture",
-        "-t",
-        &name,
-        "--wait-for",
-        POWERSHELL_PROMPT,
-        "--timeout",
-        "60",
-    ]);
+    let program = server
+        .describe(&name, "#{pane_start_command}")
+        .to_lowercase();
     assert!(
-        appeared,
-        "the session did not run PowerShell: {error}\n{screen}"
+        POWERSHELLS.iter().any(|shell| program.contains(shell)),
+        "the session runs {program:?}, not PowerShell"
     );
 }
 
