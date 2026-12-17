@@ -687,6 +687,50 @@ enum Command {
         _raw: bool,
     },
 
+    /// Run a shell command, tmux's run-shell: its formats (#{pane_id})
+    /// expanded for the target pane, its output printed.
+    #[command(name = "run-shell")]
+    RunShell {
+        /// The pane whose formats the command names. Defaults to the pane
+        /// this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Start it and return at once.
+        #[arg(short = 'b')]
+        background: bool,
+
+        /// A tmux command, not a shell command.
+        #[arg(short = 'C')]
+        tmux_command: bool,
+
+        command: String,
+    },
+
+    /// Run one tmux command or another by a shell command's success,
+    /// tmux's if-shell.
+    #[command(name = "if-shell", alias = "if")]
+    IfShell {
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// Accepted for tmux's sake: the condition is always waited for.
+        #[arg(short = 'b')]
+        _background: bool,
+
+        /// The condition is a format: true unless it expands to nothing or 0.
+        #[arg(short = 'F')]
+        format: bool,
+
+        condition: String,
+
+        /// The tmux command run when the condition holds.
+        then: String,
+
+        /// The tmux command run when it does not.
+        otherwise: Option<String>,
+    },
+
     /// Print a message in tmux's format language: #{session_name},
     /// #{pane_id}, #{?pane_dead,dead,alive} and the rest.
     #[command(name = "display-message", alias = "display")]
@@ -1320,6 +1364,50 @@ fn run() -> Result<()> {
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
         Command::KillServer => cmd_kill_server(),
+        Command::RunShell {
+            target,
+            background,
+            tmux_command,
+            command,
+        } => {
+            let command = formatted(target.clone(), &command);
+            if tmux_command {
+                return tmux_commands(target, &command);
+            }
+            let mut shell = launch::shell_command(&command);
+            if background {
+                shell.spawn().with_context(|| format!("can't run {command:?}"))?;
+                return Ok(());
+            }
+            let status = shell.status().with_context(|| format!("can't run {command:?}"))?;
+            match status.code() {
+                Some(0) => Ok(()),
+                code => bail!("'{command}' returned {}", code.unwrap_or(-1)),
+            }
+        }
+        Command::IfShell {
+            target,
+            format,
+            condition,
+            then,
+            otherwise,
+            ..
+        } => {
+            let condition = formatted(target.clone(), &condition);
+            let holds = match format {
+                true => wmux::format::is_true(&condition),
+                false => launch::shell_command(&condition)
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .with_context(|| format!("can't run {condition:?}"))?
+                    .success(),
+            };
+            match (holds, otherwise) {
+                (true, _) => tmux_commands(target, &then),
+                (false, Some(otherwise)) => tmux_commands(target, &otherwise),
+                (false, None) => Ok(()),
+            }
+        }
         Command::SetBuffer { name, append, data } => buffer_done(BufferRequest::Set {
             name,
             text: data,
@@ -1508,6 +1596,37 @@ fn use_socket(named: Option<String>) -> Result<()> {
     };
     session::validate_name(&socket).context("the server name given by -L or WMUX_SOCKET")?;
     std::env::set_var(session::SOCKET_ENV, &socket);
+    Ok(())
+}
+
+/// `text` with its formats expanded for the target pane, when there is one
+/// to name; as it is otherwise.
+fn formatted(target: Option<String>, text: &str) -> String {
+    match place(target, target::Kind::Pane) {
+        Ok(place) => wmux::format::expand(text, &tmux::variables(&place)),
+        Err(_) => text.to_string(),
+    }
+}
+
+/// tmux commands (`;` between them) run in turn, each as wmux runs it from
+/// the command line; a command with no -t of its own acts on `target`'s
+/// session through `WMUX_SESSION` and `TMUX_PANE`.
+fn tmux_commands(target: Option<String>, commands: &str) -> Result<()> {
+    let here = std::env::current_exe().context("can't find wmux itself")?;
+    let words = tmux::split_command(commands);
+    let place = place(target, target::Kind::Pane).ok();
+    for command in words.split(|word| word == ";").filter(|part| !part.is_empty()) {
+        let mut wmux = std::process::Command::new(&here);
+        wmux.args(command);
+        if let Some(place) = &place {
+            wmux.env(session::SESSION_ENV, &place.session)
+                .env("TMUX_PANE", format!("%{}", place.pane().id));
+        }
+        let status = wmux.status().with_context(|| format!("can't run {command:?}"))?;
+        if !status.success() {
+            bail!("{} failed", command.join(" "));
+        }
+    }
     Ok(())
 }
 

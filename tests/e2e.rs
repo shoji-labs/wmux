@@ -1313,6 +1313,32 @@ fn buffers_are_set_listed_shown_pasted_and_deleted_from_the_command_line() {
     );
 }
 
+#[test]
+fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
+    const HOLDS: &str = "exit 0";
+    const FAILS: &str = "exit 1";
+    const THEN: &str = "set-buffer -b chosen then";
+    const OTHERWISE: &str = "set-buffer -b chosen otherwise";
+    let server = TestServer::named("shell");
+    let name = server.start("shell", &IDLE_PROGRAM);
+    let ok = |args: &[&str]| {
+        let (done, out, error) = server.wmux(args);
+        assert!(done, "{args:?} failed: {error}");
+        out
+    };
+
+    let printed = ok(&["run-shell", "-t", &name, "echo #{session_name}"]);
+    assert_eq!(printed.trim(), name, "the format was not expanded for the target");
+    assert!(!server.wmux(&["run-shell", FAILS]).0, "a failing command fails run-shell");
+
+    ok(&["if-shell", "-t", &name, HOLDS, THEN, OTHERWISE]);
+    assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "then");
+    ok(&["if-shell", "-t", &name, FAILS, THEN, OTHERWISE]);
+    assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
+    ok(&["if-shell", "-F", "-t", &name, "#{==:#{session_name},nobody}", THEN, OTHERWISE]);
+    assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
+}
+
 /// What `format` expands to for each window of a session.
 fn windows(server: &TestServer, name: &str, format: &str) -> Vec<String> {
     let (listed, windows, error) = server.wmux(&["list-windows", "-t", name, "-F", format]);

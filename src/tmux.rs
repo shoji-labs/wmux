@@ -202,6 +202,44 @@ pub fn scrollback_rows(start: &str) -> Result<u32, String> {
     Ok(u32::try_from(-line.min(0)).unwrap_or(FULL_HISTORY_ROWS))
 }
 
+/// run-shell's and if-shell's flags, and the arguments after them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ShellFlags {
+    /// -b: in the background, not waited for.
+    pub background: bool,
+    /// -C (run-shell): a tmux command, not a shell command.
+    pub tmux_command: bool,
+    /// -F (if-shell): the condition is a format, true unless empty or 0.
+    pub format: bool,
+    pub arguments: Vec<String>,
+}
+
+/// Reads run-shell's or if-shell's words after the command's name; -t, -c
+/// and -d take a value, which wmux leaves (the pane is the binding's).
+pub fn shell_flags(words: &[&str]) -> Result<ShellFlags, String> {
+    let mut flags = ShellFlags::default();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match *word {
+            "-b" => flags.background = true,
+            "-C" => flags.tmux_command = true,
+            "-F" => flags.format = true,
+            "-E" => {}
+            "-t" | "-c" | "-d" => {
+                words.next();
+            }
+            "--" => {
+                flags.arguments.extend(words.by_ref().map(|w| w.to_string()));
+            }
+            flag if flag.starts_with('-') && flag.len() > 1 && flags.arguments.is_empty() => {
+                return Err(format!("unknown flag {flag}"));
+            }
+            argument => flags.arguments.push(argument.to_string()),
+        }
+    }
+    Ok(flags)
+}
+
 /// paste-buffer's flags in a key binding: the buffer -b names, and whether
 /// -d deletes it after. -p, -r and -t (the binding's pane is the active one)
 /// are taken and left; -s takes its separator.
@@ -307,6 +345,21 @@ mod tests {
             expanded("#{session_attached} #{session_many_attached} #{pane_dead_status}"),
             format!("2 1 {exit_code}")
         );
+    }
+
+    #[test]
+    fn shell_flags_come_before_the_commands() {
+        let (condition, then, otherwise) = ("exit 0", "split-window -h", "kill-pane");
+        assert_eq!(
+            shell_flags(&["-b", "-t", "%1", condition, then, otherwise]),
+            Ok(ShellFlags {
+                background: true,
+                arguments: vec![condition.into(), then.into(), otherwise.into()],
+                ..Default::default()
+            })
+        );
+        assert_eq!(shell_flags(&["-F", "#{pane_dead}", then]).map(|f| f.format), Ok(true));
+        assert!(shell_flags(&["-x", then]).is_err());
     }
 
     #[test]
