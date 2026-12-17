@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.0](https://github.com/shoji-labs/wmux/compare/v0.20.0...v1.0.0) (2026-12-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* installing wmux now puts a `tmux` command on PATH.
+
+### Features
+
+* select and copy a pane's text with the mouse, and paste with a right click ([#83](https://github.com/shoji-labs/wmux/issues/83)) ([068c6ec](https://github.com/shoji-labs/wmux/commit/068c6ec49c06748d610e2a74d7c80cec7fd15d88))
+* the mouse wheel scrolls back through a pane's history ([#79](https://github.com/shoji-labs/wmux/issues/79)) ([2f4b4e8](https://github.com/shoji-labs/wmux/commit/2f4b4e8dea92913486b93d6773a6ae5f0f8a6a8e))
+* tmux.exe is a small launcher, and winget installs it as the tmux command ([#86](https://github.com/shoji-labs/wmux/issues/86)) ([60cc87f](https://github.com/shoji-labs/wmux/commit/60cc87fcc6ce94e5a0f27ea571e953039aadbe26))
+* wmux ships as tmux.exe too, so what calls tmux finds it ([#82](https://github.com/shoji-labs/wmux/issues/82)) ([d3ce4d1](https://github.com/shoji-labs/wmux/commit/d3ce4d18c12aa3bb0d9f948a8263f3d77247b394))
+
 ## [0.20.0](https://github.com/shoji-labs/wmux/compare/v0.19.0...v0.20.0) (2026-12-14)
 
 
