@@ -1345,6 +1345,10 @@ impl Session {
             ["select-pane", "-D"] => step(PaneStep::Down),
             ["select-pane", "-t", ":.+"] => step(PaneStep::Next),
             ["last-pane"] => step(PaneStep::Last),
+            ["kill-pane"] => match self.kill_pane(pane.id) {
+                true => Ok(()),
+                false => Err(format!("can't find pane: %{}", pane.id)),
+            },
             ["resize-pane", "-Z"] => self.toggle_zoom(pane.id),
             ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
                 .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),

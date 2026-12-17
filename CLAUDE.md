@@ -50,10 +50,19 @@ well: a process can be attached to one console only, so the `console-host`
 process inside each hidden console reads and drives it for the server, over a
 pipe (`src/legacy.rs`).
 
-Where it is going, in order: the rest of the pane commands (`resize-pane`,
-layouts, zoom, `swap-pane`, `confirm-before` for `prefix x`); the status
-line, options and `.tmux.conf`, at which point every window is drawn; copy
-mode.
+The keys after the prefix are one table of ShojiTty `RoutedCommand`s
+(`Bindings` in `panes/ServerUi.cs`), labelled as VTree's commands are
+(`&Create window`, `{Space} Next layout`): the key handler runs the binding
+whose command takes the key, and the menu Ctrl-B opens by the cursor (what
+tmux does not have) is drawn from the same table, keys that come in a set
+(Alt-1 to Alt-5, the arrows) as one entry that expands. Esc is that table's
+Close command. Never compare a key or a byte by hand in `panes/`; add a
+binding. A right click opens tmux's pane menu (`RelayedProgram.MenuItems`),
+after ShojiTty's Paste when the clipboard holds text.
+
+Where it is going, in order: `confirm-before` for `prefix x`,
+`display-panes`; the status line, options and `.tmux.conf`, at which
+point every window is drawn; copy mode.
 
 Differences from tmux that are deliberate:
 

@@ -49,6 +49,7 @@ that layer. wmux is native:
 | Commands as PowerShell objects | `wmux run` | no | no |
 | The terminal Windows opens a console in | `wmux default-host` | no | no |
 | Screen as JSON with colours | `capture --format json` | no | no |
+| What the key after the prefix does | a menu by the cursor, as you type | `Ctrl-B ?`: a list of every binding | the same |
 
 What wmux does not have yet, and is next: `display-panes`, copy mode
 from the keyboard, and `.tmux.conf` (`set-option`, `bind-key`). The mouse
@@ -122,7 +123,12 @@ cargo build --release --target aarch64-pc-windows-msvc
 
 ### Keys
 
-tmux bindings, so muscle memory carries over:
+tmux bindings, so muscle memory carries over. And what tmux does not have:
+after `Ctrl-B`, a menu opens by the cursor listing what the next key does,
+each command's key marked in its name (`Create window`, `Space Next
+layout`), those that would do nothing here dimmed. Press the key as usual,
+or click the entry; keys that come in a set (`Alt-1` to `Alt-5`, the
+arrows) are one entry that opens to list them. `Esc` puts the menu away.
 
 | Keys | Action |
 |---|---|
@@ -145,7 +151,9 @@ tmux bindings, so muscle memory carries over:
 The mouse works as in tmux with `mouse on`: a click makes a pane active or,
 on the status line, a window current; dragging a border resizes; the wheel
 scrolls back through the pane's history (`[rows back/history]` at its top
-right); dragging selects text and copies it; the right button pastes.
+right); dragging selects text and copies it. The right button opens tmux's pane
+menu (split, swap, zoom, next layout, kill), with Paste first when the
+clipboard holds text.
 
 Or, without touching the keyboard at all:
 
