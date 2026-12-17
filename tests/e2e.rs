@@ -2082,7 +2082,12 @@ fn prefix_close_bracket_pastes_what_copy_mode_copied() {
             .expect("type");
     };
     typed(TYPED.as_bytes());
-    watch_until(&mut terminal, &rx, |screen| screen.contains(TYPED), "the typing");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(TYPED),
+        "the typing",
+    );
 
     typed(&[PREFIX]);
     typed(&[COPY_MODE]);
