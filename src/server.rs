@@ -1317,6 +1317,16 @@ impl Session {
         command: &str,
     ) -> std::result::Result<(), String> {
         let words = crate::tmux::split_command(command);
+        // tmux's `;` between commands, as a binding of several has them.
+        if words.iter().any(|word| word == ";") {
+            for part in words
+                .split(|word| word == ";")
+                .filter(|part| !part.is_empty())
+            {
+                self.pane_command(pane, &crate::config::join(part))?;
+            }
+            return Ok(());
+        }
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let split = |side_by_side| {
             self.split_window(SplitWindow {
@@ -1386,6 +1396,11 @@ impl Session {
                 Some(preset) => self.with_panes(pane.id, |panes| panes.arrange(preset)),
                 None => Err(format!("unknown layout: {name}")),
             },
+            // A configuration file's commands: the server's, not the pane's.
+            [name, ..] if crate::config::runs(name) => {
+                let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+                crate::config::run(&words).map(|()| UiPeers::keys_changed())
+            }
             _ => Err(format!("unknown command: {command}")),
         }
     }
@@ -1658,10 +1673,23 @@ static UI_PANES: Mutex<Vec<(u32, Weak<Pane>)>> = Mutex::new(Vec::new());
 
 impl UiPeers {
     /// Starts the server's UI, which draws every client of the process, with
-    /// the prefix key the server's environment names (`WMUX_PREFIX`).
+    /// the prefix key the server's environment names (`WMUX_PREFIX`), then
+    /// reads the configuration file, as tmux's server does when it starts.
     fn start() {
         if let Err(reason) = server_ui::start(UiPeers, crate::client::configured_prefix()) {
             log(&format!("the UI did not start: {reason}"));
+            return;
+        }
+        for problem in crate::config::load() {
+            log(&format!("configuration: {problem}"));
+        }
+        Self::keys_changed();
+    }
+
+    /// Tells the UI the key tables, after a file or a command changed them.
+    fn keys_changed() {
+        if let Some(ui) = server_ui::running() {
+            ui.keys_bound(&crate::config::described());
         }
     }
 

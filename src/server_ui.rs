@@ -173,6 +173,7 @@ type ClientAttach = unsafe extern "C" fn(u32, u32, i32, i32) -> i32;
 type Size = unsafe extern "C" fn(u32, i32, i32) -> i32;
 type Read = unsafe extern "C" fn(u32, *mut u8, i32) -> i32;
 type ReadBack = unsafe extern "C" fn(u32, i32, *mut u8, i32) -> i32;
+type Text = unsafe extern "C" fn(*const u8, i32) -> i32;
 
 /// The started UI: the library's exports (`panes/UiExports.cs`). Every call
 /// only queues work for the UI thread.
@@ -189,6 +190,7 @@ pub struct Ui {
     pane_text: Read,
     pane_screen: Read,
     pane_snapshot: ReadBack,
+    keys_bound: Text,
 }
 
 static SERVER: OnceLock<Box<dyn Server>> = OnceLock::new();
@@ -252,6 +254,7 @@ impl Ui {
                     pane_snapshot: std::mem::transmute::<Export, ReadBack>(export(
                         "wmux_ui_pane_snapshot",
                     )?),
+                    keys_bound: std::mem::transmute::<Export, Text>(export("wmux_ui_keys_bound")?),
                 },
             )
         };
@@ -288,6 +291,13 @@ impl Ui {
     pub fn pane_end(&self, pane: u32) {
         // SAFETY: an integer only.
         unsafe { (self.pane_end)(pane) };
+    }
+
+    /// The key tables a configuration file or a command set, as
+    /// [`crate::config::described`] writes them.
+    pub fn keys_bound(&self, described: &str) {
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.keys_bound)(described.as_ptr(), len(described.as_bytes())) };
     }
 
     /// A session's name, and its windows as its status line lists them.

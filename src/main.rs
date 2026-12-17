@@ -38,6 +38,13 @@ struct Cli {
     #[arg(short = 'L', value_name = "SOCKET")]
     socket: Option<String>,
 
+    /// The configuration file a server reads when it starts, as tmux's -f
+    /// does; WMUX_CONFIG sets it too. Without either, the first of
+    /// ~/.wmux.conf, ~/.tmux.conf and ~/.config/tmux/tmux.conf. Goes before
+    /// the command, as -L does.
+    #[arg(short = 'f', value_name = "FILE")]
+    config: Option<std::path::PathBuf>,
+
     /// None prints the usage and succeeds: winget validates an installed
     /// command-line tool by running it bare, and fails it on a non-zero exit.
     #[command(subcommand)]
@@ -359,6 +366,94 @@ enum Command {
 
         /// The preset.
         layout: Option<String>,
+    },
+
+    /// Read a tmux configuration file into the running server, as tmux's
+    /// source-file does: what it binds and sets replaces what was.
+    #[command(name = "source-file", alias = "source")]
+    SourceFile {
+        /// No complaint about a file that does not exist.
+        #[arg(short = 'q')]
+        quiet: bool,
+
+        /// A session of the server. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// The files, read in order.
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+
+    /// Bind a key to a command: the key after the prefix, or with -n the key
+    /// on its own. The command is tmux's, several separated by \; (';').
+    #[command(name = "bind-key", alias = "bind")]
+    BindKey {
+        /// Bind the key on its own, without the prefix (tmux's root table).
+        #[arg(short = 'n')]
+        root: bool,
+
+        /// Accepted for tmux's sake: a key repeats without the prefix in tmux.
+        #[arg(short = 'r')]
+        repeat: bool,
+
+        /// The key table: prefix (the default) or root.
+        #[arg(short = 'T', value_name = "TABLE")]
+        table: Option<String>,
+
+        /// The key, as tmux names it: C-a, M-Left, F5, |.
+        key: String,
+
+        /// The command it runs.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Unbind a key, wmux's own binding of it included.
+    #[command(name = "unbind-key", alias = "unbind")]
+    UnbindKey {
+        /// Every key of the table.
+        #[arg(short = 'a')]
+        all: bool,
+
+        /// The key on its own, without the prefix (tmux's root table).
+        #[arg(short = 'n')]
+        root: bool,
+
+        /// No complaint about a key that is not bound.
+        #[arg(short = 'q')]
+        quiet: bool,
+
+        /// The key table: prefix (the default) or root.
+        #[arg(short = 'T', value_name = "TABLE")]
+        table: Option<String>,
+
+        /// The key, as tmux names it.
+        #[arg(required_unless_present = "all")]
+        key: Option<String>,
+    },
+
+    /// Set an option of the server, as tmux's set-option does: prefix is
+    /// applied, and every other option is kept for when wmux uses it.
+    #[command(name = "set-option", alias = "set")]
+    SetOption {
+        /// Accepted for tmux's sake: wmux's options are the server's.
+        #[arg(short = 'g')]
+        global: bool,
+
+        /// Unset the option.
+        #[arg(short = 'u')]
+        unset: bool,
+
+        /// No complaint about an option wmux does not know.
+        #[arg(short = 'q')]
+        quiet: bool,
+
+        /// The option: prefix, or any of tmux's.
+        option: String,
+
+        /// Its value.
+        value: Option<String>,
     },
 
     /// Lay a window's panes out as the preset after the one chosen last.
@@ -750,6 +845,10 @@ fn run() -> Result<()> {
     }
     let cli = Cli::parse();
     use_socket(cli.socket)?;
+    if let Some(config) = cli.config {
+        // The server this command starts, if it starts one, reads it.
+        std::env::set_var(wmux::config::CONFIG_ENV, config);
+    }
     let Some(command) = cli.command else {
         Cli::command().print_help()?;
         return Ok(());
@@ -908,6 +1007,71 @@ fn run() -> Result<()> {
         Command::NextLayout { target } => {
             let place = place(target, target::Kind::Window)?;
             client::pane_command(&place.session, place.pane().id, "next-layout")
+        }
+        Command::SourceFile {
+            quiet,
+            target,
+            paths,
+        } => {
+            let mut words = vec!["source-file".to_string()];
+            if quiet {
+                words.push("-q".into());
+            }
+            words.extend(paths);
+            server_command(target, &words)
+        }
+        Command::BindKey {
+            root,
+            repeat,
+            table,
+            key,
+            command,
+        } => {
+            let mut words = vec!["bind-key".to_string()];
+            words.extend(root.then(|| "-n".to_string()));
+            words.extend(repeat.then(|| "-r".to_string()));
+            words.extend(
+                table
+                    .into_iter()
+                    .flat_map(|table| ["-T".to_string(), table]),
+            );
+            words.push(key);
+            words.extend(program(command));
+            server_command(None, &words)
+        }
+        Command::UnbindKey {
+            all,
+            root,
+            quiet,
+            table,
+            key,
+        } => {
+            let mut words = vec!["unbind-key".to_string()];
+            words.extend(all.then(|| "-a".to_string()));
+            words.extend(root.then(|| "-n".to_string()));
+            words.extend(quiet.then(|| "-q".to_string()));
+            words.extend(
+                table
+                    .into_iter()
+                    .flat_map(|table| ["-T".to_string(), table]),
+            );
+            words.extend(key);
+            server_command(None, &words)
+        }
+        Command::SetOption {
+            global,
+            unset,
+            quiet,
+            option,
+            value,
+        } => {
+            let mut words = vec!["set-option".to_string()];
+            words.extend(global.then(|| "-g".to_string()));
+            words.extend(unset.then(|| "-u".to_string()));
+            words.extend(quiet.then(|| "-q".to_string()));
+            words.push(option);
+            words.extend(value);
+            server_command(None, &words)
         }
         Command::PreviousLayout { target } => {
             let place = place(target, target::Kind::Window)?;
@@ -1210,6 +1374,13 @@ fn enter_start_directory(directory: Option<std::path::PathBuf>) -> Result<()> {
     };
     std::env::set_current_dir(&directory)
         .with_context(|| format!("cannot start in {}", directory.display()))
+}
+
+/// Runs one of the server's own commands (a configuration file's), through
+/// a session of it: the one the target names, else the one this runs inside.
+fn server_command(target: Option<String>, words: &[String]) -> Result<()> {
+    let place = place(target, target::Kind::Session)?;
+    client::pane_command(&place.session, place.pane().id, &wmux::config::join(words))
 }
 
 /// What a command acts on: what its target names, else the pane it runs

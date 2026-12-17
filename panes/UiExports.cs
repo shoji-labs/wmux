@@ -21,6 +21,14 @@ internal static unsafe class UiExports
         return Run(() => ServerUi.Start(callbacks, prefix));
     }
 
+    /// <summary>The key tables a configuration file or a command set, as <see cref="KeyTables.Parse"/> reads them.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_keys_bound")]
+    public static int KeysBound(byte* described, int length)
+    {
+        var text = Encoding.UTF8.GetString(described, length);
+        return Run(() => ServerUi.KeysBound(text));
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_new")]
     public static int PaneNew(uint pane, int columns, int rows) => Run(() => ServerUi.PaneStarted(pane, columns, rows));
 

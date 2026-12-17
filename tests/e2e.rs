@@ -59,12 +59,22 @@ fn start_session(tag: &str) -> TestSession {
     start_session_with(tag, &[], &["pwsh.exe", "-NoLogo", "-NoProfile"])
 }
 
-#[allow(clippy::zombie_processes)]
 fn start_session_with(tag: &str, server_args: &[&str], command: &[&str]) -> TestSession {
+    start_session_in(tag, &[], server_args, command)
+}
+
+#[allow(clippy::zombie_processes)]
+fn start_session_in(
+    tag: &str,
+    environment: &[(&str, &str)],
+    server_args: &[&str],
+    command: &[&str],
+) -> TestSession {
     // Unique per process so concurrent test binaries never collide.
     let name = format!("wmuxtest-{}-{}", tag, std::process::id());
 
     let child = Command::new(wmux_exe())
+        .envs(environment.iter().copied())
         .args(["server", "--name", &name])
         .args(["--cols", &COLS.to_string(), "--rows", &ROWS.to_string()])
         .args(server_args)
@@ -1852,6 +1862,60 @@ fn the_prefix_shows_what_the_next_key_does_and_esc_puts_it_away() {
         |screen| !screen.contains(HINT),
         "the menu put away",
     );
+}
+
+#[test]
+fn a_tmux_conf_moves_the_prefix_and_binds_keys_the_menu_shows() {
+    const PREFIX: u8 = 0x01; // C-a, as the file sets it
+    const BOUND_KEY: &[u8] = b"|";
+    const BORDER: char = '│';
+    // The file's binding, at the top of the menu: its key, then its command.
+    const YOUR_BINDING: &str = "split-window -h";
+    const SENT_PREFIX: &str = "C-a Send the prefix";
+    let config = std::env::temp_dir().join(format!("wmux-e2e-{}.conf", std::process::id()));
+    std::fs::write(
+        &config,
+        "# as a tmux user writes it\nset -g prefix C-a\nunbind C-b\nbind | split-window -h \\; select-pane -L\nunbind %\n",
+    )
+    .expect("write the configuration file");
+    let config_path = config.display().to_string();
+    let session = start_session_in("conf", &[("WMUX_CONFIG", &config_path)], &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+
+    ClientMsg::Input(vec![PREFIX])
+        .write_to(&mut &*conn)
+        .expect("send the new prefix");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(YOUR_BINDING) && screen.contains(SENT_PREFIX),
+        "the menu with the file's binding and its prefix",
+    );
+
+    ClientMsg::Input(BOUND_KEY.to_vec())
+        .write_to(&mut &*conn)
+        .expect("send the bound key");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(BORDER),
+        "the window split side by side",
+    );
+    let _ = std::fs::remove_file(&config);
 }
 
 #[test]

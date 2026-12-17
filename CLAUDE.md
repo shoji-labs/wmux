@@ -60,9 +60,18 @@ Close command. Never compare a key or a byte by hand in `panes/`; add a
 binding. A right click opens tmux's pane menu (`RelayedProgram.MenuItems`),
 after ShojiTty's Paste when the clipboard holds text.
 
+The configuration file (`src/config.rs`) is read once, when the UI starts:
+tmux's `set`, `bind`, `unbind` and `source-file`, which also run as
+commands (`pane_command`, the CLI). The server keeps the tables and tells
+the UI them whole (`wmux_ui_keys_bound`, `panes/KeyTables.cs`); `Bindings`
+puts the user's prefix-table keys first and leaves out wmux's binding of
+any key the user bound or unbound, and a root-table key (`bind -n`) runs
+before the prefix is looked for. A command line of several commands
+separated by `;` runs each in turn.
+
 Where it is going, in order: `confirm-before` for `prefix x`,
-`display-panes`; the status line, options and `.tmux.conf`, at which
-point every window is drawn; copy mode.
+`display-panes`; the status line and the options a `.tmux.conf` sets
+beyond the prefix, at which point every window is drawn; copy mode.
 
 Differences from tmux that are deliberate:
 
