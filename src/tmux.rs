@@ -203,8 +203,9 @@ pub fn scrollback_rows(start: &str) -> Result<u32, String> {
 }
 
 /// What a program inside a session reads to learn it runs under tmux:
-/// `TMUX` is `socket,server pid,session id`, `TMUX_PANE` the pane id. The
-/// socket is the pipe of the server that holds the session.
+/// `TMUX` is `socket,server pid,session id`, `TMUX_PANE` the pane id, and
+/// `TERM_PROGRAM` and `TERM_PROGRAM_VERSION` name the multiplexer, as tmux
+/// sets them. The socket is the pipe of the server that holds the session.
 pub fn session_environment(socket: &str, ids: Ids) -> Vec<(&'static str, String)> {
     vec![
         (
@@ -212,6 +213,8 @@ pub fn session_environment(socket: &str, ids: Ids) -> Vec<(&'static str, String)
             format!("{socket},{},{}", ids.server_pid, ids.session),
         ),
         ("TMUX_PANE", format!("%{}", ids.pane)),
+        ("TERM_PROGRAM", "tmux".to_string()),
+        ("TERM_PROGRAM_VERSION", crate::VERSION.to_string()),
     ]
 }
 
@@ -299,7 +302,9 @@ mod tests {
             session_environment(socket, ids),
             vec![
                 ("TMUX", format!("{socket},4120,3")),
-                ("TMUX_PANE", "%8".to_string())
+                ("TMUX_PANE", "%8".to_string()),
+                ("TERM_PROGRAM", "tmux".to_string()),
+                ("TERM_PROGRAM_VERSION", crate::VERSION.to_string()),
             ]
         );
     }
