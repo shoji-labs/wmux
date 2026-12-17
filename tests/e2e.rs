@@ -1726,6 +1726,81 @@ fn an_attached_client_is_shown_every_pane_in_its_place() {
     assert!(screen.contains(&left_marker), "{screen}");
 }
 
+#[test]
+fn the_prefix_and_z_zoom_the_active_pane_to_the_whole_window_and_back() {
+    const BORDER: char = '│';
+    const PREFIX: u8 = 0x02;
+    let session = start_session_with("zoom", &[], &IDLE_PROGRAM);
+    let name = session.name.as_str();
+    let conn = connect(name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+    let (split, _, error) = wmux_command(&["split-window", "-h", "-t", name]);
+    assert!(split, "split-window failed: {error}");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(BORDER),
+        "the line between the panes",
+    );
+    let active_width = || {
+        let (ok, width, error) =
+            wmux_command(&["display-message", "-p", "-t", name, "#{pane_width}"]);
+        assert!(ok, "display-message failed: {error}");
+        width.trim().parse::<u16>().expect("a width")
+    };
+    let wait_until = |done: &dyn Fn() -> bool, what: &str| {
+        let deadline = Instant::now() + SHELL_TIMEOUT;
+        while !done() {
+            assert!(Instant::now() < deadline, "never saw {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let split_width = active_width();
+    assert!(split_width < COLS, "{split_width}");
+
+    let zoom = [PREFIX, b'z'];
+    ClientMsg::Input(zoom.to_vec())
+        .write_to(&mut &*conn)
+        .expect("send prefix z");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| !screen.contains(BORDER),
+        "the zoomed pane alone",
+    );
+    wait_until(
+        &|| active_width() == COLS,
+        "the zoomed pane to have every column",
+    );
+
+    ClientMsg::Input(zoom.to_vec())
+        .write_to(&mut &*conn)
+        .expect("send prefix z again");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(BORDER),
+        "the panes again",
+    );
+    wait_until(
+        &|| active_width() == split_width,
+        "the pane's own width back",
+    );
+}
+
 /// winget validates an installed command-line tool by running it with no
 /// arguments, and fails the package on a non-zero exit.
 #[test]

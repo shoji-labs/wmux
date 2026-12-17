@@ -26,7 +26,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
-use crate::layout::{Direction, Layout, Rect, Split};
+use crate::layout::{Direction, Layout, Rect, Shape, Split};
 use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{
@@ -433,6 +433,9 @@ struct Panes {
     active: u32,
     /// The id of the pane that was active before it.
     last: Option<u32>,
+    /// The active pane has the whole window (tmux's `resize-pane -Z`); the
+    /// layout is kept for when it no longer has.
+    zoomed: bool,
 }
 
 impl Panes {
@@ -443,6 +446,7 @@ impl Panes {
             layout: Layout::of_one_pane(pane.id, cols, rows),
             active: pane.id,
             last: None,
+            zoomed: false,
             list: vec![pane],
         }
     }
@@ -460,6 +464,7 @@ impl Panes {
         if self.active == id {
             return;
         }
+        self.unzoom(); // another pane shown: the window is laid out again, as in tmux
         self.last = Some(self.active);
         self.active = id;
         if let Some(pane) = self.by_id(id) {
@@ -468,7 +473,7 @@ impl Panes {
     }
 
     /// Gives every pane the place the layout has for it, and puts the list
-    /// in the layout's order.
+    /// in the layout's order; a zoomed window's active pane has all of it.
     fn lay_out(&mut self) {
         let places = self.layout.panes();
         self.list
@@ -478,10 +483,53 @@ impl Panes {
                 pane.place(rect);
             }
         }
+        if self.zoomed {
+            let whole = self.whole();
+            self.active().place(whole);
+        }
+    }
+
+    /// The window's whole area.
+    fn whole(&self) -> Rect {
+        let (cols, rows) = self.layout.size();
+        Rect {
+            left: 0,
+            top: 0,
+            cols,
+            rows,
+        }
+    }
+
+    /// tmux's `resize-pane -Z`: the active pane has the whole window, or,
+    /// when it had, the window is laid out again. A window of one pane is
+    /// all that pane already.
+    fn toggle_zoom(&mut self) {
+        if self.list.len() > 1 {
+            self.zoomed = !self.zoomed;
+            self.lay_out();
+        }
+    }
+
+    /// The window laid out again, if its active pane had all of it.
+    fn unzoom(&mut self) {
+        if self.zoomed {
+            self.zoomed = false;
+            self.lay_out();
+        }
+    }
+
+    /// What the UI shows: the layout's cells, or only the zoomed pane.
+    fn shown_cells(&self) -> Vec<(Shape, Rect)> {
+        if self.zoomed {
+            vec![(Shape::Pane(self.active), self.whole())]
+        } else {
+            self.layout.cells()
+        }
     }
 
     /// Moves the border beside a pane (`resize-pane`).
     fn resize_pane(&mut self, id: u32, split: Split, change: i32) {
+        self.zoomed = false;
         self.layout.resize_pane(id, split, change, true);
         self.lay_out();
     }
@@ -489,6 +537,7 @@ impl Panes {
     /// Gives a cell of the layout the size the mouse dragged the border
     /// after it to (tmux's `resize-pane -M`).
     fn resize_cell(&mut self, index: usize, size: u16) {
+        self.zoomed = false;
         self.layout.resize_cell(index, size);
         self.lay_out();
     }
@@ -515,6 +564,7 @@ impl Panes {
     /// one before it, else the one after.
     fn remove(&mut self, id: u32) -> Option<Arc<Pane>> {
         let at = self.list.iter().position(|pane| pane.id == id)?;
+        self.zoomed = false;
         if !self.layout.close(id) {
             return None;
         }
@@ -912,6 +962,7 @@ impl Session {
             anyhow::bail!("a --legacy window cannot be split");
         }
         let new = self.home.next_pane();
+        panes.unzoom(); // a split shows the window's panes again, as in tmux
         panes
             .layout
             .split(target.id, new, split, request.before, request.size)
@@ -1034,6 +1085,18 @@ impl Session {
         Ok(())
     }
 
+    /// tmux's `resize-pane -Z`: the window's active pane has all of it, or
+    /// gives it back.
+    fn toggle_zoom(&self, id: u32) -> std::result::Result<(), String> {
+        let window = self
+            .pane(id)
+            .and_then(|pane| self.window(pane.window))
+            .ok_or_else(|| format!("can't find pane: %{id}"))?;
+        window.panes.lock().unwrap().toggle_zoom();
+        self.show();
+        Ok(())
+    }
+
     /// The mouse dragged a border of the shown window: the cell before it
     /// (numbered as the UI was given the layout) is now `size` cells.
     fn resize_cell(&self, index: usize, size: u16) -> std::result::Result<(), String> {
@@ -1119,7 +1182,13 @@ impl Session {
                     } else {
                         ""
                     };
-                    format!("{}:{}{flag}", window.index, window.name())
+                    // tmux's flag for a window whose active pane has all of it.
+                    let zoomed = if window.panes.lock().unwrap().zoomed {
+                        "Z"
+                    } else {
+                        ""
+                    };
+                    format!("{}:{}{flag}{zoomed}", window.index, window.name())
                 })
                 .collect();
             (entries, windows.by_id(windows.current).cloned())
@@ -1133,7 +1202,7 @@ impl Session {
         if let Some((cols, rows)) = view {
             panes.resize(cols, rows);
         }
-        ui.window(self.id, &panes.layout.cells(), panes.active);
+        ui.window(self.id, &panes.shown_cells(), panes.active);
     }
 
     /// The room for the windows on the attached terminal changed.
@@ -1176,6 +1245,7 @@ impl Session {
             ["select-pane", "-D"] => step(PaneStep::Down),
             ["select-pane", "-t", ":.+"] => step(PaneStep::Next),
             ["last-pane"] => step(PaneStep::Last),
+            ["resize-pane", "-Z"] => self.toggle_zoom(pane.id),
             ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
                 .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),
             // The UI's mouse drag, what tmux binds to `resize-pane -M`: a
