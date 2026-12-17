@@ -18,16 +18,21 @@ internal sealed class KeyTables
 
     private readonly Dictionary<string, List<BoundKey>> _tables;
     private readonly HashSet<string> _cleared;
+    private readonly Dictionary<string, string> _options;
 
-    private KeyTables(BoundKey? prefixKey, Dictionary<string, List<BoundKey>> tables, HashSet<string> cleared)
+    private KeyTables(BoundKey? prefixKey, Dictionary<string, List<BoundKey>> tables, HashSet<string> cleared, Dictionary<string, string> options)
     {
         PrefixKey = prefixKey;
         _tables = tables;
         _cleared = cleared;
+        _options = options;
     }
 
     /// <summary>No file and no command: wmux's own bindings only.</summary>
-    public static KeyTables None { get; } = new(null, [], []);
+    public static KeyTables None { get; } = new(null, [], [], []);
+
+    /// <summary>An option the file set (<c>set -g display-panes-time 2000</c>), as written, or none.</summary>
+    public string? Option(string name) => _options.GetValueOrDefault(name);
 
     /// <summary>The prefix the file set, if it set one.</summary>
     public BoundKey? PrefixKey { get; }
@@ -48,6 +53,7 @@ internal sealed class KeyTables
         BoundKey? prefix = null;
         var tables = new Dictionary<string, List<BoundKey>>(StringComparer.Ordinal);
         var cleared = new HashSet<string>(StringComparer.Ordinal);
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var line in described.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var fields = line.Split('\t');
@@ -55,6 +61,9 @@ internal sealed class KeyTables
             {
                 case ["prefix", var modifiers, var what, var name] when KeyOf(modifiers, what) is { } key:
                     prefix = new BoundKey(key, name, null);
+                    break;
+                case ["option", var name, var value]:
+                    options[name] = value;
                     break;
                 case ["cleared", var table]:
                     cleared.Add(table);
@@ -70,7 +79,7 @@ internal sealed class KeyTables
             }
         }
 
-        return new KeyTables(prefix, tables, cleared);
+        return new KeyTables(prefix, tables, cleared, options);
     }
 
     // A key as the server writes it: its modifier bits (ShojiTty's), and

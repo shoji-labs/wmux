@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using ShojiTty.Controls;
@@ -80,6 +81,23 @@ internal static class ServerUi
 
     /// <summary>The keys a configuration file or a command bound and unbound.</summary>
     private static volatile KeyTables _keys = KeyTables.None;
+
+    /// <summary>How long display-panes shows the numbers unless display-panes-time says, as tmux's.</summary>
+    private static readonly TimeSpan PaneNumbersShownUnlessSet = TimeSpan.FromSeconds(1);
+
+    /// <summary>How long display-panes shows the numbers: display-panes-time, in milliseconds, when a file set it.</summary>
+    private static TimeSpan PaneNumbersShown =>
+        int.TryParse(_keys.Option("display-panes-time"), NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) && milliseconds > 0
+            ? TimeSpan.FromMilliseconds(milliseconds)
+            : PaneNumbersShownUnlessSet;
+
+    /// <summary>The keys that choose a pane by the number display-panes shows over it.</summary>
+    private static readonly RoutedCommand[] PaneNumberKeys = [.. Enumerable.Range(0, 10).Select(number => new RoutedCommand($"&{number}"))];
+
+    /// <summary>The numbers display-panes shows: the active pane's red, the others' blue, as tmux's.</summary>
+    private static readonly Style ActivePaneNumber = Style.Colors(Color.BrightWhite, Color.Red);
+
+    private static readonly Style PaneNumber = Style.Colors(Color.BrightWhite, Color.Blue);
 
     /// <summary>Rows the status line takes, at the bottom as in tmux.</summary>
     private const int StatusRows = 1;
@@ -485,6 +503,12 @@ internal static class ServerUi
         // What the keys after the prefix do, shown while the next key is awaited.
         private ContextMenu? _hints;
 
+        // tmux's display-panes: each pane's number over it, in the window's
+        // order, while the key that chooses one is awaited.
+        private readonly List<(Badge Badge, uint Pane)> _numbers = [];
+        private volatile bool _numbersShown;
+        private Timer? _numbersShownFor;
+
         public uint Session { get; } = session;
 
         public ClientTerminal Terminal { get; } = terminal;
@@ -612,7 +636,12 @@ internal static class ServerUi
             UpdateRight();
             var active = _panes.GetValueOrDefault(shown.Active).Pane;
             _borders.Active = active;
-            if (active is not null)
+            // A menu open (the Ctrl-B keys, a question) keeps the focus; the pane gets it when the menu closes.
+            if (active is not null && view.Screen.Focus.Focused is ContextMenu menu)
+            {
+                menu.ReturnFocus = active;
+            }
+            else if (active is not null)
             {
                 view.Screen.Focus.Focus(active);
             }
@@ -732,6 +761,14 @@ internal static class ServerUi
         {
             if (input is KeyInput key)
             {
+                // The pane numbers are up: a number chooses its pane, any other key puts them away.
+                if (_numbersShown)
+                {
+                    _numbersShown = false;
+                    Post(() => ChosePaneNumber(key));
+                    return Task.CompletedTask;
+                }
+
                 // A key bound on its own (bind -n) runs before anything sees it.
                 if (!_prefixPending && _keys.CommandFor(KeyTables.Root, key) is { } bound)
                 {
@@ -865,8 +902,15 @@ internal static class ServerUi
                 null,
                 Tmux("&% Split side by side", "split-window -h"),
                 Tmux("&\" Split one above the other", "split-window -v"),
-                Tmux("&Other pane", "select-pane -t :.+", panes),
-                Tmux("&; Last pane", "last-pane", panes),
+                new(new RoutedCommand("{o ; q} Another pane"), Applies: panes)
+                {
+                    Set =
+                    [
+                        Tmux("&Other pane", "select-pane -t :.+", panes),
+                        Tmux("&; Last pane", "last-pane", panes),
+                        new(new RoutedCommand("&q Pane numbers", "Each pane's number over it; its key makes that pane active") { EitherCase = false }, ShowPaneNumbers, panes),
+                    ],
+                },
                 new(new RoutedCommand("{Arrows} Pane that way"), Applies: panes) { Set = Arrows(KeyModifiers.None, string.Empty, way => $"select-pane {way}", "Pane") },
                 Tmux(state.Zoomed ? "&Zoom off" : "&Zoom pane", "resize-pane -Z", panes),
                 new(new RoutedCommand("{{ }} Swap pane"), Applies: panes)
@@ -948,6 +992,68 @@ internal static class ServerUi
         // The prefix on to the pane's program, as the program reads it.
         private void SendPrefix() => View?.Screen.Dispatch(_prefix);
 
+        // Shows each pane's number over it, large, the active pane's in red as
+        // tmux draws them, for a second or until a key is pressed.
+        private void ShowPaneNumbers()
+        {
+            HidePaneNumbers();
+            if (View is not { } view)
+            {
+                return;
+            }
+
+            var number = 0;
+            foreach (var cell in _shown.Cells.Where(cell => cell.Shape == LayoutCell.OnePane))
+            {
+                if (_panes.GetValueOrDefault(cell.PaneOrCount).Pane is { } pane)
+                {
+                    var badge = new Badge(number.ToString(CultureInfo.InvariantCulture)) { IsLarge = true, Style = cell.PaneOrCount == _active ? ActivePaneNumber : PaneNumber };
+                    badge.Show(view.Screen, pane.ScreenBounds);
+                    _numbers.Add((badge, cell.PaneOrCount));
+                }
+
+                number++;
+            }
+
+            _numbersShown = _numbers.Count > 0;
+            _numbersShownFor = new Timer(_ => Post(HidePaneNumbers), null, PaneNumbersShown, Timeout.InfiniteTimeSpan);
+            view.DrawFrame();
+        }
+
+        // The key pressed while the numbers were up: its pane, if it is a number of one.
+        private void ChosePaneNumber(KeyInput key)
+        {
+            var shown = _numbers.Select(number => number.Pane).ToList();
+            HidePaneNumbers();
+            var chosen = Array.FindIndex(PaneNumberKeys, command => command.Takes(key));
+            // As a click does: the pane takes the focus now, so the next key is already its,
+            // and its GotFocus tells the server.
+            if (chosen >= 0 && chosen < shown.Count && _panes.TryGetValue(shown[chosen], out var pane))
+            {
+                View?.Screen.Focus.Focus(pane.Pane);
+            }
+        }
+
+        private void HidePaneNumbers()
+        {
+            _numbersShown = false;
+            _numbersShownFor?.Dispose();
+            _numbersShownFor = null;
+            if (_numbers.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var (badge, _) in _numbers)
+            {
+                badge.Close();
+            }
+
+            _numbers.Clear();
+            // The panes under them are drawn by their programs: a repaint has them draw what was covered.
+            View?.Repaint();
+        }
+
         // A bound key's command: tmux's send-prefix and confirm-before are the
         // UI's, which knows the prefix and asks; any other is the server's.
         private void RunBound(string command)
@@ -957,6 +1063,9 @@ internal static class ServerUi
             {
                 case ["send-prefix"]:
                     SendPrefix();
+                    return;
+                case ["display-panes", ..]:
+                    ShowPaneNumbers();
                     return;
                 case ["confirm-before", "-p", var prompt, .. var asked] when asked.Length > 0:
                     Confirm(Question(prompt), string.Join(' ', asked.Select(Quoted)));
