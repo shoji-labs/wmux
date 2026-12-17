@@ -312,6 +312,238 @@ fn collect(cell: &Cell, panes: &mut Vec<(u32, Rect)>) {
     }
 }
 
+/// tmux's preset layouts (`select-layout`), in the order `next-layout`
+/// steps through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Side by side, of even widths.
+    EvenHorizontal,
+    /// One above the other, of even heights.
+    EvenVertical,
+    /// The first pane across the top, the others side by side under it.
+    MainHorizontal,
+    /// The first pane down the left, the others one above the other beside it.
+    MainVertical,
+    /// As near a square grid as the panes make.
+    Tiled,
+}
+
+impl Preset {
+    /// Every preset, in `next-layout`'s order.
+    pub const ALL: [Preset; 5] = [
+        Preset::EvenHorizontal,
+        Preset::EvenVertical,
+        Preset::MainHorizontal,
+        Preset::MainVertical,
+        Preset::Tiled,
+    ];
+
+    /// tmux's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::EvenHorizontal => "even-horizontal",
+            Preset::EvenVertical => "even-vertical",
+            Preset::MainHorizontal => "main-horizontal",
+            Preset::MainVertical => "main-vertical",
+            Preset::Tiled => "tiled",
+        }
+    }
+
+    /// The preset tmux names so.
+    pub fn named(name: &str) -> Option<Preset> {
+        Preset::ALL.into_iter().find(|preset| preset.name() == name)
+    }
+
+    /// The preset after this one, the last leading to the first, or before.
+    pub fn step(self, forward: bool) -> Preset {
+        let at = Preset::ALL
+            .iter()
+            .position(|preset| *preset == self)
+            .unwrap_or(0);
+        let count = Preset::ALL.len();
+        Preset::ALL[(if forward { at + 1 } else { at + count - 1 }) % count]
+    }
+}
+
+/// tmux's `main-pane-height` and `main-pane-width`: the main pane's size,
+/// as much as the window leaves the others room.
+const MAIN_PANE_ROWS: u16 = 24;
+const MAIN_PANE_COLS: u16 = 80;
+
+impl Layout {
+    /// `panes`, in this order, laid out as `preset` lays them in a window
+    /// of `cols` by `rows` (tmux's `layout_set_*`).
+    pub fn arranged(
+        preset: Preset,
+        panes: &[u32],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Layout, TooSmall> {
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            cols,
+            rows,
+        };
+        let root = match (preset, panes) {
+            (_, []) => return Err(TooSmall),
+            (_, [only]) => Cell {
+                rect: whole,
+                content: Content::Pane(*only),
+            },
+            (Preset::EvenHorizontal, _) => row_of(whole, Split::LeftRight, panes)?,
+            (Preset::EvenVertical, _) => row_of(whole, Split::TopBottom, panes)?,
+            (Preset::MainHorizontal, [main, others @ ..]) => {
+                main_and_others(whole, Split::TopBottom, MAIN_PANE_ROWS, *main, others)?
+            }
+            (Preset::MainVertical, [main, others @ ..]) => {
+                main_and_others(whole, Split::LeftRight, MAIN_PANE_COLS, *main, others)?
+            }
+            (Preset::Tiled, _) => tiled(whole, panes)?,
+        };
+        let mut layout = Layout { root };
+        fix_offsets(&mut layout.root);
+        Ok(layout)
+    }
+}
+
+/// `whole` cells shared among `count` cells and the borders between them,
+/// evenly, the first cells taking what does not divide (tmux's
+/// `layout_spread_cell`).
+fn spread(whole: u16, count: usize) -> Result<Vec<u16>, TooSmall> {
+    let count16 = u16::try_from(count).map_err(|_| TooSmall)?;
+    let room = whole
+        .checked_sub(count16.saturating_sub(1) * BORDER)
+        .ok_or(TooSmall)?;
+    let each = room / count16.max(1);
+    if each < PANE_MINIMUM {
+        return Err(TooSmall);
+    }
+    let over = room % count16.max(1);
+    Ok((0..count16).map(|at| each + u16::from(at < over)).collect())
+}
+
+/// `whole` divided `split`'s way into `parts`, each sized as `spread` says.
+fn divided(whole: Rect, split: Split, parts: Vec<Content>) -> Result<Cell, TooSmall> {
+    if parts.len() == 1 {
+        let content = parts.into_iter().next().expect("one part");
+        return Ok(Cell {
+            rect: whole,
+            content,
+        });
+    }
+    let sizes = spread(whole.size(split), parts.len())?;
+    let cells = parts
+        .into_iter()
+        .zip(sizes)
+        .map(|(content, size)| {
+            let mut rect = whole;
+            *rect.size_mut(split) = size;
+            let mut cell = Cell { rect, content };
+            resize_children(&mut cell)?;
+            Ok(cell)
+        })
+        .collect::<Result<Vec<_>, TooSmall>>()?;
+    Ok(Cell {
+        rect: whole,
+        content: Content::Cells(split, cells),
+    })
+}
+
+/// A cell's own cells, spread anew over the size it was given.
+fn resize_children(cell: &mut Cell) -> Result<(), TooSmall> {
+    let rect = cell.rect;
+    if let Content::Cells(split, children) = &mut cell.content {
+        let sizes = spread(rect.size(*split), children.len())?;
+        for (child, size) in children.iter_mut().zip(sizes) {
+            child.rect = rect;
+            *child.rect.size_mut(*split) = size;
+            resize_children(child)?;
+        }
+    }
+    Ok(())
+}
+
+/// The panes in a row (or a column) of even cells.
+fn row_of(whole: Rect, split: Split, panes: &[u32]) -> Result<Cell, TooSmall> {
+    divided(
+        whole,
+        split,
+        panes.iter().map(|id| Content::Pane(*id)).collect(),
+    )
+}
+
+/// The main pane first, `main_size` cells `split`'s way as far as the
+/// window leaves room, and the other panes evenly in the rest, the other way.
+fn main_and_others(
+    whole: Rect,
+    split: Split,
+    main_size: u16,
+    main: u32,
+    others: &[u32],
+) -> Result<Cell, TooSmall> {
+    let room = whole.size(split);
+    let most = room.checked_sub(BORDER + PANE_MINIMUM).ok_or(TooSmall)?;
+    let main_size = main_size.min(most);
+    if main_size < PANE_MINIMUM {
+        return Err(TooSmall);
+    }
+    let mut main_rect = whole;
+    *main_rect.size_mut(split) = main_size;
+    let mut rest = whole;
+    *rest.size_mut(split) = room - main_size - BORDER;
+    let across = match split {
+        Split::LeftRight => Split::TopBottom,
+        Split::TopBottom => Split::LeftRight,
+    };
+    let others = row_of(rest, across, others)?;
+    Ok(Cell {
+        rect: whole,
+        content: Content::Cells(
+            split,
+            vec![
+                Cell {
+                    rect: main_rect,
+                    content: Content::Pane(main),
+                },
+                others,
+            ],
+        ),
+    })
+}
+
+/// The panes in rows of as many as tmux puts side by side: rows and
+/// columns grow in turn until there is a cell for each pane; the last row
+/// shares its width among what is left.
+fn tiled(whole: Rect, panes: &[u32]) -> Result<Cell, TooSmall> {
+    let (mut rows, mut columns) = (1usize, 1usize);
+    while rows * columns < panes.len() {
+        rows += 1;
+        if rows * columns < panes.len() {
+            columns += 1;
+        }
+    }
+    let lines = panes
+        .chunks(columns)
+        .map(|line| {
+            if line.len() == 1 {
+                Content::Pane(line[0])
+            } else {
+                Content::Cells(
+                    Split::LeftRight,
+                    line.iter()
+                        .map(|id| Cell {
+                            rect: whole,
+                            content: Content::Pane(*id),
+                        })
+                        .collect(),
+                )
+            }
+        })
+        .collect();
+    divided(whole, Split::TopBottom, lines)
+}
+
 /// Gives each pane, in tmux's order, the id `renamed` says.
 fn rename(cell: &mut Cell, renamed: &mut dyn FnMut(u32) -> u32) {
     match &mut cell.content {
@@ -898,6 +1130,73 @@ mod tests {
     /// first, then its two panes.
     const FIRST_CELL: usize = 1;
     const SECOND_CELL: usize = 2;
+
+    #[test]
+    fn even_layouts_share_the_window_as_tmux_does() {
+        let ids = [FIRST, SECOND, THIRD];
+        let even = Layout::arranged(Preset::EvenHorizontal, &ids, COLS, ROWS).unwrap();
+        // 80 columns less two borders, 78, in three: 26 each.
+        assert_eq!(
+            even.panes(),
+            [
+                (FIRST, rect(0, 0, 26, ROWS)),
+                (SECOND, rect(27, 0, 26, ROWS)),
+                (THIRD, rect(54, 0, 26, ROWS))
+            ]
+        );
+        let stacked = Layout::arranged(Preset::EvenVertical, &ids, COLS, ROWS).unwrap();
+        // 24 rows less two borders, 22, in three: 8, 7 and 7.
+        assert_eq!(
+            stacked.panes(),
+            [
+                (FIRST, rect(0, 0, COLS, 8)),
+                (SECOND, rect(0, 9, COLS, 7)),
+                (THIRD, rect(0, 17, COLS, 7))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_main_layout_gives_the_first_pane_its_size_and_the_others_the_rest() {
+        const WIDE: u16 = 160;
+        const TALL: u16 = 50;
+        let ids = [FIRST, SECOND, THIRD];
+        let main = Layout::arranged(Preset::MainVertical, &ids, WIDE, TALL).unwrap();
+        // tmux's main-pane-width, 80; the others share the 79 columns after the border.
+        assert_eq!(
+            main.panes(),
+            [
+                (FIRST, rect(0, 0, MAIN_PANE_COLS, TALL)),
+                (SECOND, rect(81, 0, 79, 25)),
+                (THIRD, rect(81, 26, 79, 24))
+            ]
+        );
+        let across = Layout::arranged(Preset::MainHorizontal, &ids, WIDE, TALL).unwrap();
+        assert_eq!(across.panes()[0], (FIRST, rect(0, 0, WIDE, MAIN_PANE_ROWS)));
+    }
+
+    #[test]
+    fn tiled_panes_fill_rows_and_the_last_row_shares_its_width() {
+        let ids = [FIRST, SECOND, THIRD];
+        let tiled = Layout::arranged(Preset::Tiled, &ids, COLS, ROWS).unwrap();
+        // Two rows of two columns' room: the third pane has the last row to itself.
+        assert_eq!(
+            tiled.panes(),
+            [
+                (FIRST, rect(0, 0, 40, 12)),
+                (SECOND, rect(41, 0, 39, 12)),
+                (THIRD, rect(0, 13, COLS, 11))
+            ]
+        );
+    }
+
+    #[test]
+    fn presets_step_round_and_are_found_by_tmux_s_names() {
+        assert_eq!(Preset::Tiled.step(true), Preset::EvenHorizontal);
+        assert_eq!(Preset::EvenHorizontal.step(false), Preset::Tiled);
+        assert_eq!(Preset::named("main-vertical"), Some(Preset::MainVertical));
+        assert_eq!(Preset::named("sideways"), None);
+    }
 
     #[test]
     fn swapped_panes_trade_places_and_sizes() {

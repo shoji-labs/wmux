@@ -26,7 +26,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
-use crate::layout::{Direction, Layout, Rect, Shape, Split};
+use crate::layout::{Direction, Layout, Preset, Rect, Shape, Split};
 use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{
@@ -436,6 +436,8 @@ struct Panes {
     /// The active pane has the whole window (tmux's `resize-pane -Z`); the
     /// layout is kept for when it no longer has.
     zoomed: bool,
+    /// The preset layout chosen last, where `next-layout` steps from.
+    preset: Option<Preset>,
 }
 
 impl Panes {
@@ -447,6 +449,7 @@ impl Panes {
             active: pane.id,
             last: None,
             zoomed: false,
+            preset: None,
             list: vec![pane],
         }
     }
@@ -531,6 +534,29 @@ impl Panes {
         self.zoomed = false;
         self.layout.swap(id, other);
         self.lay_out();
+    }
+
+    /// The panes laid out as `preset` lays them, in their order.
+    fn arrange(&mut self, preset: Preset) -> std::result::Result<(), String> {
+        let ids: Vec<u32> = self.layout.panes().into_iter().map(|(id, _)| id).collect();
+        let (cols, rows) = self.layout.size();
+        self.layout =
+            Layout::arranged(preset, &ids, cols, rows).map_err(|_| "pane too small".to_string())?;
+        self.zoomed = false;
+        self.preset = Some(preset);
+        self.lay_out();
+        Ok(())
+    }
+
+    /// The preset after the one chosen last, or before it; the first when
+    /// none was.
+    fn arrange_next(&mut self, forward: bool) -> std::result::Result<(), String> {
+        let next = match self.preset {
+            Some(preset) => preset.step(forward),
+            None if forward => Preset::ALL[0],
+            None => Preset::ALL[Preset::ALL.len() - 1],
+        };
+        self.arrange(next)
     }
 
     /// Every pane moves a place in tmux's order.
@@ -1120,6 +1146,21 @@ impl Session {
         Ok(())
     }
 
+    /// Changes the panes of the pane's window, then shows them.
+    fn with_panes(
+        &self,
+        id: u32,
+        change: impl FnOnce(&mut Panes) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        let window = self
+            .pane(id)
+            .and_then(|pane| self.window(pane.window))
+            .ok_or_else(|| format!("can't find pane: %{id}"))?;
+        let changed = change(&mut window.panes.lock().unwrap());
+        self.show();
+        changed
+    }
+
     /// tmux's `rotate-window`: every pane of the pane's window moves a place.
     fn rotate_window(&self, id: u32, up: bool) -> std::result::Result<(), String> {
         let window = self
@@ -1331,6 +1372,16 @@ impl Session {
             ["swap-pane", "-D"] => self.swap_pane(pane.id, false),
             ["rotate-window"] | ["rotate-window", "-U"] => self.rotate_window(pane.id, true),
             ["rotate-window", "-D"] => self.rotate_window(pane.id, false),
+            ["next-layout"] | ["select-layout", "-n"] => {
+                self.with_panes(pane.id, |panes| panes.arrange_next(true))
+            }
+            ["previous-layout"] | ["select-layout", "-p"] => {
+                self.with_panes(pane.id, |panes| panes.arrange_next(false))
+            }
+            ["select-layout", name] => match Preset::named(name) {
+                Some(preset) => self.with_panes(pane.id, |panes| panes.arrange(preset)),
+                None => Err(format!("unknown layout: {name}")),
+            },
             _ => Err(format!("unknown command: {command}")),
         }
     }

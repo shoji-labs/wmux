@@ -341,6 +341,42 @@ enum Command {
         adjustment: Option<u16>,
     },
 
+    /// Lay a window's panes out as one of tmux's presets: even-horizontal,
+    /// even-vertical, main-horizontal, main-vertical or tiled.
+    #[command(name = "select-layout", alias = "selectl")]
+    SelectLayout {
+        /// The preset after the one chosen last.
+        #[arg(short = 'n')]
+        next: bool,
+
+        /// The preset before the one chosen last.
+        #[arg(short = 'p')]
+        previous: bool,
+
+        /// Window. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
+        /// The preset.
+        layout: Option<String>,
+    },
+
+    /// Lay a window's panes out as the preset after the one chosen last.
+    #[command(name = "next-layout", alias = "nextl")]
+    NextLayout {
+        /// Window. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+    },
+
+    /// Lay a window's panes out as the preset before the one chosen last.
+    #[command(name = "previous-layout", alias = "prevl")]
+    PreviousLayout {
+        /// Window. Defaults to the one this command runs inside.
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+    },
+
     /// List running sessions.
     #[command(aliases = ["list", "list-sessions"])]
     Ls {
@@ -852,6 +888,30 @@ fn run() -> Result<()> {
                 place.pane().id,
                 &format!("rotate-window {way}"),
             )
+        }
+        Command::SelectLayout {
+            next,
+            previous,
+            target,
+            layout,
+        } => {
+            let place = place(target, target::Kind::Window)?;
+            let command = match (next, previous, layout) {
+                (true, ..) => "next-layout".to_string(),
+                (_, true, _) => "previous-layout".to_string(),
+                (_, _, Some(layout)) => format!("select-layout {layout}"),
+                // tmux's select-layout with no preset lays out the last chosen again.
+                _ => "select-layout -n".to_string(),
+            };
+            client::pane_command(&place.session, place.pane().id, &command)
+        }
+        Command::NextLayout { target } => {
+            let place = place(target, target::Kind::Window)?;
+            client::pane_command(&place.session, place.pane().id, "next-layout")
+        }
+        Command::PreviousLayout { target } => {
+            let place = place(target, target::Kind::Window)?;
+            client::pane_command(&place.session, place.pane().id, "previous-layout")
         }
         Command::ResizePane {
             left,
