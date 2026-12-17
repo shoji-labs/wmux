@@ -142,7 +142,7 @@ arrows) are one entry that opens to list them. `Esc` puts the menu away.
 | `Ctrl-B` `0`–`9` | The window with that index |
 | `Ctrl-B` `%` / `"` | Split the pane: a new one beside it / below it |
 | `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
-| `Ctrl-B` `[` | Copy mode: arrows or `hjkl`, `PgUp`/`PgDn`, `g`/`G`, `0`/`$`; `Space` or `v` selects, `r` a rectangle; `Enter` or `y` copies to the clipboard; `q` or `Esc` leaves |
+| `Ctrl-B` `[` | Copy mode: arrows or `hjkl`, `w`/`b`/`e` by words, `PgUp`/`PgDn`, `g`/`G`, `0`/`$`; `/` and `?` search down and up, `n`/`N` again; `Space` or `v` selects, `r` a rectangle; `Enter` or `y` copies to the clipboard; `q` or `Esc` leaves |
 | `Ctrl-B` `]` | Paste the text copied last (copy mode or a mouse selection) into the pane |
 | `Ctrl-B` `=` | Choose one of the last 50 copies from a menu and paste it |
 | `Ctrl-B` `q` | Number the panes; a number makes its pane active (`display-panes`) |
