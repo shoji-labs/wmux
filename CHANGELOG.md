@@ -14,68 +14,24 @@
 * tmux.exe is a small launcher, and winget installs it as the tmux command ([#86](https://github.com/shoji-labs/wmux/issues/86)) ([60cc87f](https://github.com/shoji-labs/wmux/commit/60cc87fcc6ce94e5a0f27ea571e953039aadbe26))
 * wmux ships as tmux.exe too, so what calls tmux finds it ([#82](https://github.com/shoji-labs/wmux/issues/82)) ([d3ce4d1](https://github.com/shoji-labs/wmux/commit/d3ce4d18c12aa3bb0d9f948a8263f3d77247b394))
 
-## [0.20.0](https://github.com/shoji-labs/wmux/compare/v0.19.0...v0.20.0) (2026-12-14)
+## [0.20.0](https://github.com/shoji-labs/wmux/compare/v0.14.0...v0.20.0) (2026-12-14)
 
+The winget release after 0.14.0. It includes 0.15.0 to 0.19.0, prereleases that were not published to winget.
 
 ### Features
 
 * drag a pane border with the mouse, and resize panes from the keyboard, as tmux does ([#77](https://github.com/shoji-labs/wmux/issues/77)) ([749efd8](https://github.com/shoji-labs/wmux/commit/749efd8fc8c44c5260f1e035ec53b7320f9bc385))
-
-## [0.19.0](https://github.com/shoji-labs/wmux/compare/v0.18.2...v0.19.0) (2026-12-14)
-
-
-### Features
-
 * wmux -V names the commit, machine and profile of an unpublished build ([#75](https://github.com/shoji-labs/wmux/issues/75)) ([16c434c](https://github.com/shoji-labs/wmux/commit/16c434c3cb4ea43f48132375f67cce87c7d3aeb2))
-
-## [0.18.2](https://github.com/shoji-labs/wmux/compare/v0.18.1...v0.18.2) (2026-12-14)
-
+* development builds report a -dev version ([#69](https://github.com/shoji-labs/wmux/issues/69)) ([3f97ca6](https://github.com/shoji-labs/wmux/commit/3f97ca6982d28f3fea8907b00eb7f04580213aa7))
+* the status line shows the active pane's title and the time, as tmux does ([#67](https://github.com/shoji-labs/wmux/issues/67)) ([8e0b7d3](https://github.com/shoji-labs/wmux/commit/8e0b7d3734e5c211ceb5343fa4233b5df142c8d8))
+* tmux-style status line, pane borders and prefix keys in every attached terminal ([#63](https://github.com/shoji-labs/wmux/issues/63)) ([3d380b7](https://github.com/shoji-labs/wmux/commit/3d380b778dc948277565e3b12dc63b44895bf7ba))
+* the server's UI as one ShojiTty application in wmux-panes.dll ([#61](https://github.com/shoji-labs/wmux/issues/61)) ([2531bac](https://github.com/shoji-labs/wmux/commit/2531bac7697c6a6953c24eacdbc898429c2d657a))
 
 ### Bug Fixes
 
 * a local build installed like a release still reports -dev ([#73](https://github.com/shoji-labs/wmux/issues/73)) ([a09deae](https://github.com/shoji-labs/wmux/commit/a09deaecaff674f379a031398851c90d85dac8a9))
-
-## [0.18.1](https://github.com/shoji-labs/wmux/compare/v0.18.0...v0.18.1) (2026-12-14)
-
-
-### Bug Fixes
-
 * the status line clock and titles update without a key press ([#71](https://github.com/shoji-labs/wmux/issues/71)) ([b19d6bb](https://github.com/shoji-labs/wmux/commit/b19d6bbbef368d8b0d433c4258af1904b736c2dd))
-
-## [0.18.0](https://github.com/shoji-labs/wmux/compare/v0.17.0...v0.18.0) (2026-12-14)
-
-
-### Features
-
-* development builds report a -dev version ([#69](https://github.com/shoji-labs/wmux/issues/69)) ([3f97ca6](https://github.com/shoji-labs/wmux/commit/3f97ca6982d28f3fea8907b00eb7f04580213aa7))
-
-## [0.17.0](https://github.com/shoji-labs/wmux/compare/v0.16.1...v0.17.0) (2026-12-14)
-
-
-### Features
-
-* the status line shows the active pane's title and the time, as tmux does ([#67](https://github.com/shoji-labs/wmux/issues/67)) ([8e0b7d3](https://github.com/shoji-labs/wmux/commit/8e0b7d3734e5c211ceb5343fa4233b5df142c8d8))
-
-## [0.16.1](https://github.com/shoji-labs/wmux/compare/v0.16.0...v0.16.1) (2026-12-14)
-
-
-### Bug Fixes
-
 * a pane shown after a split or window switch draws what its program wrote ([#65](https://github.com/shoji-labs/wmux/issues/65)) ([38284f9](https://github.com/shoji-labs/wmux/commit/38284f9eb6f70202a7f70c093f2ff89f334638db))
-
-## [0.16.0](https://github.com/shoji-labs/wmux/compare/v0.15.0...v0.16.0) (2026-12-14)
-
-
-### Features
-
-* tmux-style status line, pane borders and prefix keys in every attached terminal ([#63](https://github.com/shoji-labs/wmux/issues/63)) ([3d380b7](https://github.com/shoji-labs/wmux/commit/3d380b778dc948277565e3b12dc63b44895bf7ba))
-
-## [0.15.0](https://github.com/shoji-labs/wmux/compare/v0.14.0...v0.15.0) (2026-12-14)
-
-
-### Features
-
-* the server's UI as one ShojiTty application in wmux-panes.dll ([#61](https://github.com/shoji-labs/wmux/issues/61)) ([2531bac](https://github.com/shoji-labs/wmux/commit/2531bac7697c6a6953c24eacdbc898429c2d657a))
 
 ## [0.14.0](https://github.com/shoji-labs/wmux/compare/v0.13.4...v0.14.0) (2026-12-13)
 
