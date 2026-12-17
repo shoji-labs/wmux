@@ -242,6 +242,19 @@ pub fn shell_flags(words: &[&str]) -> Result<ShellFlags, String> {
     Ok(flags)
 }
 
+/// wait-for's words after its name: what it does, and the channel.
+pub fn wait_for_words(words: &[&str]) -> Result<(crate::protocol::WaitStep, String), String> {
+    use crate::protocol::WaitStep;
+    let (step, channel) = match words {
+        ["-S", channel] => (WaitStep::Signal, channel),
+        ["-L", channel] => (WaitStep::Lock, channel),
+        ["-U", channel] => (WaitStep::Unlock, channel),
+        [channel] if !channel.starts_with('-') => (WaitStep::Wait, channel),
+        _ => return Err("wait-for takes one of -S, -L or -U, and a channel".into()),
+    };
+    Ok((step, channel.to_string()))
+}
+
 /// paste-buffer's flags in a key binding: the buffer -b names, and whether
 /// -d deletes it after. -p, -r and -t (the binding's pane is the active one)
 /// are taken and left; -s takes its separator.

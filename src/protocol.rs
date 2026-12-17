@@ -48,6 +48,7 @@ mod tag {
     pub const KILL_PANE: u8 = 0x18;
     pub const PANE_COMMAND: u8 = 0x19;
     pub const BUFFER: u8 = 0x1a;
+    pub const WAIT_FOR: u8 = 0x1b;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -147,6 +148,44 @@ pub enum ClientMsg {
     /// A tmux buffer command. The buffers are the server's, the same from
     /// every session.
     Buffer(BufferRequest),
+    /// tmux's wait-for on a channel, a name scripts share through the
+    /// server; answered with `Done` once it is done, or `Error`.
+    WaitFor { channel: String, step: WaitStep },
+}
+
+/// What a wait-for does with its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStep {
+    /// Waits until the channel is signalled, or returns at once when it
+    /// was signalled with no one waiting.
+    Wait,
+    /// -S: wakes everyone waiting.
+    Signal,
+    /// -L: waits until no one holds the channel's lock, then holds it.
+    Lock,
+    /// -U: lets the lock go.
+    Unlock,
+}
+
+impl WaitStep {
+    fn to_wire(self) -> u8 {
+        match self {
+            WaitStep::Wait => 0,
+            WaitStep::Signal => 1,
+            WaitStep::Lock => 2,
+            WaitStep::Unlock => 3,
+        }
+    }
+
+    fn from_wire(byte: u8) -> io::Result<Self> {
+        match byte {
+            0 => Ok(WaitStep::Wait),
+            1 => Ok(WaitStep::Signal),
+            2 => Ok(WaitStep::Lock),
+            3 => Ok(WaitStep::Unlock),
+            other => Err(bad(format!("unknown wait-for step {other}"))),
+        }
+    }
 }
 
 /// tmux's buffer commands, as the server carries them out.
@@ -936,6 +975,11 @@ impl ClientMsg {
                 write_frame(w, tag::PANE_COMMAND, &payload)
             }
             ClientMsg::Buffer(request) => write_frame(w, tag::BUFFER, &request.encode()),
+            ClientMsg::WaitFor { channel, step } => {
+                let mut payload = vec![step.to_wire()];
+                put_text(&mut payload, channel);
+                write_frame(w, tag::WAIT_FOR, &payload)
+            }
         }
     }
 
@@ -1010,6 +1054,13 @@ impl ClientMsg {
                 })
             }
             tag::BUFFER => BufferRequest::decode(&payload).map(ClientMsg::Buffer),
+            tag::WAIT_FOR => {
+                let mut fields = Fields(&payload);
+                Ok(ClientMsg::WaitFor {
+                    step: WaitStep::from_wire(fields.bytes(1)?[0])?,
+                    channel: fields.text()?,
+                })
+            }
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -1360,6 +1411,24 @@ mod tests {
             ("buffer1".into(), "two\nlines".into()),
             ("mine".into(), String::new()),
         ]));
+    }
+
+    #[test]
+    fn wait_for_roundtrips() {
+        for step in [
+            WaitStep::Wait,
+            WaitStep::Signal,
+            WaitStep::Lock,
+            WaitStep::Unlock,
+        ] {
+            let request = ClientMsg::WaitFor {
+                channel: "build-done".into(),
+                step,
+            };
+            let mut wire = Vec::new();
+            request.write_to(&mut wire).unwrap();
+            assert_eq!(ClientMsg::read_from(&mut wire.as_slice()).unwrap(), request);
+        }
     }
 
     #[test]
