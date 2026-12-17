@@ -264,7 +264,8 @@ tmux kill-session -t build
 | `rotate-window [-t] [-U] [-D]` | moves every pane of the window one place |
 | `select-layout [-t] [-n] [-p] [layout]`, `next-layout`, `previous-layout` | lays the panes out as one of tmux's five presets |
 
-A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
+A session sets `TMUX`, `TMUX_PANE`, `TERM_PROGRAM=tmux` and
+`TERM_PROGRAM_VERSION` for the program it runs, as tmux does, which is how
 tools decide they are inside tmux.
 
 **One server** holds every session, as in tmux. The first `new` starts it and
@@ -405,7 +406,8 @@ Everything is registered under `HKCU`, so no administrator rights are needed.
 |---|---|
 | `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. A file's `set -g prefix` wins. |
 | `WMUX_CONFIG` | The configuration file a server reads, as `-f` names it. |
-| `WMUX_SHELL` | Program `wmux new` runs. Defaults to `pwsh.exe`, then `powershell.exe`. |
+| `WMUX_SHELL` | Program `wmux new` runs. Defaults to tmux's `SHELL` when it names a program that exists (not Git Bash's `/usr/bin/bash`), then `pwsh.exe`, then `powershell.exe`. |
+| `TMUX`, `TMUX_PANE`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` | Set *inside* a session, with tmux's names and formats. |
 | `WMUX_LOG` | Set to anything to log to `%LOCALAPPDATA%\wmux\wmux.log`. |
 | `WMUX_SESSION` | Set *inside* a session to its name. |
 | `WMUX_SOCKET` | The server to use, as `-L` names it. Defaults to `default`. |

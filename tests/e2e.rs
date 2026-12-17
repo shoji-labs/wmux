@@ -420,7 +420,9 @@ fn a_session_tells_its_program_it_runs_under_tmux() {
     let session = start_session("tmuxenv");
     wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
     let marker = "under-tmux";
-    let command = format!("if ($env:TMUX -and $env:TMUX_PANE) {{ '{marker}' }}");
+    let command = format!(
+        "if ($env:TMUX -and $env:TMUX_PANE -and $env:TERM_PROGRAM -eq 'tmux' -and $env:TERM_PROGRAM_VERSION) {{ '{marker}' }}"
+    );
 
     let text = wmux::run::run(
         &session.name,
