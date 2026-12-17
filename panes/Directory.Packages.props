@@ -4,12 +4,13 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <!-- The ShojiTty packages (shoji-labs/ShojiTty), one version for all of them. -->
-    <ShojiTtyVersion>0.13.0</ShojiTtyVersion>
+    <ShojiTtyVersion>0.14.0</ShojiTtyVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageVersion Include="ShojiTty.Controls" Version="$(ShojiTtyVersion)" />
     <PackageVersion Include="ShojiTty.Hosting" Version="$(ShojiTtyVersion)" />
+    <PackageVersion Include="ShojiTty.Pty" Version="$(ShojiTtyVersion)" />
     <PackageVersion Include="ShojiTty.Terminal" Version="$(ShojiTtyVersion)" />
   </ItemGroup>
 

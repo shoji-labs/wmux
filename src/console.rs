@@ -1,28 +1,13 @@
-//! Windows console setup for the attaching client.
+//! The console wmux runs in: its size, getting one when a command needs it,
+//! and keeping its handles from the processes wmux starts.
 //!
-//! A wmux client is a plain console application: it reads keystrokes from
-//! stdin, forwards them to the session server, and writes whatever comes back
-//! to stdout. For that to work the console has to stop helping us.
-//!
-//! On input we disable line buffering, echo, and Ctrl-C handling so that keys
-//! reach the remote shell as raw bytes, and enable VT input so that arrow keys
-//! and friends arrive as escape sequences rather than console key records.
-//!
-//! On output we enable VT processing so the escape sequences produced by the
-//! remote pty are interpreted rather than printed literally.
-
-use anyhow::{bail, Result};
+//! Reading and writing it while a session is shown (its modes, keys, mouse,
+//! the alternate screen) is ShojiTty's: see [`crate::client_ui`].
 
 #[cfg(windows)]
-use windows_sys::Win32::{
-    Foundation::HANDLE,
-    System::Console::{
-        GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, SetConsoleMode,
-        CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT,
-        ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
-        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE,
-        STD_OUTPUT_HANDLE,
-    },
+use windows_sys::Win32::System::Console::{
+    GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE,
 };
 
 /// Terminal dimensions in character cells.
@@ -47,155 +32,6 @@ impl Default for Size {
     fn default() -> Self {
         Size { cols: 80, rows: 24 }
     }
-}
-
-/// Restores the console modes that were in effect before the client started.
-///
-/// Held for the lifetime of an attach and restored on drop, including when the
-/// attach ends via an error path, so a detach never leaves the user's shell
-/// with echo turned off.
-#[cfg(windows)]
-pub struct RawMode {
-    stdin: HANDLE,
-    stdout: HANDLE,
-    previous_input: u32,
-    previous_output: u32,
-}
-
-#[cfg(windows)]
-impl RawMode {
-    pub fn enter() -> Result<RawMode> {
-        unsafe {
-            let stdin = GetStdHandle(STD_INPUT_HANDLE);
-            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-
-            let mut previous_input = 0u32;
-            let mut previous_output = 0u32;
-            if GetConsoleMode(stdin, &mut previous_input) == 0 {
-                bail!(
-                    "wmux attach needs a real console on stdin: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            if GetConsoleMode(stdout, &mut previous_output) == 0 {
-                bail!(
-                    "wmux attach needs a real console on stdout: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-
-            // Strip the line-discipline flags, add VT input.
-            let input_mode = (previous_input
-                & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
-                | ENABLE_VIRTUAL_TERMINAL_INPUT;
-            if SetConsoleMode(stdin, input_mode) == 0 {
-                bail!(
-                    "failed to put the console into raw input mode: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-
-            // DISABLE_NEWLINE_AUTO_RETURN keeps the remote pty in charge of
-            // wrapping; without it the console inserts its own CR at the right
-            // margin and the redraw drifts.
-            let output_mode = previous_output
-                | ENABLE_PROCESSED_OUTPUT
-                | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-                | DISABLE_NEWLINE_AUTO_RETURN;
-            if SetConsoleMode(stdout, output_mode) == 0 {
-                SetConsoleMode(stdin, previous_input);
-                bail!(
-                    "failed to enable VT output processing: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-
-            crate::server::log(&format!(
-                "console: input mode 0x{previous_input:08x} -> 0x{input_mode:08x}, \
-                 output mode 0x{previous_output:08x} -> 0x{output_mode:08x}"
-            ));
-
-            Ok(RawMode {
-                stdin,
-                stdout,
-                previous_input,
-                previous_output,
-            })
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        unsafe {
-            SetConsoleMode(self.stdin, self.previous_input);
-            SetConsoleMode(self.stdout, self.previous_output);
-        }
-    }
-}
-
-/// The terminal's alternate screen, held while a session is shown, as tmux
-/// does: the session is drawn there, and leaving it puts back the screen and
-/// cursor of the shell that attached, untouched by the session.
-pub struct AlternateScreen<W: std::io::Write> {
-    terminal: W,
-}
-
-impl<W: std::io::Write> AlternateScreen<W> {
-    /// DECSET 1049: save the cursor and switch to a cleared alternate screen.
-    pub const ENTER: &'static [u8] = b"\x1b[?1049h";
-    /// DECRST 1049: back to the main screen, cursor restored.
-    pub const LEAVE: &'static [u8] = b"\x1b[?1049l";
-
-    pub fn enter(mut terminal: W) -> std::io::Result<AlternateScreen<W>> {
-        terminal.write_all(Self::ENTER)?;
-        terminal.flush()?;
-        Ok(AlternateScreen { terminal })
-    }
-}
-
-impl<W: std::io::Write> Drop for AlternateScreen<W> {
-    fn drop(&mut self) {
-        let _ = self.terminal.write_all(Self::LEAVE);
-        let _ = self.terminal.flush();
-    }
-}
-
-/// Reads raw bytes from the console input handle.
-///
-/// Deliberately **not** `std::io::stdin()`. Rust's Windows implementation reads
-/// through `ReadConsoleW` and decodes UTF-16, which is the legacy console input
-/// path: it yields characters produced by the console's own key translation.
-/// `ENABLE_VIRTUAL_TERMINAL_INPUT` delivers its escape sequences through
-/// `ReadFile`, so control keys such as Ctrl-B only arrive intact on this path.
-///
-/// Reading the wrong way is why the detach prefix used to fall through to the
-/// session instead of being intercepted by the client.
-#[cfg(windows)]
-pub fn read_console_input(buf: &mut [u8]) -> std::io::Result<usize> {
-    use windows_sys::Win32::Storage::FileSystem::ReadFile;
-
-    unsafe {
-        let stdin = GetStdHandle(STD_INPUT_HANDLE);
-        let mut read: u32 = 0;
-        let ok = ReadFile(
-            stdin,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        );
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(read as usize)
-    }
-}
-
-#[cfg(not(windows))]
-pub fn read_console_input(_buf: &mut [u8]) -> std::io::Result<usize> {
-    Err(std::io::Error::other("wmux only runs on Windows"))
 }
 
 /// Current size of the console window (not the scrollback buffer).
@@ -272,16 +108,6 @@ pub fn ensure_console() {
 pub fn ensure_console() {}
 
 #[cfg(not(windows))]
-pub struct RawMode;
-
-#[cfg(not(windows))]
-impl RawMode {
-    pub fn enter() -> Result<RawMode> {
-        bail!("wmux only runs on Windows")
-    }
-}
-
-#[cfg(not(windows))]
 pub fn console_size() -> Size {
     Size::default()
 }
@@ -314,30 +140,6 @@ pub fn keep_std_handles_from_children() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    type Screen<'a> = AlternateScreen<&'a mut Vec<u8>>;
-
-    #[test]
-    fn a_shown_session_is_drawn_on_the_alternate_screen() {
-        let mut terminal = Vec::new();
-        let shown = Screen::enter(&mut terminal).expect("a Vec takes any write");
-        drop(shown);
-        assert!(terminal.starts_with(Screen::ENTER));
-    }
-
-    #[test]
-    fn leaving_a_session_puts_the_shells_screen_back() {
-        let session_output = b"drawn by the session";
-        let mut terminal = Vec::new();
-        {
-            let shown = Screen::enter(&mut terminal).expect("a Vec takes any write");
-            shown.terminal.extend_from_slice(session_output);
-        }
-        let mut expected = Screen::ENTER.to_vec();
-        expected.extend_from_slice(session_output);
-        expected.extend_from_slice(Screen::LEAVE);
-        assert_eq!(terminal, expected);
-    }
 
     #[test]
     fn zero_dimensions_are_clamped_to_one() {

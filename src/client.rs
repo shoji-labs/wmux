@@ -1,22 +1,20 @@
 //! The attaching client.
 //!
-//! The client is deliberately dumb: it owns no session state. It connects to
-//! the pipe, announces its terminal size, paints whatever repaint blob the
-//! server sends back, and then shuttles bytes in both directions until the
-//! user detaches or the session ends.
+//! The client is deliberately dumb: it owns no session state and touches no
+//! console. It connects to the pipe, and ShojiTty's console relay
+//! ([`crate::client_ui`]) announces its terminal's size, shows what the server
+//! draws and sends back what is typed, until the user detaches or the
+//! session ends.
 //!
-//! Because it is a plain console program that speaks VT on stdout, it works
-//! anywhere a console works: Windows Terminal, the VS Code terminal, or an
-//! OpenSSH session from another machine.
+//! Because the relay speaks VT to the console it runs in, it works anywhere a
+//! console works: Windows Terminal, the VS Code terminal, or an OpenSSH
+//! session from another machine.
 
 use anyhow::{Context, Result};
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::Mutex;
 
-use crate::clipboard;
+use crate::client_ui;
 use crate::console;
-use crate::console::{console_size, RawMode};
 use crate::pipe::PipeConn;
 use crate::protocol::{ClientMsg, ServerMsg, Tree};
 use crate::session;
@@ -60,9 +58,6 @@ pub fn parse_prefix(raw: &str) -> Option<u8> {
     }
 }
 
-/// How often the client re-reads the console size to spot a window resize.
-const RESIZE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-
 /// How a completed attach ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -74,146 +69,100 @@ pub enum Outcome {
 
 /// Attaches to a running session and blocks until detach or session exit.
 ///
-/// The client only carries bytes: what the server's UI draws goes to the
-/// terminal, and what the terminal sends (keys, mouse, answers) goes to the
-/// UI, which decides what each key does.
+/// The client only carries bytes: ShojiTty reads and writes the terminal
+/// ([`crate::client_ui`]); what the server's UI draws goes to it, and what
+/// it sends (keys, mouse, answers, its size) goes to the UI, which decides
+/// what each key does.
 pub fn attach(name: &str) -> Result<Outcome> {
     let path = session::pipe_path(name)?;
-    let conn = Arc::new(
-        PipeConn::connect(&path)
-            .with_context(|| format!("no session named {name:?} is running"))?,
-    );
-
-    // Raw mode is restored by the guard's Drop on every exit path below.
-    let _raw = RawMode::enter()?;
-    // Declared after raw mode, so dropped before it: the terminal leaves the
-    // alternate screen while it still interprets escape sequences.
-    let _screen = crate::console::AlternateScreen::enter(std::io::stdout())?;
-
-    let size = console_size();
-    ClientMsg::Attach {
-        cols: size.cols,
-        rows: size.rows,
-    }
-    .write_to(&mut &*conn)
-    .context("failed to announce the attach")?;
-
-    let finished = Arc::new(AtomicBool::new(false));
-    spawn_input_pump(conn.clone(), finished.clone());
-    spawn_resize_watcher(conn.clone(), finished.clone(), size);
-
-    let outcome = pump_output(&conn);
-
-    finished.store(true, Ordering::SeqCst);
-    // The modes the UI may have left on when the session ended under it
-    // (mouse reports, a hidden cursor), and no partial styling, so the shell
-    // the user returns to is not wearing the session's colours.
-    const GIVEN_BACK: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m\r\n";
-    let mut stdout = std::io::stdout();
-    let _ = stdout.write_all(GIVEN_BACK);
-    let _ = stdout.flush();
-
-    outcome
-}
-
-/// Reads the server side of the connection and paints it to stdout.
-fn pump_output(conn: &Arc<PipeConn>) -> Result<Outcome> {
-    let mut stdout = std::io::stdout();
-    loop {
-        match ServerMsg::read_from(&mut &**conn) {
-            Ok(ServerMsg::Repaint(bytes)) | Ok(ServerMsg::Output(bytes)) => {
-                // The UI asked what the clipboard holds: answered here, as
-                // the terminal would, since Windows Terminal does not.
-                let asked = clipboard::without_request(&bytes);
-                stdout.write_all(asked.as_deref().unwrap_or(&bytes))?;
-                stdout.flush()?;
-                if asked.is_some() {
-                    ClientMsg::Input(clipboard::answer()).write_to(&mut &**conn)?;
-                }
-            }
-            Ok(ServerMsg::Exited(code)) => return Ok(Outcome::Exited(code)),
-            // The prefix and d, or `wmux detach` from outside.
-            Ok(ServerMsg::Detached) => return Ok(Outcome::Detached),
-            // An attached client never asks for these, but ignoring them keeps
-            // the stream in sync if a future version starts pushing them.
-            Ok(ServerMsg::InfoReply { .. })
-            | Ok(ServerMsg::CaptureReply(_))
-            | Ok(ServerMsg::ClientsReply(_))
-            | Ok(ServerMsg::Done)
-            | Ok(ServerMsg::Adopted(_))
-            | Ok(ServerMsg::Tree(_))
-            | Ok(ServerMsg::Opened { .. })
-            | Ok(ServerMsg::Snapshot(_)) => {}
-            // The session refused the attach, e.g. a legacy console session.
-            Ok(ServerMsg::Error(msg)) => anyhow::bail!("{msg}"),
-            // The connection dropped: the session died underneath us, which
-            // is reported as a detach so the user is not shown a spurious
-            // error.
-            Err(_) => return Ok(Outcome::Detached),
-        }
+    let conn = PipeConn::connect(&path)
+        .with_context(|| format!("no session named {name:?} is running"))?;
+    let session = Attached {
+        conn,
+        shown: Mutex::new(Vec::new()),
+        attached: Mutex::new(false),
+        ended: Mutex::new(None),
+    };
+    client_ui::relay(&session, client_ui::options::ATTACHED)?;
+    let ended = session.ended.lock().unwrap().take();
+    match ended {
+        Some(Ok(outcome)) => Ok(outcome),
+        Some(Err(refused)) => anyhow::bail!("{refused}"),
+        // The relay ends only once the session has: never without a reason.
+        None => Ok(Outcome::Detached),
     }
 }
 
-/// Forwards what the terminal sends to the server's UI, as it was sent.
-fn spawn_input_pump(conn: Arc<PipeConn>, finished: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1024];
-        loop {
-            if finished.load(Ordering::SeqCst) {
-                return;
-            }
-            // Reads the console handle directly rather than going through
-            // std::io::stdin(); see console::read_console_input for why.
-            let n = match console::read_console_input(&mut buf) {
-                Ok(0) => {
-                    crate::server::log("input: console returned EOF");
-                    return;
-                }
-                Ok(n) => n,
-                Err(e) => {
-                    crate::server::log(&format!("input: read failed: {e}"));
-                    return;
-                }
-            };
-            if ClientMsg::Input(buf[..n].to_vec())
-                .write_to(&mut &*conn)
-                .is_err()
-            {
-                return;
-            }
-        }
-    });
+/// A session attached to through its pipe, as the terminal relay's other side.
+struct Attached {
+    conn: PipeConn,
+    /// What the session sent that the terminal has not taken yet.
+    shown: Mutex<Vec<u8>>,
+    /// Whether the attach was announced: the terminal's first size does it.
+    attached: Mutex<bool>,
+    /// How the attach ended, or why the session refused it.
+    ended: Mutex<Option<std::result::Result<Outcome, String>>>,
 }
 
-/// Polls the console size and tells the server when the window changes.
-///
-/// Windows has no SIGWINCH; polling is the standard approach and 200 ms is
-/// well inside the threshold where a resize feels instant.
-fn spawn_resize_watcher(
-    conn: Arc<PipeConn>,
-    finished: Arc<AtomicBool>,
-    initial: crate::console::Size,
-) {
-    std::thread::spawn(move || {
-        let mut last = initial;
-        loop {
-            std::thread::sleep(RESIZE_POLL);
-            if finished.load(Ordering::SeqCst) {
-                return;
-            }
-            let now = console_size();
-            if now != last {
-                last = now;
-                let resize = ClientMsg::Resize {
-                    cols: now.cols,
-                    rows: now.rows,
-                };
-                if resize.write_to(&mut &*conn).is_err() {
-                    return;
-                }
+impl Attached {
+    fn end(&self, how: std::result::Result<Outcome, String>) -> usize {
+        *self.ended.lock().unwrap() = Some(how);
+        0
+    }
+}
+
+impl client_ui::Peer for Attached {
+    fn read(&self, into: &mut [u8]) -> usize {
+        let mut shown = self.shown.lock().unwrap();
+        while shown.is_empty() {
+            match ServerMsg::read_from(&mut &self.conn) {
+                Ok(ServerMsg::Repaint(bytes)) | Ok(ServerMsg::Output(bytes)) => *shown = bytes,
+                Ok(ServerMsg::Exited(code)) => return self.end(Ok(Outcome::Exited(code))),
+                // The prefix and d, or `wmux detach` from outside.
+                Ok(ServerMsg::Detached) => return self.end(Ok(Outcome::Detached)),
+                // The session refused the attach, e.g. a legacy console session.
+                Ok(ServerMsg::Error(msg)) => return self.end(Err(msg)),
+                // An attached client never asks for these, but ignoring them
+                // keeps the stream in sync if a future version pushes them.
+                Ok(_) => {}
+                // The connection dropped: the session died underneath us,
+                // which is reported as a detach so the user is not shown a
+                // spurious error.
+                Err(_) => return self.end(Ok(Outcome::Detached)),
             }
         }
-    });
+        let n = shown.len().min(into.len());
+        into[..n].copy_from_slice(&shown[..n]);
+        shown.drain(..n);
+        n
+    }
+
+    fn typed(&self, bytes: &[u8]) {
+        // Held while writing, so nothing typed goes ahead of the attach.
+        let attached = self.attached.lock().unwrap();
+        if *attached {
+            let _ = ClientMsg::Input(bytes.to_vec()).write_to(&mut &self.conn);
+        }
+    }
+
+    fn resized(&self, cols: u16, rows: u16) {
+        let size = console::Size { cols, rows }.sanitized();
+        let mut attached = self.attached.lock().unwrap();
+        let said = if *attached {
+            ClientMsg::Resize {
+                cols: size.cols,
+                rows: size.rows,
+            }
+        } else {
+            ClientMsg::Attach {
+                cols: size.cols,
+                rows: size.rows,
+            }
+        };
+        if said.write_to(&mut &self.conn).is_ok() {
+            *attached = true;
+        }
+    }
 }
 
 /// Asks the running server to start a session, and returns once it has.

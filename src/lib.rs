@@ -22,7 +22,7 @@
 //! each new client from it, and answers `capture` from it.
 
 pub mod client;
-pub mod clipboard;
+pub mod client_ui;
 pub mod console;
 pub mod default_host;
 pub mod format;
