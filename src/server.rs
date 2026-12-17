@@ -1701,6 +1701,22 @@ impl Session {
         self.clients.lock().unwrap().len() as u32
     }
 
+    /// A status line's format expanded for the session's current window and
+    /// that window's active pane, as tmux expands status-left and status-right.
+    fn status_text(&self, format: &str) -> String {
+        let tree = self.tree();
+        let Some(window) = tree.windows.iter().position(|window| window.current) else {
+            return String::new();
+        };
+        let pane = tree.windows[window]
+            .panes
+            .iter()
+            .position(|pane| pane.active)
+            .unwrap_or(0);
+        let place = crate::target::Place::at(self.name.clone(), tree, window, pane);
+        crate::format::expand(format, &crate::tmux::variables(&place))
+    }
+
     fn tree(&self) -> Tree {
         let windows = self.windows.lock().unwrap();
         Tree {
@@ -1839,6 +1855,13 @@ impl server_ui::Server for UiPeers {
         // Off the UI thread: a new window or pane starts a program.
         let command = command.to_string();
         std::thread::spawn(move || sess.key_command(&command));
+    }
+
+    fn expand(&self, client: u32, format: &str) -> String {
+        match UiPeers::session_of(client) {
+            Some(sess) => sess.status_text(format),
+            None => format.to_string(),
+        }
     }
 
     fn copied(&self, _pane: u32, text: &str) {

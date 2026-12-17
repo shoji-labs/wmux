@@ -2103,6 +2103,61 @@ fn a_tmux_conf_moves_the_prefix_and_binds_keys_the_menu_shows() {
 }
 
 #[test]
+fn status_options_move_the_status_line_to_the_top_and_turn_it_off() {
+    let place = |options: &str, tag: &str, check: &dyn Fn(&str) -> bool, what: &str| {
+        let config =
+            std::env::temp_dir().join(format!("wmux-e2e-{tag}-{}.conf", std::process::id()));
+        std::fs::write(&config, options).expect("write the configuration file");
+        let config_path = config.display().to_string();
+        let session = start_session_in(tag, &[("WMUX_CONFIG", &config_path)], &[], &IDLE_PROGRAM);
+        let conn = connect(&session.name);
+        let rx = spawn_reader(conn.clone());
+        ClientMsg::Attach {
+            cols: COLS,
+            rows: ROWS,
+        }
+        .write_to(&mut &*conn)
+        .expect("send attach");
+        let mut terminal = terminal_model();
+        let status = format!("[{}]", session.name);
+        watch_until(
+            &mut terminal,
+            &rx,
+            |screen| screen.contains('>') && check_status(screen, &status, check),
+            what,
+        );
+        let _ = std::fs::remove_file(&config);
+    };
+    fn check_status(screen: &str, status: &str, check: &dyn Fn(&str) -> bool) -> bool {
+        check(&screen.replace(status, "STATUS"))
+    }
+
+    place(
+        "set -g status-position top\n",
+        "stop",
+        &|screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.starts_with("STATUS"))
+        },
+        "the status line on the top row",
+    );
+    place(
+        "set -g status-left '<#{session_id}:#{window_index}>'\nset -g status-right 'R=#{pane_index} %%'\n",
+        "sfmt",
+        &|screen| screen.contains("<$") && screen.contains(":0>") && screen.contains("R=0 %"),
+        "status-left and status-right expanded",
+    );
+    place(
+        "set -g status off\n",
+        "soff",
+        &|screen| !screen.contains("STATUS"),
+        "no status line",
+    );
+}
+
+#[test]
 fn prefix_x_asks_before_it_kills_the_pane() {
     const PREFIX: u8 = 0x02;
     const SPLIT: u8 = b'%';

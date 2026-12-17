@@ -37,6 +37,13 @@ internal unsafe struct UiCallbacks
 
     /// <summary>A pane copied text, tmux's new paste buffer, UTF-8: (pane, bytes, length).</summary>
     public delegate* unmanaged<uint, byte*, int, void> Copied;
+
+    /// <summary>
+    /// A format expanded for a client's session, UTF-8: (client, format,
+    /// length, buffer, capacity) gives the expanded length, written into the
+    /// buffer when it fits.
+    /// </summary>
+    public delegate* unmanaged<uint, byte*, int, byte*, int, int> Expand;
 }
 #pragma warning restore CS0649
 
@@ -125,6 +132,9 @@ internal static class ServerUi
     /// <summary>tmux's <c>#{=21:pane_title}</c>: the title is cut at 21 cells, with no ellipsis.</summary>
     private const int StatusTitleCells = 21;
 
+    /// <summary>tmux's status-left-length and status-right-length.</summary>
+    private const int StatusLeftLength = 10, StatusRightLength = 40;
+
     /// <summary>tmux scrolls five rows a notch of the wheel (<c>send -X -N 5 scroll-up</c>).</summary>
     private const int WheelRows = 5;
 
@@ -211,6 +221,10 @@ internal static class ServerUi
         {
             _keys = keys;
             (_prefix, _prefixName) = keys.PrefixKey is { } prefix ? (prefix.Key, prefix.Name) : _startPrefix;
+            foreach (var client in Clients.Values)
+            {
+                client.ApplyStatusOptions();
+            }
         });
     }
 
@@ -243,6 +257,76 @@ internal static class ServerUi
         program.Copied += (_, text) => Copied(pane, text);
         Programs[pane] = program;
     });
+
+    // A format expanded by the server for a client's session (tmux's
+    // status-left and status-right), on the UI thread.
+    private static unsafe string Expand(uint client, string format)
+    {
+        const int FirstRoom = 256;
+        var bytes = Encoding.UTF8.GetBytes(format);
+        var room = new byte[FirstRoom];
+        while (true)
+        {
+            int length;
+            fixed (byte* text = bytes)
+            fixed (byte* answer = room)
+            {
+                length = _server.Expand(client, text, bytes.Length, answer, room.Length);
+            }
+
+            if (length <= room.Length)
+            {
+                return Encoding.UTF8.GetString(room, 0, Math.Max(0, length));
+            }
+
+            room = new byte[length];
+        }
+    }
+
+    // tmux's strftime pass over a status line's text, before its formats:
+    // %H:%M, %d-%b-%y and the rest; %% is a %.
+    private static string Strftime(string text, DateTime now)
+    {
+        var culture = CultureInfo.InvariantCulture;
+        var result = new StringBuilder();
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] != '%' || i + 1 == text.Length)
+            {
+                result.Append(text[i]);
+                continue;
+            }
+
+            var code = text[++i];
+            result.Append(code switch
+            {
+                'H' => now.ToString("HH", culture),
+                'M' => now.ToString("mm", culture),
+                'S' => now.ToString("ss", culture),
+                'I' => now.ToString("hh", culture),
+                'p' => now.ToString("tt", culture),
+                'd' => now.ToString("dd", culture),
+                'e' => now.Day.ToString(culture).PadLeft(2),
+                'm' => now.ToString("MM", culture),
+                'y' => now.ToString("yy", culture),
+                'Y' => now.ToString("yyyy", culture),
+                'b' or 'h' => now.ToString("MMM", culture),
+                'B' => now.ToString("MMMM", culture),
+                'a' => now.ToString("ddd", culture),
+                'A' => now.ToString("dddd", culture),
+                'R' => now.ToString("HH:mm", culture),
+                'T' => now.ToString("HH:mm:ss", culture),
+                'F' => now.ToString("yyyy-MM-dd", culture),
+                '%' => "%",
+                _ => "%" + code,
+            });
+        }
+
+        return result.ToString();
+    }
+
+    // tmux's #[fg=red] style markers: not drawn yet, so taken out.
+    private static readonly System.Text.RegularExpressions.Regex StyleMarkers = new(@"#\[[^\]]*\]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     // A pane copied text: the server keeps it as a new paste buffer.
     private static unsafe void Copied(uint pane, string text) => Call(_server.Copied, pane, Encoding.UTF8.GetBytes(text));
@@ -522,6 +606,12 @@ internal static class ServerUi
         // draws them. ShojiTty places both and keeps them the terminal's size.
         private readonly Grid _screen = new() { RowDefinitions = $"*,{StatusRows}", ShowBorders = false };
 
+        // Where the window and the status line are, as the status options
+        // (status, status-position) put them.
+        private int _windowRow = WindowRow;
+        private int _statusRow = StatusRow;
+        private bool _statusShown = true;
+
         // The window as the server divided it: an element for each of its cells, in their order.
         private Element[] _cells = [];
         private string _division = string.Empty;
@@ -554,6 +644,34 @@ internal static class ServerUi
             _status.Activated += OnWindowClicked;
             ShowStatus(shown);
             ShowWindow(shown);
+            ApplyStatusOptions();
+        }
+
+        // tmux's status, status-position and status-style (with status-bg and
+        // status-fg before it): whether the status line shows, at the top or
+        // the bottom, and its colours. The window takes the rest.
+        public void ApplyStatusOptions()
+        {
+            _statusShown = !string.Equals(_keys.Option("status"), "off", StringComparison.OrdinalIgnoreCase);
+            var top = string.Equals(_keys.Option("status-position"), "top", StringComparison.OrdinalIgnoreCase);
+            var rows = _statusShown ? StatusRows : 0;
+            _screen.RowDefinitions = top ? $"{rows},*" : $"*,{rows}";
+            (_windowRow, _statusRow) = top ? (StatusRow, WindowRow) : (WindowRow, StatusRow);
+
+            if (_status is { } status)
+            {
+                Grid.SetRow(status, _statusRow);
+                var style = StatusStyle;
+                style = style with { Background = TmuxStyle.ColorOf(_keys.Option("status-bg") ?? string.Empty) ?? style.Background };
+                style = style with { Foreground = TmuxStyle.ColorOf(_keys.Option("status-fg") ?? string.Empty) ?? style.Foreground };
+                status.BarStyle = TmuxStyle.Apply(style, _keys.Option("status-style"));
+            }
+
+            if (_cells.Length > 0)
+            {
+                Grid.SetRow(_cells[0], _windowRow);
+            }
+
             ClaimArea();
         }
 
@@ -568,7 +686,7 @@ internal static class ServerUi
 
             unsafe
             {
-                _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - StatusRows));
+                _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - (_statusShown ? StatusRows : 0)));
             }
 
             view.Screen.UpdateLayout();
@@ -638,9 +756,35 @@ internal static class ServerUi
                 return;
             }
 
+            if (StatusText("status-left", "status-left-length", StatusLeftLength) is { } left)
+            {
+                status.Left = left;
+            }
+
+            if (StatusText("status-right", "status-right-length", StatusRightLength) is { } right)
+            {
+                status.Right = right;
+                return;
+            }
+
             var title = TextCells.Truncate(TitleOf(_active), StatusTitleCells, ellipsis: string.Empty);
             var clock = DateTime.Now.ToString(StatusClock, System.Globalization.CultureInfo.InvariantCulture);
             status.Right = $"\"{title}\" {clock}";
+        }
+
+        // A status-left or status-right the configuration set: its strftime
+        // codes, then its formats (the server's), at most its length's cells.
+        // Null when it set none, and wmux's own is shown.
+        private string? StatusText(string option, string lengthOption, int defaultLength)
+        {
+            if (_keys.Option(option) is not { } format)
+            {
+                return null;
+            }
+
+            var text = StyleMarkers.Replace(Expand(id, Strftime(format, DateTime.Now)), string.Empty);
+            var length = int.TryParse(_keys.Option(lengthOption), NumberStyles.None, CultureInfo.InvariantCulture, out var given) ? given : defaultLength;
+            return TextCells.Truncate(text, length, ellipsis: string.Empty);
         }
 
         public void ShowWindow(SessionShown shown)
@@ -708,7 +852,7 @@ internal static class ServerUi
             if (cells.Length > 0)
             {
                 var next = 0;
-                _screen.Add(CellElement(cells, ref next), WindowRow, OnlyColumn);
+                _screen.Add(CellElement(cells, ref next), _windowRow, OnlyColumn);
             }
         }
 

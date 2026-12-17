@@ -111,6 +111,9 @@ pub trait Server: Send + Sync + 'static {
     fn command(&self, client: u32, command: &str);
     /// A pane copied `text` (copy mode, a mouse selection): tmux's new buffer.
     fn copied(&self, pane: u32, text: &str);
+    /// A format (a status line's) expanded for the client's session, its
+    /// current window and that window's active pane.
+    fn expand(&self, client: u32, format: &str) -> String;
 }
 
 /// What the library is given to reach the server (`UiCallbacks` in
@@ -125,6 +128,7 @@ struct Callbacks {
     command: extern "C" fn(u32, *const u8, i32),
     pane_titled: extern "C" fn(u32, *const u8, i32),
     copied: extern "C" fn(u32, *const u8, i32),
+    expand: extern "C" fn(u32, *const u8, i32, *mut u8, i32) -> i32,
 }
 
 /// A cell of a window's layout (`LayoutCell` in `panes/ServerUi.cs`): a
@@ -274,6 +278,7 @@ impl Ui {
             command,
             pane_titled,
             copied,
+            expand,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
@@ -474,6 +479,24 @@ extern "C" fn copied(pane: u32, start: *const u8, length: i32) {
     server().copied(pane, &String::from_utf8_lossy(bytes(start, length)));
 }
 
+/// The expanded format into the caller's buffer when it fits; its length
+/// either way, so a longer one is asked for again with room for it.
+extern "C" fn expand(
+    client: u32,
+    start: *const u8,
+    length: i32,
+    out: *mut u8,
+    capacity: i32,
+) -> i32 {
+    let expanded = server().expand(client, &String::from_utf8_lossy(bytes(start, length)));
+    let expanded = expanded.as_bytes();
+    if !out.is_null() && usize::try_from(capacity).is_ok_and(|room| expanded.len() <= room) {
+        // SAFETY: the caller's buffer holds `capacity` bytes, and the text fits.
+        unsafe { std::ptr::copy_nonoverlapping(expanded.as_ptr(), out, expanded.len()) };
+    }
+    len(expanded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +544,9 @@ mod tests {
             record(Asked::Command(client, command.to_string()));
         }
         fn copied(&self, _pane: u32, _text: &str) {}
+        fn expand(&self, _client: u32, format: &str) -> String {
+            format.to_string()
+        }
     }
 
     const SESSION_NAME: &str = "work";
