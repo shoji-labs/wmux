@@ -78,8 +78,12 @@ does, in a `ContextMenu` by the cursor (Yes, No); `confirm-before` and
 as a click does (so the keys after it are already that pane's), any other
 key puts the numbers away. Options reach the UI as `option` lines.
 
-Where it is going, in order: the status line and the options a `.tmux.conf` sets
-beyond the prefix, at which point every window is drawn; copy mode.
+`prefix [` (`copy-mode`) is ShojiTty's `RelayedProgram.CopyMode`: the keys
+are its `CopyModeCommands`, the copy goes to the terminal's clipboard
+(OSC 52).
+
+Where it is going, in order: paste buffers (`prefix ]`); the status line and the options a `.tmux.conf` sets
+beyond the prefix, at which point every window is drawn.
 
 Differences from tmux that are deliberate:
 
