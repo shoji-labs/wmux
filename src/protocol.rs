@@ -46,6 +46,7 @@ mod tag {
     pub const SELECT_PANE: u8 = 0x16;
     pub const STEP_PANE: u8 = 0x17;
     pub const KILL_PANE: u8 = 0x18;
+    pub const PANE_COMMAND: u8 = 0x19;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -137,6 +138,10 @@ pub enum ClientMsg {
     StepPane { pane: u32, step: PaneStep },
     /// Ends the pane with this id, and its program.
     KillPane(u32),
+    /// Runs a tmux command for the pane with this id, as a key binding
+    /// runs it for the active pane (`swap-pane -D`, `rotate-window`,
+    /// `resize-pane -Z`); answered with `Done` or `Error`.
+    PaneCommand { pane: u32, command: String },
 }
 
 /// What a session needs to divide a pane in two.
@@ -822,6 +827,11 @@ impl ClientMsg {
                 write_frame(w, tag::STEP_PANE, &payload)
             }
             ClientMsg::KillPane(id) => write_frame(w, tag::KILL_PANE, &id.to_le_bytes()),
+            ClientMsg::PaneCommand { pane, command } => {
+                let mut payload = pane.to_le_bytes().to_vec();
+                put_text(&mut payload, command);
+                write_frame(w, tag::PANE_COMMAND, &payload)
+            }
         }
     }
 
@@ -888,6 +898,13 @@ impl ClientMsg {
                 })
             }
             tag::KILL_PANE => Fields(&payload).u32().map(ClientMsg::KillPane),
+            tag::PANE_COMMAND => {
+                let mut fields = Fields(&payload);
+                Ok(ClientMsg::PaneCommand {
+                    pane: fields.u32()?,
+                    command: fields.text()?,
+                })
+            }
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -1110,6 +1127,10 @@ mod tests {
             roundtrip_client(ClientMsg::StepPane { pane: 7, step });
         }
         roundtrip_client(ClientMsg::KillPane(7));
+        roundtrip_client(ClientMsg::PaneCommand {
+            pane: 7,
+            command: "swap-pane -D".into(),
+        });
     }
 
     /// A 0.12 server's tree ends with the last pane's command.

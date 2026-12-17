@@ -702,6 +702,8 @@ internal static class ServerUi
         private static string? CommandFor(KeyInput key) => key.Key switch
         {
             KeyCode.Left or KeyCode.Right or KeyCode.Up or KeyCode.Down => ArrowCommand(key),
+            KeyCode.Character when (key.Modifiers & KeyModifiers.Control) != 0 && key.Character is 'o' or 'O' => "rotate-window",
+            KeyCode.Character when (key.Modifiers & KeyModifiers.Alt) != 0 && key.Character is 'o' or 'O' => "rotate-window -D",
             KeyCode.Character => key.Character switch
             {
                 'c' => "new-window",
@@ -714,6 +716,8 @@ internal static class ServerUi
                 'o' => "select-pane -t :.+",
                 ';' => "last-pane",
                 'z' => "resize-pane -Z",
+                '{' => "swap-pane -U",
+                '}' => "swap-pane -D",
                 _ => null,
             },
             _ => null,

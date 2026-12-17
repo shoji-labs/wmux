@@ -215,6 +215,34 @@ impl Layout {
         }
     }
 
+    /// tmux's `swap-pane`: `a` and `b` trade places, each taking the
+    /// other's size.
+    pub fn swap(&mut self, a: u32, b: u32) {
+        let swapped = |id: u32| match id {
+            id if id == a => b,
+            id if id == b => a,
+            id => id,
+        };
+        rename(&mut self.root, &mut |id| swapped(id));
+    }
+
+    /// tmux's `rotate-window`: every pane moves one place in tmux's order,
+    /// towards the first (`up`), the first going to the last place, or
+    /// towards the last.
+    pub fn rotate(&mut self, up: bool) {
+        let order: Vec<u32> = self.panes().into_iter().map(|(id, _)| id).collect();
+        let count = order.len();
+        if count < 2 {
+            return;
+        }
+        let mut place = 0;
+        rename(&mut self.root, &mut |_| {
+            let from = (if up { place + 1 } else { place + count - 1 }) % count;
+            place += 1;
+            order[from]
+        });
+    }
+
     /// Every cell, each before the cells it is divided into: what the UI
     /// builds the window from.
     pub fn cells(&self) -> Vec<(Shape, Rect)> {
@@ -281,6 +309,18 @@ fn collect(cell: &Cell, panes: &mut Vec<(u32, Rect)>) {
     match &cell.content {
         Content::Pane(id) => panes.push((*id, cell.rect)),
         Content::Cells(_, cells) => cells.iter().for_each(|cell| collect(cell, panes)),
+    }
+}
+
+/// Gives each pane, in tmux's order, the id `renamed` says.
+fn rename(cell: &mut Cell, renamed: &mut dyn FnMut(u32) -> u32) {
+    match &mut cell.content {
+        Content::Pane(id) => *id = renamed(*id),
+        Content::Cells(_, cells) => {
+            for cell in cells {
+                rename(cell, renamed);
+            }
+        }
     }
 }
 
@@ -858,6 +898,54 @@ mod tests {
     /// first, then its two panes.
     const FIRST_CELL: usize = 1;
     const SECOND_CELL: usize = 2;
+
+    #[test]
+    fn swapped_panes_trade_places_and_sizes() {
+        const FIRST: u32 = 1;
+        const SECOND: u32 = 2;
+        const WIDTH: u16 = 80;
+        const HEIGHT: u16 = 24;
+        let mut layout = Layout::of_one_pane(FIRST, WIDTH, HEIGHT);
+        layout
+            .split(FIRST, SECOND, Split::LeftRight, false, None)
+            .expect("room for two");
+        let before = layout.panes();
+
+        layout.swap(FIRST, SECOND);
+
+        let after = layout.panes();
+        assert_eq!(after[0], (SECOND, before[0].1));
+        assert_eq!(after[1], (FIRST, before[1].1));
+    }
+
+    #[test]
+    fn rotating_moves_every_pane_one_place_and_back() {
+        const FIRST: u32 = 1;
+        const SECOND: u32 = 2;
+        const THIRD: u32 = 3;
+        const WIDTH: u16 = 120;
+        const HEIGHT: u16 = 40;
+        let mut layout = Layout::of_one_pane(FIRST, WIDTH, HEIGHT);
+        layout
+            .split(FIRST, SECOND, Split::LeftRight, false, None)
+            .expect("room for two");
+        layout
+            .split(SECOND, THIRD, Split::TopBottom, false, None)
+            .expect("room for three");
+        let ids = |layout: &Layout| {
+            layout
+                .panes()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+
+        layout.rotate(true);
+        assert_eq!(ids(&layout), [SECOND, THIRD, FIRST]);
+
+        layout.rotate(false);
+        assert_eq!(ids(&layout), [FIRST, SECOND, THIRD]);
+    }
 
     #[test]
     fn a_dragged_border_leaves_the_cell_before_it_the_size_it_was_dragged_to() {
