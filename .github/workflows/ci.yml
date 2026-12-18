@@ -14,6 +14,11 @@ env:
   # A build without wmux-panes.dll is a failure here, not a warning.
   WMUX_REQUIRE_PANES: 1
 
+# Every step is pwsh, on Windows, Linux and macOS alike.
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   check:
     name: Build and test
@@ -41,6 +46,8 @@ jobs:
       # tmux.exe is its own crate (tmux/Cargo.toml says why).
       - name: tmux.exe
         run: |
+          # Stop at the first command that fails, not only the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path tmux/Cargo.toml -- --check
           cargo clippy --manifest-path tmux/Cargo.toml --all-targets --target-dir target -- -D warnings
           cargo test --manifest-path tmux/Cargo.toml --target-dir target
