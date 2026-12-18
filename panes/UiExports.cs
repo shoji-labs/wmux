@@ -29,6 +29,30 @@ internal static unsafe class UiExports
         return Run(() => ServerUi.KeysBound(text));
     }
 
+    /// <summary>The server's paste buffers changed: each name and text ended by NUL, the newest first.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_buffers")]
+    public static int Buffers(byte* listed, int length)
+    {
+        var text = Encoding.UTF8.GetString(listed, length);
+        return Run(() => ServerUi.BuffersChanged(text));
+    }
+
+    /// <summary>tmux's display-message: text on the status line of a session's clients, for a time in milliseconds (0: display-time).</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_message")]
+    public static int Message(uint session, byte* bytes, int length, int milliseconds)
+    {
+        var text = Encoding.UTF8.GetString(bytes, length);
+        return Run(() => ServerUi.Message(session, text, milliseconds));
+    }
+
+    /// <summary>tmux's paste-buffer: text into a pane's program.</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_paste")]
+    public static int Paste(uint pane, byte* bytes, int length)
+    {
+        var text = Encoding.UTF8.GetString(bytes, length);
+        return Run(() => ServerUi.Paste(pane, text));
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_pane_new")]
     public static int PaneNew(uint pane, int columns, int rows) => Run(() => ServerUi.PaneStarted(pane, columns, rows));
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using ShojiTty.Controls;
@@ -33,6 +34,16 @@ internal unsafe struct UiCallbacks
 
     /// <summary>The title a pane's program gave itself changed (tmux's <c>pane_title</c>), UTF-8: (pane, bytes, length).</summary>
     public delegate* unmanaged<uint, byte*, int, void> PaneTitled;
+
+    /// <summary>A pane copied text, tmux's new paste buffer, UTF-8: (pane, bytes, length).</summary>
+    public delegate* unmanaged<uint, byte*, int, void> Copied;
+
+    /// <summary>
+    /// A format expanded for a client's session, UTF-8: (client, format,
+    /// length, buffer, capacity) gives the expanded length, written into the
+    /// buffer when it fits.
+    /// </summary>
+    public delegate* unmanaged<uint, byte*, int, byte*, int, int> Expand;
 }
 #pragma warning restore CS0649
 
@@ -81,6 +92,23 @@ internal static class ServerUi
     /// <summary>The keys a configuration file or a command bound and unbound.</summary>
     private static volatile KeyTables _keys = KeyTables.None;
 
+    /// <summary>How long display-panes shows the numbers unless display-panes-time says, as tmux's.</summary>
+    private static readonly TimeSpan PaneNumbersShownUnlessSet = TimeSpan.FromSeconds(1);
+
+    /// <summary>How long display-panes shows the numbers: display-panes-time, in milliseconds, when a file set it.</summary>
+    private static TimeSpan PaneNumbersShown =>
+        int.TryParse(_keys.Option("display-panes-time"), NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) && milliseconds > 0
+            ? TimeSpan.FromMilliseconds(milliseconds)
+            : PaneNumbersShownUnlessSet;
+
+    /// <summary>The keys that choose a pane by the number display-panes shows over it.</summary>
+    private static readonly RoutedCommand[] PaneNumberKeys = [.. Enumerable.Range(0, 10).Select(number => new RoutedCommand($"&{number}"))];
+
+    /// <summary>The numbers display-panes shows: the active pane's red, the others' blue, as tmux's.</summary>
+    private static readonly Style ActivePaneNumber = Style.Colors(Color.BrightWhite, Color.Red);
+
+    private static readonly Style PaneNumber = Style.Colors(Color.BrightWhite, Color.Blue);
+
     /// <summary>Rows the status line takes, at the bottom as in tmux.</summary>
     private const int StatusRows = 1;
 
@@ -103,6 +131,9 @@ internal static class ServerUi
 
     /// <summary>tmux's <c>#{=21:pane_title}</c>: the title is cut at 21 cells, with no ellipsis.</summary>
     private const int StatusTitleCells = 21;
+
+    /// <summary>tmux's status-left-length and status-right-length.</summary>
+    private const int StatusLeftLength = 10, StatusRightLength = 40;
 
     /// <summary>tmux scrolls five rows a notch of the wheel (<c>send -X -N 5 scroll-up</c>).</summary>
     private const int WheelRows = 5;
@@ -190,6 +221,10 @@ internal static class ServerUi
         {
             _keys = keys;
             (_prefix, _prefixName) = keys.PrefixKey is { } prefix ? (prefix.Key, prefix.Name) : _startPrefix;
+            foreach (var client in Clients.Values)
+            {
+                client.ApplyStatusOptions();
+            }
         });
     }
 
@@ -219,7 +254,128 @@ internal static class ServerUi
             MenuItems = () => PaneMenu(pane),
         };
         program.Changed += (_, _) => TitleChanged(pane);
+        program.Copied += (_, text) => Copied(pane, text);
         Programs[pane] = program;
+    });
+
+    // A format expanded by the server for a client's session (tmux's
+    // status-left and status-right), on the UI thread.
+    private static unsafe string Expand(uint client, string format)
+    {
+        const int FirstRoom = 256;
+        var bytes = Encoding.UTF8.GetBytes(format);
+        var room = new byte[FirstRoom];
+        while (true)
+        {
+            int length;
+            fixed (byte* text = bytes)
+            fixed (byte* answer = room)
+            {
+                length = _server.Expand(client, text, bytes.Length, answer, room.Length);
+            }
+
+            if (length <= room.Length)
+            {
+                return Encoding.UTF8.GetString(room, 0, Math.Max(0, length));
+            }
+
+            room = new byte[length];
+        }
+    }
+
+    // tmux's strftime pass over a status line's text, before its formats:
+    // %H:%M, %d-%b-%y and the rest; %% is a %.
+    private static string Strftime(string text, DateTime now)
+    {
+        var culture = CultureInfo.InvariantCulture;
+        var result = new StringBuilder();
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] != '%' || i + 1 == text.Length)
+            {
+                result.Append(text[i]);
+                continue;
+            }
+
+            var code = text[++i];
+            result.Append(code switch
+            {
+                'H' => now.ToString("HH", culture),
+                'M' => now.ToString("mm", culture),
+                'S' => now.ToString("ss", culture),
+                'I' => now.ToString("hh", culture),
+                'p' => now.ToString("tt", culture),
+                'd' => now.ToString("dd", culture),
+                'e' => now.Day.ToString(culture).PadLeft(2),
+                'm' => now.ToString("MM", culture),
+                'y' => now.ToString("yy", culture),
+                'Y' => now.ToString("yyyy", culture),
+                'b' or 'h' => now.ToString("MMM", culture),
+                'B' => now.ToString("MMMM", culture),
+                'a' => now.ToString("ddd", culture),
+                'A' => now.ToString("dddd", culture),
+                'R' => now.ToString("HH:mm", culture),
+                'T' => now.ToString("HH:mm:ss", culture),
+                'F' => now.ToString("yyyy-MM-dd", culture),
+                '%' => "%",
+                _ => "%" + code,
+            });
+        }
+
+        return result.ToString();
+    }
+
+    // tmux's #[fg=red] style markers: not drawn yet, so taken out.
+    private static readonly System.Text.RegularExpressions.Regex StyleMarkers = new(@"#\[[^\]]*\]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    // A pane copied text: the server keeps it as a new paste buffer.
+    private static unsafe void Copied(uint pane, string text) => Call(_server.Copied, pane, Encoding.UTF8.GetBytes(text));
+
+    // tmux's paste buffers, as the server holds them (its buffer commands):
+    // each name and text, the newest first.
+    private static List<(string Name, string Text)> Buffers = [];
+
+    /// <summary>
+    /// The server's paste buffers changed: each name and text ended by NUL,
+    /// the newest first. The choose-buffer menu lists them.
+    /// </summary>
+    public static void BuffersChanged(string listed) => App.Ui.Post(() =>
+    {
+        var fields = listed.Split('\0');
+        Buffers = [.. Enumerable.Range(0, fields.Length / 2).Select(i => (fields[2 * i], fields[(2 * i) + 1]))];
+    });
+
+    /// <summary>tmux's message-style: black on yellow.</summary>
+    private static readonly Style MessageStyle = Style.Colors(Color.Black, Color.Yellow);
+
+    /// <summary>tmux's display-time: how long a message stays on the status line.</summary>
+    private const int DisplayTime = 750;
+
+    /// <summary>
+    /// tmux's display-message: text on the status line of every client of
+    /// the session, for &lt;paramref name="milliseconds"/&gt;, or the display-time
+    /// option when 0.
+    /// </summary>
+    public static void Message(uint session, string text, int milliseconds) => App.Ui.Post(() =>
+    {
+        if (milliseconds <= 0)
+        {
+            milliseconds = int.TryParse(_keys.Option("display-time"), NumberStyles.None, CultureInfo.InvariantCulture, out var given) && given > 0 ? given : DisplayTime;
+        }
+
+        foreach (var client in ClientsOf(session))
+        {
+            client.ShowMessage(text, TimeSpan.FromMilliseconds(milliseconds));
+        }
+    });
+
+    /// <summary>tmux's paste-buffer: text into a pane's program, bracketed when it asked for that.</summary>
+    public static void Paste(uint pane, string text) => App.Ui.Post(() =>
+    {
+        if (Programs.TryGetValue(pane, out var program))
+        {
+            program.Paste(text);
+        }
     });
 
     /// <summary>
@@ -474,16 +630,30 @@ internal static class ServerUi
         // draws them. ShojiTty places both and keeps them the terminal's size.
         private readonly Grid _screen = new() { RowDefinitions = $"*,{StatusRows}", ShowBorders = false };
 
+        // Where the window and the status line are, as the status options
+        // (status, status-position) put them.
+        private int _windowRow = WindowRow;
+        private int _statusRow = StatusRow;
+        private bool _statusShown = true;
+
         // The window as the server divided it: an element for each of its cells, in their order.
         private Element[] _cells = [];
         private string _division = string.Empty;
         private TaskBar? _status;
+        private Timer? _messageTimer;
+        private int _message;
         private volatile bool _prefixPending;
         private uint _active;
         private SessionShown _shown = new();
 
         // What the keys after the prefix do, shown while the next key is awaited.
         private ContextMenu? _hints;
+
+        // tmux's display-panes: each pane's number over it, in the window's
+        // order, while the key that chooses one is awaited.
+        private readonly List<(Badge Badge, uint Pane)> _numbers = [];
+        private volatile bool _numbersShown;
+        private Timer? _numbersShownFor;
 
         public uint Session { get; } = session;
 
@@ -500,6 +670,35 @@ internal static class ServerUi
             _status.Activated += OnWindowClicked;
             ShowStatus(shown);
             ShowWindow(shown);
+            ApplyStatusOptions();
+        }
+
+        // tmux's status, status-position and status-style (with status-bg and
+        // status-fg before it): whether the status line shows, at the top or
+        // the bottom, and its colours. The window takes the rest.
+        public void ApplyStatusOptions()
+        {
+            _statusShown = !string.Equals(_keys.Option("status"), "off", StringComparison.OrdinalIgnoreCase);
+            var top = string.Equals(_keys.Option("status-position"), "top", StringComparison.OrdinalIgnoreCase);
+            var rows = _statusShown ? StatusRows : 0;
+            _screen.RowDefinitions = top ? $"{rows},*" : $"*,{rows}";
+            (_windowRow, _statusRow) = top ? (StatusRow, WindowRow) : (WindowRow, StatusRow);
+
+            if (_status is { } status)
+            {
+                Grid.SetRow(status, _statusRow);
+                var style = StatusStyle;
+                style = style with { Background = TmuxStyle.ColorOf(_keys.Option("status-bg") ?? string.Empty) ?? style.Background };
+                style = style with { Foreground = TmuxStyle.ColorOf(_keys.Option("status-fg") ?? string.Empty) ?? style.Foreground };
+                status.BarStyle = TmuxStyle.Apply(style, _keys.Option("status-style"));
+                status.MessageStyle = TmuxStyle.Apply(MessageStyle, _keys.Option("message-style"));
+            }
+
+            if (_cells.Length > 0)
+            {
+                Grid.SetRow(_cells[0], _windowRow);
+            }
+
             ClaimArea();
         }
 
@@ -514,7 +713,7 @@ internal static class ServerUi
 
             unsafe
             {
-                _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - StatusRows));
+                _server.WindowArea(id, view.Size.Width, Math.Max(1, view.Size.Height - (_statusShown ? StatusRows : 0)));
             }
 
             view.Screen.UpdateLayout();
@@ -576,6 +775,35 @@ internal static class ServerUi
             View?.DrawFrame();
         }
 
+        // A message on the status line until `shown` has passed; a newer one
+        // replaces it and its time.
+        public void ShowMessage(string text, TimeSpan shown)
+        {
+            if (_status is not { } status)
+            {
+                return;
+            }
+
+            status.Message = text.ReplaceLineEndings(" ");
+            var message = ++_message;
+            _messageTimer?.Dispose();
+            _messageTimer = new Timer(_ => App.Ui.Post(() => ClearMessage(message)), null, shown, Timeout.InfiniteTimeSpan);
+            View?.DrawFrame();
+        }
+
+        private void ClearMessage(int message)
+        {
+            if (message != _message || _status is not { } status)
+            {
+                return;
+            }
+
+            status.Message = null;
+            _messageTimer?.Dispose();
+            _messageTimer = null;
+            View?.DrawFrame();
+        }
+
         // tmux's default status-right: "#{=21:pane_title}" %H:%M %d-%b-%y.
         private void UpdateRight()
         {
@@ -584,9 +812,35 @@ internal static class ServerUi
                 return;
             }
 
+            if (StatusText("status-left", "status-left-length", StatusLeftLength) is { } left)
+            {
+                status.Left = left;
+            }
+
+            if (StatusText("status-right", "status-right-length", StatusRightLength) is { } right)
+            {
+                status.Right = right;
+                return;
+            }
+
             var title = TextCells.Truncate(TitleOf(_active), StatusTitleCells, ellipsis: string.Empty);
             var clock = DateTime.Now.ToString(StatusClock, System.Globalization.CultureInfo.InvariantCulture);
             status.Right = $"\"{title}\" {clock}";
+        }
+
+        // A status-left or status-right the configuration set: its strftime
+        // codes, then its formats (the server's), at most its length's cells.
+        // Null when it set none, and wmux's own is shown.
+        private string? StatusText(string option, string lengthOption, int defaultLength)
+        {
+            if (_keys.Option(option) is not { } format)
+            {
+                return null;
+            }
+
+            var text = StyleMarkers.Replace(Expand(id, Strftime(format, DateTime.Now)), string.Empty);
+            var length = int.TryParse(_keys.Option(lengthOption), NumberStyles.None, CultureInfo.InvariantCulture, out var given) ? given : defaultLength;
+            return TextCells.Truncate(text, length, ellipsis: string.Empty);
         }
 
         public void ShowWindow(SessionShown shown)
@@ -612,7 +866,12 @@ internal static class ServerUi
             UpdateRight();
             var active = _panes.GetValueOrDefault(shown.Active).Pane;
             _borders.Active = active;
-            if (active is not null)
+            // A menu open (the Ctrl-B keys, a question) keeps the focus; the pane gets it when the menu closes.
+            if (active is not null && view.Screen.Focus.Focused is ContextMenu menu)
+            {
+                menu.ReturnFocus = active;
+            }
+            else if (active is not null)
             {
                 view.Screen.Focus.Focus(active);
             }
@@ -649,7 +908,7 @@ internal static class ServerUi
             if (cells.Length > 0)
             {
                 var next = 0;
-                _screen.Add(CellElement(cells, ref next), WindowRow, OnlyColumn);
+                _screen.Add(CellElement(cells, ref next), _windowRow, OnlyColumn);
             }
         }
 
@@ -732,6 +991,14 @@ internal static class ServerUi
         {
             if (input is KeyInput key)
             {
+                // The pane numbers are up: a number chooses its pane, any other key puts them away.
+                if (_numbersShown)
+                {
+                    _numbersShown = false;
+                    Post(() => ChosePaneNumber(key));
+                    return Task.CompletedTask;
+                }
+
                 // A key bound on its own (bind -n) runs before anything sees it.
                 if (!_prefixPending && _keys.CommandFor(KeyTables.Root, key) is { } bound)
                 {
@@ -865,10 +1132,26 @@ internal static class ServerUi
                 null,
                 Tmux("&% Split side by side", "split-window -h"),
                 Tmux("&\" Split one above the other", "split-window -v"),
-                Tmux("&Other pane", "select-pane -t :.+", panes),
-                Tmux("&; Last pane", "last-pane", panes),
+                new(new RoutedCommand("{o ; q} Another pane"), Applies: panes)
+                {
+                    Set =
+                    [
+                        Tmux("&Other pane", "select-pane -t :.+", panes),
+                        Tmux("&; Last pane", "last-pane", panes),
+                        new(new RoutedCommand("&q Pane numbers", "Each pane's number over it; its key makes that pane active") { EitherCase = false }, ShowPaneNumbers, panes),
+                    ],
+                },
                 new(new RoutedCommand("{Arrows} Pane that way"), Applies: panes) { Set = Arrows(KeyModifiers.None, string.Empty, way => $"select-pane {way}", "Pane") },
                 Tmux(state.Zoomed ? "&Zoom off" : "&Zoom pane", "resize-pane -Z", panes),
+                new(new RoutedCommand("{[ ] =} Copy and paste"))
+                {
+                    Set =
+                    [
+                        new(new RoutedCommand("&[ Copy mode", "Move through the pane and its history from the keyboard, select and copy"), CopyMode),
+                        new(new RoutedCommand("&] Paste the last copy", "Paste the text copied last into the pane"), PasteBuffer, Buffers.Count > 0),
+                        new(new RoutedCommand("&= Choose a copy to paste", "Pick one of the texts copied before and paste it into the pane"), ChooseBuffer, Buffers.Count > 0),
+                    ],
+                },
                 new(new RoutedCommand("{{ }} Swap pane"), Applies: panes)
                 {
                     Set = [Tmux("&{ With the previous pane", "swap-pane -U", panes), Tmux("&} With the next pane", "swap-pane -D", panes)],
@@ -948,8 +1231,106 @@ internal static class ServerUi
         // The prefix on to the pane's program, as the program reads it.
         private void SendPrefix() => View?.Screen.Dispatch(_prefix);
 
+        // Shows each pane's number over it, large, the active pane's in red as
+        // tmux draws them, for a second or until a key is pressed.
+        private void ShowPaneNumbers()
+        {
+            HidePaneNumbers();
+            if (View is not { } view)
+            {
+                return;
+            }
+
+            var number = 0;
+            foreach (var cell in _shown.Cells.Where(cell => cell.Shape == LayoutCell.OnePane))
+            {
+                if (_panes.GetValueOrDefault(cell.PaneOrCount).Pane is { } pane)
+                {
+                    var badge = new Badge(number.ToString(CultureInfo.InvariantCulture)) { IsLarge = true, Style = cell.PaneOrCount == _active ? ActivePaneNumber : PaneNumber };
+                    badge.Show(view.Screen, pane.ScreenBounds);
+                    _numbers.Add((badge, cell.PaneOrCount));
+                }
+
+                number++;
+            }
+
+            _numbersShown = _numbers.Count > 0;
+            _numbersShownFor = new Timer(_ => Post(HidePaneNumbers), null, PaneNumbersShown, Timeout.InfiniteTimeSpan);
+            view.DrawFrame();
+        }
+
+        // The key pressed while the numbers were up: its pane, if it is a number of one.
+        private void ChosePaneNumber(KeyInput key)
+        {
+            var shown = _numbers.Select(number => number.Pane).ToList();
+            HidePaneNumbers();
+            var chosen = Array.FindIndex(PaneNumberKeys, command => command.Takes(key));
+            // As a click does: the pane takes the focus now, so the next key is already its,
+            // and its GotFocus tells the server.
+            if (chosen >= 0 && chosen < shown.Count && _panes.TryGetValue(shown[chosen], out var pane))
+            {
+                View?.Screen.Focus.Focus(pane.Pane);
+            }
+        }
+
+        private void HidePaneNumbers()
+        {
+            _numbersShown = false;
+            _numbersShownFor?.Dispose();
+            _numbersShownFor = null;
+            if (_numbers.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var (badge, _) in _numbers)
+            {
+                badge.Close();
+            }
+
+            _numbers.Clear();
+            // The panes under them are drawn by their programs: a repaint has them draw what was covered.
+            View?.Repaint();
+        }
+
         // A bound key's command: tmux's send-prefix and confirm-before are the
         // UI's, which knows the prefix and asks; any other is the server's.
+        // tmux's copy mode, ShojiTty's: in the active pane, until q, Esc or a copy.
+        private void CopyMode()
+        {
+            if (View is { } view && Programs.TryGetValue(_active, out var program))
+            {
+                program.CopyMode(view);
+            }
+        }
+
+        // tmux's paste-buffer, the server's: the newest buffer, into the active pane.
+        private void PasteBuffer() => RunCommand("paste-buffer");
+
+        // tmux's choose-buffer: a menu of the server's buffers by the cursor,
+        // newest first; a number or a click pastes one into the active pane.
+        private void ChooseBuffer()
+        {
+            const int Numbered = 10, Shown = 40;
+            if (View is not { } view || Buffers.Count == 0)
+            {
+                return;
+            }
+
+            var items = Buffers.Select((buffer, index) =>
+            {
+                var line = buffer.Text.ReplaceLineEndings(" ").Trim();
+                line = line.Length > Shown ? line[..(Shown - 1)] + "…" : line;
+                var key = index < Numbered ? $"&{index} " : "  ";
+                return new MenuItem(key + Plain(line), () => RunCommand($"paste-buffer -b {Quoted(buffer.Name)}"));
+            }).ToList();
+            var menu = new ContextMenu(items) { LabelsMarkKeys = true };
+            menu.Closed += (_, _) => View?.Repaint();
+            var (row, column) = CursorOnScreen();
+            menu.Show(view.Screen, row + 1, column);
+            view.DrawFrame();
+        }
+
         private void RunBound(string command)
         {
             var words = Words(command);
@@ -957,6 +1338,15 @@ internal static class ServerUi
             {
                 case ["send-prefix"]:
                     SendPrefix();
+                    return;
+                case ["display-panes", ..]:
+                    ShowPaneNumbers();
+                    return;
+                case ["copy-mode", ..]:
+                    CopyMode();
+                    return;
+                case ["choose-buffer", ..]:
+                    ChooseBuffer();
                     return;
                 case ["confirm-before", "-p", var prompt, .. var asked] when asked.Length > 0:
                     Confirm(Question(prompt), string.Join(' ', asked.Select(Quoted)));

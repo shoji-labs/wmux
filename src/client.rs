@@ -186,6 +186,28 @@ pub fn kill_server() -> Result<()> {
     }
 }
 
+/// Asks the server to carry out a tmux buffer command; its refusal is the
+/// error.
+pub fn buffer(request: crate::protocol::BufferRequest) -> Result<ServerMsg> {
+    match ask_server(ClientMsg::Buffer(request))? {
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        reply => Ok(reply),
+    }
+}
+
+/// tmux's wait-for: returns once the server has done it (for a wait, once
+/// the channel is signalled; for a lock, once it is held).
+pub fn wait_for(channel: &str, step: crate::protocol::WaitStep) -> Result<()> {
+    match ask_server(ClientMsg::WaitFor {
+        channel: channel.to_string(),
+        step,
+    })? {
+        ServerMsg::Done => Ok(()),
+        ServerMsg::Error(msg) => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply to wait-for: {other:?}"),
+    }
+}
+
 /// One request made of the server itself, and its reply.
 fn ask_server(request: ClientMsg) -> Result<ServerMsg> {
     let conn = PipeConn::connect(&session::server_pipe_path()?)

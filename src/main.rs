@@ -5,7 +5,11 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
-use wmux::{client, console, default_host, launch, protocol, run, server, session, target, tmux};
+use wmux::commands::{self, CommandError, Handled, Handler as _};
+#[cfg(windows)]
+use wmux::default_host;
+use wmux::protocol::{BufferRequest, ServerMsg};
+use wmux::{client, console, launch, protocol, run, server, session, target, tmux};
 
 /// Default screen for `wmux new -d`. A legacy console that cannot be this
 /// large (the limit depends on the monitor and console font) is clamped to
@@ -53,8 +57,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// A tmux command wmux reads from its spec (src/commands.spec):
+    /// display-message, run-shell, if-shell, wait-for, paste-buffer, ...
+    /// `wmux list-commands` lists them, and `<command> --help` describes one.
+    #[command(external_subcommand)]
+    Tmux(Vec<String>),
+
     /// Create a session and attach to it.
-    #[command(alias = "new-session")]
     New {
         /// Session name. Defaults to the next free wmux-N.
         #[arg(short = 's', long = "session")]
@@ -94,386 +103,14 @@ enum Command {
         #[arg(short = 'n')]
         window_name: Option<String>,
 
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe. One
+        /// Program to run. Defaults to $WMUX_SHELL, else the system's shell (PowerShell on Windows, $SHELL on macOS and Linux). One
         /// argument holding a whole command line, as tmux takes it, is split.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
 
-    /// Open another window in a session, the way tmux's new-window does.
-    #[command(name = "new-window", alias = "neww")]
-    NewWindow {
-        /// Name for the window. Defaults to its program's.
-        #[arg(short = 'n')]
-        name: Option<String>,
-
-        /// Do not make it the session's current window.
-        #[arg(short = 'd')]
-        detached: bool,
-
-        /// Directory the program starts in. Defaults to the current one.
-        #[arg(short = 'c', long = "start-directory")]
-        start_directory: Option<std::path::PathBuf>,
-
-        /// The session, and the index to give the window (build:3).
-        /// Defaults to the session this command runs inside and its lowest
-        /// free index.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Print where the window is.
-        #[arg(short = 'P')]
-        print: bool,
-
-        /// What -P prints, in tmux's format language.
-        #[arg(short = 'F')]
-        format: Option<String>,
-
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe.
-        #[arg(trailing_var_arg = true)]
-        command: Vec<String>,
-    },
-
-    /// Make a window its session's current one.
-    #[command(name = "select-window", alias = "selectw")]
-    SelectWindow {
-        /// Window: session:index, a name, @id, or + - ! for the next, the
-        /// previous and the last one.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Move to the session's next window.
-    #[command(name = "next-window", alias = "next")]
-    NextWindow {
-        /// Session. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Move to the session's previous window.
-    #[command(name = "previous-window", alias = "prev")]
-    PreviousWindow {
-        /// Session. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Move to the window that was current before this one.
-    #[command(name = "last-window", alias = "last")]
-    LastWindow {
-        /// Session. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// End a window and its program. A session ends with its last window.
-    #[command(name = "kill-window", alias = "killw")]
-    KillWindow {
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Name a window.
-    #[command(name = "rename-window", alias = "renamew")]
-    RenameWindow {
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        name: String,
-    },
-
-    /// Divide a pane in two and start a program in the new part, the way
-    /// tmux's split-window does.
-    #[command(name = "split-window", alias = "splitw", disable_help_flag = true)]
-    SplitWindow {
-        /// Put the new pane beside the old one.
-        #[arg(short = 'h')]
-        horizontal: bool,
-
-        /// Put the new pane below the old one. The default.
-        #[arg(short = 'v')]
-        vertical: bool,
-
-        /// Put the new pane to the left of the old one, or above it.
-        #[arg(short = 'b')]
-        before: bool,
-
-        /// Do not make the new pane the active one.
-        #[arg(short = 'd')]
-        detached: bool,
-
-        /// Size of the new pane: columns or rows, or a percentage (30%) of
-        /// the pane that is divided.
-        #[arg(short = 'l')]
-        size: Option<String>,
-
-        /// Size of the new pane as a percentage. tmux's older spelling of -l.
-        #[arg(short = 'p')]
-        percentage: Option<u16>,
-
-        /// Directory the program starts in. Defaults to the current one.
-        #[arg(short = 'c', long = "start-directory")]
-        start_directory: Option<std::path::PathBuf>,
-
-        /// The pane to divide. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Print where the pane is.
-        #[arg(short = 'P')]
-        print: bool,
-
-        /// What -P prints, in tmux's format language.
-        #[arg(short = 'F')]
-        format: Option<String>,
-
-        #[arg(long, action = clap::ArgAction::Help)]
-        help: Option<bool>,
-
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe.
-        #[arg(trailing_var_arg = true)]
-        command: Vec<String>,
-    },
-
-    /// Make a pane the active one of its window.
-    #[command(name = "select-pane", alias = "selectp")]
-    SelectPane {
-        /// The pane to the left of the target.
-        #[arg(short = 'L')]
-        left: bool,
-
-        /// The pane to the right of the target.
-        #[arg(short = 'R')]
-        right: bool,
-
-        /// The pane above the target.
-        #[arg(short = 'U')]
-        up: bool,
-
-        /// The pane below the target.
-        #[arg(short = 'D')]
-        down: bool,
-
-        /// The pane that was active before.
-        #[arg(short = 'l')]
-        last: bool,
-
-        /// Pane. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Make active the pane that was active before.
-    #[command(name = "last-pane", alias = "lastp")]
-    LastPane {
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// End a pane and its program. A window ends with its last pane.
-    #[command(name = "kill-pane", alias = "killp")]
-    KillPane {
-        /// Pane. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Trade the pane's place with the pane before it (-U) or after it (-D),
-    /// in tmux's order.
-    #[command(name = "swap-pane", alias = "swapp")]
-    SwapPane {
-        /// With the pane before it.
-        #[arg(short = 'U')]
-        up: bool,
-
-        /// With the pane after it (the default).
-        #[arg(short = 'D')]
-        down: bool,
-
-        /// Pane. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Move every pane of a window one place, towards the first (-U, the
-    /// default) or the last (-D).
-    #[command(name = "rotate-window", alias = "rotatew")]
-    RotateWindow {
-        /// Towards the first place; the first pane goes to the last.
-        #[arg(short = 'U')]
-        up: bool,
-
-        /// Towards the last place; the last pane goes to the first.
-        #[arg(short = 'D')]
-        down: bool,
-
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Move a pane's border (-L, -R, -U, -D, by ADJUSTMENT cells), or zoom
-    /// the pane to the whole window and back (-Z).
-    #[command(name = "resize-pane", alias = "resizep")]
-    ResizePane {
-        /// Its left border, leftwards.
-        #[arg(short = 'L')]
-        left: bool,
-
-        /// Rightwards.
-        #[arg(short = 'R')]
-        right: bool,
-
-        /// Upwards.
-        #[arg(short = 'U')]
-        up: bool,
-
-        /// Downwards.
-        #[arg(short = 'D')]
-        down: bool,
-
-        /// Zoom: the pane has the whole window, or gives it back.
-        #[arg(short = 'Z')]
-        zoom: bool,
-
-        /// Pane. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// How many cells the border moves; tmux's default is one.
-        adjustment: Option<u16>,
-    },
-
-    /// Lay a window's panes out as one of tmux's presets: even-horizontal,
-    /// even-vertical, main-horizontal, main-vertical or tiled.
-    #[command(name = "select-layout", alias = "selectl")]
-    SelectLayout {
-        /// The preset after the one chosen last.
-        #[arg(short = 'n')]
-        next: bool,
-
-        /// The preset before the one chosen last.
-        #[arg(short = 'p')]
-        previous: bool,
-
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// The preset.
-        layout: Option<String>,
-    },
-
-    /// Read a tmux configuration file into the running server, as tmux's
-    /// source-file does: what it binds and sets replaces what was.
-    #[command(name = "source-file", alias = "source")]
-    SourceFile {
-        /// No complaint about a file that does not exist.
-        #[arg(short = 'q')]
-        quiet: bool,
-
-        /// A session of the server. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// The files, read in order.
-        #[arg(required = true)]
-        paths: Vec<String>,
-    },
-
-    /// Bind a key to a command: the key after the prefix, or with -n the key
-    /// on its own. The command is tmux's, several separated by \; (';').
-    #[command(name = "bind-key", alias = "bind")]
-    BindKey {
-        /// Bind the key on its own, without the prefix (tmux's root table).
-        #[arg(short = 'n')]
-        root: bool,
-
-        /// Accepted for tmux's sake: a key repeats without the prefix in tmux.
-        #[arg(short = 'r')]
-        repeat: bool,
-
-        /// The key table: prefix (the default) or root.
-        #[arg(short = 'T', value_name = "TABLE")]
-        table: Option<String>,
-
-        /// The key, as tmux names it: C-a, M-Left, F5, |.
-        key: String,
-
-        /// The command it runs.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
-        command: Vec<String>,
-    },
-
-    /// Unbind a key, wmux's own binding of it included.
-    #[command(name = "unbind-key", alias = "unbind")]
-    UnbindKey {
-        /// Every key of the table.
-        #[arg(short = 'a')]
-        all: bool,
-
-        /// The key on its own, without the prefix (tmux's root table).
-        #[arg(short = 'n')]
-        root: bool,
-
-        /// No complaint about a key that is not bound.
-        #[arg(short = 'q')]
-        quiet: bool,
-
-        /// The key table: prefix (the default) or root.
-        #[arg(short = 'T', value_name = "TABLE")]
-        table: Option<String>,
-
-        /// The key, as tmux names it.
-        #[arg(required_unless_present = "all")]
-        key: Option<String>,
-    },
-
-    /// Set an option of the server, as tmux's set-option does: prefix is
-    /// applied, and every other option is kept for when wmux uses it.
-    #[command(name = "set-option", alias = "set")]
-    SetOption {
-        /// Accepted for tmux's sake: wmux's options are the server's.
-        #[arg(short = 'g')]
-        global: bool,
-
-        /// Unset the option.
-        #[arg(short = 'u')]
-        unset: bool,
-
-        /// No complaint about an option wmux does not know.
-        #[arg(short = 'q')]
-        quiet: bool,
-
-        /// The option: prefix, or any of tmux's.
-        option: String,
-
-        /// Its value.
-        value: Option<String>,
-    },
-
-    /// Lay a window's panes out as the preset after the one chosen last.
-    #[command(name = "next-layout", alias = "nextl")]
-    NextLayout {
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
-    /// Lay a window's panes out as the preset before the one chosen last.
-    #[command(name = "previous-layout", alias = "prevl")]
-    PreviousLayout {
-        /// Window. Defaults to the one this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-    },
-
     /// List running sessions.
-    #[command(aliases = ["list", "list-sessions"])]
+    #[command(alias = "list")]
     Ls {
         /// What to print for each session, in tmux's format language
         /// (#{session_name}: #{session_attached} attached).
@@ -481,55 +118,8 @@ enum Command {
         format: Option<String>,
     },
 
-    /// List a session's windows, the way tmux's list-windows does.
-    #[command(name = "list-windows", alias = "lsw")]
-    ListWindows {
-        /// Session. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Every session's windows.
-        #[arg(short = 'a')]
-        all: bool,
-
-        /// What to print for each window, in tmux's format language.
-        #[arg(short = 'F')]
-        format: Option<String>,
-    },
-
-    /// List a window's panes, the way tmux's list-panes does.
-    ///
-    /// A window has one pane.
-    #[command(name = "list-panes", alias = "lsp")]
-    ListPanes {
-        /// Window. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Every session's panes.
-        #[arg(short = 'a')]
-        all: bool,
-
-        /// Every pane of the session, not only the window's.
-        #[arg(short = 's')]
-        session: bool,
-
-        /// What to print for each pane, in tmux's format language.
-        #[arg(short = 'F')]
-        format: Option<String>,
-    },
-
-    /// Succeed when the session is running. Prints nothing.
-    #[command(name = "has-session")]
-    HasSession {
-        /// Session: its name, =name for exactly that name, the start of a
-        /// name, or a pattern.
-        #[arg(short = 't', long = "target")]
-        target: String,
-    },
-
     /// Attach to an existing session.
-    #[command(aliases = ["a", "attach-session"])]
+    #[command(alias = "a")]
     Attach {
         /// Session name. Defaults to the only running session, if there is one.
         name: Option<String>,
@@ -555,66 +145,6 @@ enum Command {
         /// Text to type into the session.
         #[arg(trailing_var_arg = true, required = true)]
         keys: Vec<String>,
-    },
-
-    /// Type text and press keys in a session, the way tmux's send-keys does.
-    ///
-    /// An argument that names a key (Enter, C-c, Up, F5) is pressed; anything
-    /// else is typed. Nothing is added: end with Enter to submit a line.
-    #[command(name = "send-keys")]
-    SendKeys {
-        /// Session name. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Type every argument as text, key names included.
-        #[arg(short = 'l')]
-        literal: bool,
-
-        /// Text and key names, in order.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
-        keys: Vec<String>,
-    },
-
-    /// Print a session's screen, the way tmux's capture-pane -p does.
-    #[command(name = "capture-pane")]
-    CapturePane {
-        /// Session name. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Print to stdout. wmux always does; accepted for tmux's sake.
-        #[arg(short = 'p')]
-        _print: bool,
-
-        /// Keep colours, as escape sequences.
-        #[arg(short = 'e')]
-        escapes: bool,
-
-        /// Accepted for tmux's sake: wmux never wraps a captured line.
-        #[arg(short = 'J', hide = true)]
-        _join: bool,
-
-        /// First line to print: a negative number reaches that many rows
-        /// into the scrollback, and - is the start of it.
-        #[arg(short = 'S', allow_hyphen_values = true)]
-        start: Option<String>,
-    },
-
-    /// Print a message in tmux's format language: #{session_name},
-    /// #{pane_id}, #{?pane_dead,dead,alive} and the rest.
-    #[command(name = "display-message", alias = "display")]
-    DisplayMessage {
-        /// Session name. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Print to stdout. wmux always does; accepted for tmux's sake.
-        #[arg(short = 'p')]
-        _print: bool,
-
-        /// The message. Defaults to the session's name.
-        message: Option<String>,
     },
 
     /// Press named keys in a session: F1, Alt-F10, C-x, Down, PgUp, Enter, ...
@@ -704,7 +234,6 @@ enum Command {
     },
 
     /// Terminate a session and its child process.
-    #[command(alias = "kill-session")]
     Kill {
         /// Session name.
         #[arg(required_unless_present = "target")]
@@ -721,7 +250,6 @@ enum Command {
     /// so `wmux detach` typed at a session's own prompt does the same thing as
     /// the prefix key. Naming a session detaches it from another terminal,
     /// which is the way out when the prefix key is not usable.
-    #[command(alias = "detach-client")]
     Detach {
         /// Session name. Defaults to the session this command runs inside.
         name: Option<String>,
@@ -745,14 +273,11 @@ enum Command {
     /// that exits with a non-zero code stays in `wmux ls` until you attach to
     /// it or kill it, so its output is never lost.
     #[command(name = "default-host")]
+    #[cfg(windows)]
     DefaultHost {
         #[command(subcommand)]
         action: DefaultHostAction,
     },
-
-    /// End every session, and the server that holds them.
-    #[command(name = "kill-server")]
-    KillServer,
 
     /// Internal: run the server in this process. With --name it holds that
     /// one session and ends with it.
@@ -777,6 +302,7 @@ enum Command {
 
     /// Internal: the COM server Windows starts for a default-terminal handoff.
     #[command(hide = true)]
+    #[cfg(windows)]
     ComServer {
         /// COM appends -Embedding.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -785,6 +311,7 @@ enum Command {
 
     /// Internal: the trampoline inside a legacy session's hidden console.
     #[command(hide = true)]
+    #[cfg(windows)]
     ConsoleHost {
         /// The pipe the server asks this process to read and drive the
         /// console over.
@@ -802,6 +329,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[cfg(windows)]
 enum DefaultHostAction {
     /// Register wmux as the default terminal. Needs Windows Terminal or
     /// Windows Terminal Preview installed, for its OpenConsole.
@@ -864,338 +392,22 @@ fn run() -> Result<()> {
             start_directory,
             window_name,
             command,
-        } => {
-            let mode = if legacy {
-                server::Mode::Legacy { history }
-            } else {
-                server::Mode::Pty
-            };
-            enter_start_directory(start_directory)?;
-            let name = create_session(name, detached, cols, rows, mode, command)?;
-            if let Some(window_name) = window_name {
-                let first = client::tree(&name)?.windows.first().map(|window| window.id);
-                client::rename_window(&name, first.unwrap_or_default(), &window_name)?;
-            }
-            if detached {
-                println!("{name}");
-                return Ok(());
-            }
-            finish_attach(&name, client::attach(&name)?)
-        }
-        Command::NewWindow {
+        } => cmd_new(NewSessionArguments {
             name,
             detached,
+            cols,
+            rows,
+            mode: match legacy {
+                true => server::Mode::Legacy { history },
+                false => server::Mode::Pty,
+            },
             start_directory,
-            target,
-            print,
-            format,
-            command,
-        } => cmd_new_window(NewWindowArguments {
-            name,
-            detached,
-            start_directory,
-            target,
-            format: print.then(|| format.unwrap_or_else(|| tmux::NEW_WINDOW_FORMAT.to_string())),
+            window_name,
             command,
         }),
-        Command::SelectWindow { target } => {
-            let place = place(target, target::Kind::Window)?;
-            client::select_window(&place.session, place.window().id)
-        }
-        Command::NextWindow { target } => step_window(target, "+", "no next window"),
-        Command::PreviousWindow { target } => step_window(target, "-", "no previous window"),
-        Command::LastWindow { target } => step_window(target, "!", "no last window"),
-        Command::KillWindow { target } => {
-            let place = place(target, target::Kind::Window)?;
-            client::kill_window(&place.session, place.window().id)
-        }
-        Command::RenameWindow { target, name } => {
-            let place = place(target, target::Kind::Window)?;
-            client::rename_window(&place.session, place.window().id, &name)
-        }
-        Command::SplitWindow {
-            horizontal,
-            vertical: _,
-            before,
-            detached,
-            size,
-            percentage,
-            start_directory,
-            target,
-            print,
-            format,
-            help: _,
-            command,
-        } => cmd_split_window(SplitWindowArguments {
-            side_by_side: horizontal,
-            before,
-            detached,
-            size: pane_size(size.as_deref(), percentage)?,
-            start_directory,
-            target,
-            format: print.then(|| format.unwrap_or_else(|| tmux::NEW_WINDOW_FORMAT.to_string())),
-            command,
-        }),
-        Command::SelectPane {
-            left,
-            right,
-            up,
-            down,
-            last,
-            target,
-        } => {
-            use protocol::PaneStep;
-            let place = place(target, target::Kind::Pane)?;
-            let steps = [
-                (left, PaneStep::Left),
-                (right, PaneStep::Right),
-                (up, PaneStep::Up),
-                (down, PaneStep::Down),
-                (last, PaneStep::Last),
-            ];
-            match steps.iter().find(|(asked, _)| *asked) {
-                Some((_, step)) => client::step_pane(&place.session, place.pane().id, *step),
-                None => client::select_pane(&place.session, place.pane().id),
-            }
-        }
-        Command::LastPane { target } => {
-            let place = place(target, target::Kind::Window)?;
-            client::step_pane(&place.session, place.pane().id, protocol::PaneStep::Last)
-        }
-        Command::KillPane { target } => {
-            let place = place(target, target::Kind::Pane)?;
-            client::kill_pane(&place.session, place.pane().id)
-        }
-        Command::SwapPane {
-            up,
-            down: _,
-            target,
-        } => {
-            let place = place(target, target::Kind::Pane)?;
-            let way = if up { "-U" } else { "-D" };
-            client::pane_command(&place.session, place.pane().id, &format!("swap-pane {way}"))
-        }
-        Command::RotateWindow {
-            up: _,
-            down,
-            target,
-        } => {
-            let place = place(target, target::Kind::Window)?;
-            let way = if down { "-D" } else { "-U" };
-            client::pane_command(
-                &place.session,
-                place.pane().id,
-                &format!("rotate-window {way}"),
-            )
-        }
-        Command::SelectLayout {
-            next,
-            previous,
-            target,
-            layout,
-        } => {
-            let place = place(target, target::Kind::Window)?;
-            let command = match (next, previous, layout) {
-                (true, ..) => "next-layout".to_string(),
-                (_, true, _) => "previous-layout".to_string(),
-                (_, _, Some(layout)) => format!("select-layout {layout}"),
-                // tmux's select-layout with no preset lays out the last chosen again.
-                _ => "select-layout -n".to_string(),
-            };
-            client::pane_command(&place.session, place.pane().id, &command)
-        }
-        Command::NextLayout { target } => {
-            let place = place(target, target::Kind::Window)?;
-            client::pane_command(&place.session, place.pane().id, "next-layout")
-        }
-        Command::SourceFile {
-            quiet,
-            target,
-            paths,
-        } => {
-            let mut words = vec!["source-file".to_string()];
-            if quiet {
-                words.push("-q".into());
-            }
-            words.extend(paths);
-            server_command(target, &words)
-        }
-        Command::BindKey {
-            root,
-            repeat,
-            table,
-            key,
-            command,
-        } => {
-            let mut words = vec!["bind-key".to_string()];
-            words.extend(root.then(|| "-n".to_string()));
-            words.extend(repeat.then(|| "-r".to_string()));
-            words.extend(
-                table
-                    .into_iter()
-                    .flat_map(|table| ["-T".to_string(), table]),
-            );
-            words.push(key);
-            words.extend(program(command));
-            server_command(None, &words)
-        }
-        Command::UnbindKey {
-            all,
-            root,
-            quiet,
-            table,
-            key,
-        } => {
-            let mut words = vec!["unbind-key".to_string()];
-            words.extend(all.then(|| "-a".to_string()));
-            words.extend(root.then(|| "-n".to_string()));
-            words.extend(quiet.then(|| "-q".to_string()));
-            words.extend(
-                table
-                    .into_iter()
-                    .flat_map(|table| ["-T".to_string(), table]),
-            );
-            words.extend(key);
-            server_command(None, &words)
-        }
-        Command::SetOption {
-            global,
-            unset,
-            quiet,
-            option,
-            value,
-        } => {
-            let mut words = vec!["set-option".to_string()];
-            words.extend(global.then(|| "-g".to_string()));
-            words.extend(unset.then(|| "-u".to_string()));
-            words.extend(quiet.then(|| "-q".to_string()));
-            words.push(option);
-            words.extend(value);
-            server_command(None, &words)
-        }
-        Command::PreviousLayout { target } => {
-            let place = place(target, target::Kind::Window)?;
-            client::pane_command(&place.session, place.pane().id, "previous-layout")
-        }
-        Command::ResizePane {
-            left,
-            right,
-            up,
-            down,
-            zoom,
-            target,
-            adjustment,
-        } => {
-            let place = place(target, target::Kind::Pane)?;
-            let command = if zoom {
-                "resize-pane -Z".to_string()
-            } else {
-                let way = match (left, right, up, down) {
-                    (true, ..) => "-L",
-                    (_, true, ..) => "-R",
-                    (_, _, true, _) => "-U",
-                    (.., true) => "-D",
-                    _ => anyhow::bail!("resize-pane needs -L, -R, -U, -D or -Z"),
-                };
-                format!("resize-pane {way} {}", adjustment.unwrap_or(1))
-            };
-            client::pane_command(&place.session, place.pane().id, &command)
-        }
-        Command::HasSession { target } => place(Some(target), target::Kind::Session).map(|_| ()),
-        Command::SendKeys {
-            target,
-            literal,
-            keys,
-        } => client::send_key_events(
-            &place(target, target::Kind::Pane)?,
-            &tmux::keys_from_arguments(&keys, literal),
-        ),
-        Command::CapturePane {
-            target,
-            escapes,
-            start,
-            ..
-        } => {
-            let scrollback = match start {
-                Some(line) => tmux::scrollback_rows(&line).map_err(anyhow::Error::msg)?,
-                None => 0,
-            };
-            let format = if escapes {
-                CaptureFormat::Ansi
-            } else {
-                CaptureFormat::Text
-            };
-            let place = place(target, target::Kind::Pane)?;
-            cmd_capture((&place).into(), None, 0, format, scrollback)
-        }
-        Command::DisplayMessage {
-            target, message, ..
-        } => {
-            let place = place(target, target::Kind::Pane)?;
-            let format = message.unwrap_or_else(|| "#S".to_string());
-            print_formatted(&[place], &format);
-            Ok(())
-        }
         Command::Key { name, keys } => cmd_key(&name, &keys),
         Command::Resize { name, cols, rows } => cmd_resize(&name, cols, rows),
-        Command::Ls { format: None } => cmd_ls(),
-        Command::Ls {
-            format: Some(format),
-        } => {
-            for name in session::list_sessions()? {
-                print_formatted(
-                    &[place(Some(format!("={name}:")), target::Kind::Session)?],
-                    &format,
-                );
-            }
-            Ok(())
-        }
-        Command::ListWindows {
-            target,
-            all,
-            format,
-        } => {
-            let default = if all {
-                format!("#{{session_name}}:{}", tmux::LIST_WINDOWS_FORMAT)
-            } else {
-                tmux::LIST_WINDOWS_FORMAT.to_string()
-            };
-            let mut windows = Vec::new();
-            for session in listed_sessions(target, all)? {
-                windows.extend(windows_of(&session));
-            }
-            print_formatted(&windows, &format.unwrap_or(default));
-            Ok(())
-        }
-        Command::ListPanes {
-            target,
-            all,
-            session,
-            format,
-        } => {
-            let default = if all {
-                format!(
-                    "#{{session_name}}:#{{window_index}}.{}",
-                    tmux::LIST_PANES_FORMAT
-                )
-            } else if session {
-                format!("#{{window_index}}.{}", tmux::LIST_PANES_FORMAT)
-            } else {
-                tmux::LIST_PANES_FORMAT.to_string()
-            };
-            let windows = if all || session {
-                let mut windows = Vec::new();
-                for session in listed_sessions(target, all)? {
-                    windows.extend(windows_of(&session));
-                }
-                windows
-            } else {
-                vec![place(target, target::Kind::Window)?]
-            };
-            let panes: Vec<target::Place> = windows.iter().flat_map(panes_of).collect();
-            print_formatted(&panes, &format.unwrap_or(default));
-            Ok(())
-        }
+        Command::Ls { format } => cmd_list_sessions(format),
         Command::Attach { name, target } => {
             let named = match target {
                 Some(target) => Some(place(Some(target), target::Kind::Session)?.session),
@@ -1233,7 +445,8 @@ fn run() -> Result<()> {
         }
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
-        Command::KillServer => cmd_kill_server(),
+        Command::Tmux(words) => tmux_command_line(words),
+        #[cfg(windows)]
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
             DefaultHostAction::Disable => default_host::disable(),
@@ -1265,7 +478,9 @@ fn run() -> Result<()> {
                 server::ExitPolicy { keep_failed },
             )
         }
+        #[cfg(windows)]
         Command::ComServer { .. } => wmux::handoff::com_server_main(),
+        #[cfg(windows)]
         Command::ConsoleHost {
             control,
             cols,
@@ -1355,6 +570,683 @@ fn use_socket(named: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// `text` with its formats expanded for the target pane, when there is one
+/// to name; as it is otherwise.
+fn formatted(target: Option<String>, text: &str) -> String {
+    match place(target, target::Kind::Pane) {
+        Ok(place) => wmux::format::expand(text, &tmux::variables(&place)),
+        Err(_) => text.to_string(),
+    }
+}
+
+/// What `new` and tmux's new-session ask for.
+struct NewSessionArguments {
+    name: Option<String>,
+    detached: bool,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    mode: server::Mode,
+    start_directory: Option<std::path::PathBuf>,
+    window_name: Option<String>,
+    command: Vec<String>,
+}
+
+/// Creates a session, and attaches to it unless detached.
+fn cmd_new(arguments: NewSessionArguments) -> Result<()> {
+    enter_start_directory(arguments.start_directory)?;
+    let name = create_session(
+        arguments.name,
+        arguments.detached,
+        arguments.cols,
+        arguments.rows,
+        arguments.mode,
+        arguments.command,
+    )?;
+    if let Some(window_name) = arguments.window_name {
+        let first = client::tree(&name)?.windows.first().map(|window| window.id);
+        client::rename_window(&name, first.unwrap_or_default(), &window_name)?;
+    }
+    if arguments.detached {
+        println!("{name}");
+        return Ok(());
+    }
+    finish_attach(&name, client::attach(&name)?)
+}
+
+/// The sessions, as wmux lists them, or each in `format`.
+fn cmd_list_sessions(format: Option<String>) -> Result<()> {
+    let Some(format) = format else {
+        return cmd_ls();
+    };
+    for name in session::list_sessions()? {
+        print_formatted(
+            &[place(Some(format!("={name}:")), target::Kind::Session)?],
+            &format,
+        );
+    }
+    Ok(())
+}
+
+/// A tmux command from the command line, read by its spec: `--help`
+/// describes it, and a command wmux does not run yet says so.
+fn tmux_command_line(words: Vec<String>) -> Result<()> {
+    let spec =
+        commands::find(words.first().map_or("", String::as_str)).map_err(anyhow::Error::msg)?;
+    if words
+        .iter()
+        .skip(1)
+        .take_while(|word| *word != "--")
+        .any(|word| word == "--help")
+    {
+        print!("{}", spec.help());
+        return Ok(());
+    }
+    let command = commands::TmuxCommand::parse(&words).map_err(anyhow::Error::msg)?;
+    CommandLine
+        .handle(command)
+        .map_err(|why| anyhow::anyhow!("{why}"))
+}
+
+/// The tmux commands wmux runs from the command line. A command that acts in
+/// a session's server goes to it as its words, which the server reads as a
+/// key binding's, for the pane the command's target names.
+struct CommandLine;
+
+impl CommandLine {
+    /// `words` to the server of `place`'s session, for its pane.
+    fn forward(place: &target::Place, words: &[String]) -> Handled {
+        client::pane_command(&place.session, place.pane().id, &wmux::config::join(words))
+            .map_err(failed)
+    }
+}
+
+fn failed(why: anyhow::Error) -> CommandError {
+    CommandError::Failed(format!("{why:#}"))
+}
+
+/// A command's program: the words after its flags.
+fn program_of(shell_command: Option<String>, argument: Vec<String>) -> Vec<String> {
+    program(shell_command.into_iter().chain(argument).collect())
+}
+
+impl commands::Handler for CommandLine {
+    fn display_message(&self, command: commands::DisplayMessage) -> Handled {
+        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        let format = command.message.unwrap_or_else(|| "#S".to_string());
+        // With no client to show it, it prints, as before tmux's -p was needed.
+        if command.print || place.tree.clients == 0 {
+            print_formatted(&[place], &format);
+            return Ok(());
+        }
+        Self::forward(
+            &place,
+            &commands::DisplayMessage {
+                target_pane: None,
+                message: Some(format),
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn paste_buffer(&self, command: commands::PasteBuffer) -> Handled {
+        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::PasteBuffer {
+                target_pane: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn wait_for(&self, command: commands::WaitFor) -> Handled {
+        let step = match (command.signal, command.lock, command.unlock) {
+            (true, _, _) => protocol::WaitStep::Signal,
+            (_, true, _) => protocol::WaitStep::Lock,
+            (_, _, true) => protocol::WaitStep::Unlock,
+            _ => protocol::WaitStep::Wait,
+        };
+        client::wait_for(&command.name, step).map_err(failed)
+    }
+
+    fn run_shell(&self, command: commands::RunShell) -> Handled {
+        let Some(program) = command.shell_command else {
+            return Err(CommandError::Failed("run-shell needs a command".into()));
+        };
+        let line = std::iter::once(program)
+            .chain(command.argument)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = formatted(command.target_pane.clone(), &line);
+        if command.tmux_command {
+            return tmux_commands(command.target_pane, &line).map_err(failed);
+        }
+        let mut shell = launch::shell_command(&line);
+        if command.background {
+            shell
+                .spawn()
+                .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+            return Ok(());
+        }
+        let status = shell
+            .status()
+            .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+        match status.code() {
+            Some(0) => Ok(()),
+            code => Err(CommandError::Failed(format!(
+                "'{line}' returned {}",
+                code.unwrap_or(-1)
+            ))),
+        }
+    }
+
+    fn if_shell(&self, command: commands::IfShell) -> Handled {
+        let condition = formatted(command.target_pane.clone(), &command.condition);
+        let holds = match command.format {
+            true => wmux::format::is_true(&condition),
+            false => launch::shell_command(&condition)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .map_err(|why| CommandError::Failed(format!("can't run {condition:?}: {why}")))?
+                .success(),
+        };
+        let chosen = match holds {
+            true => Some(command.then),
+            false => command.otherwise,
+        };
+        match chosen {
+            Some(chosen) => tmux_commands(command.target_pane, &chosen).map_err(failed),
+            None => Ok(()),
+        }
+    }
+
+    fn new_session(&self, command: commands::NewSession) -> Handled {
+        let number = |text: Option<String>| {
+            text.map(|text| {
+                text.parse::<u16>()
+                    .map_err(|_| CommandError::Failed(format!("not a size: {text}")))
+            })
+            .transpose()
+        };
+        cmd_new(NewSessionArguments {
+            name: command.session_name,
+            detached: command.detached,
+            cols: number(command.width)?,
+            rows: number(command.height)?,
+            mode: server::Mode::Pty,
+            start_directory: command.start_directory.map(std::path::PathBuf::from),
+            window_name: command.window_name,
+            command: program_of(command.shell_command, command.argument),
+        })
+        .map_err(failed)
+    }
+
+    fn attach_session(&self, command: commands::AttachSession) -> Handled {
+        let named = match command.target_session {
+            Some(target) => Some(
+                place(Some(target), target::Kind::Session)
+                    .map_err(failed)?
+                    .session,
+            ),
+            None => None,
+        };
+        cmd_attach(named).map_err(failed)
+    }
+
+    fn kill_session(&self, command: commands::KillSession) -> Handled {
+        let place = place(command.target_session, target::Kind::Session).map_err(failed)?;
+        cmd_kill(&place.session).map_err(failed)
+    }
+
+    fn detach_client(&self, command: commands::DetachClient) -> Handled {
+        cmd_detach(command.target_session).map_err(failed)
+    }
+
+    fn kill_server(&self, _: commands::KillServer) -> Handled {
+        cmd_kill_server().map_err(failed)
+    }
+
+    fn list_sessions(&self, command: commands::ListSessions) -> Handled {
+        cmd_list_sessions(command.format).map_err(failed)
+    }
+
+    fn has_session(&self, command: commands::HasSession) -> Handled {
+        place(command.target_session, target::Kind::Session)
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    fn new_window(&self, command: commands::NewWindow) -> Handled {
+        cmd_new_window(NewWindowArguments {
+            name: command.window_name,
+            detached: command.detached,
+            start_directory: command.start_directory.map(std::path::PathBuf::from),
+            target: command.target_window,
+            format: command.print.then(|| {
+                command
+                    .format
+                    .unwrap_or_else(|| tmux::NEW_WINDOW_FORMAT.to_string())
+            }),
+            command: program_of(command.shell_command, command.argument),
+        })
+        .map_err(failed)
+    }
+
+    fn split_window(&self, command: commands::SplitWindow) -> Handled {
+        cmd_split_window(SplitWindowArguments {
+            side_by_side: command.horizontal,
+            before: command.before,
+            detached: command.detached,
+            size: wmux::layout::Size::parse(
+                command.size.as_deref(),
+                command.percentage.as_deref(),
+            )?,
+            start_directory: command.start_directory.map(std::path::PathBuf::from),
+            target: command.target_pane,
+            format: command.print.then(|| {
+                command
+                    .format
+                    .unwrap_or_else(|| tmux::NEW_WINDOW_FORMAT.to_string())
+            }),
+            command: program_of(command.shell_command, command.argument),
+        })
+        .map_err(failed)
+    }
+
+    fn select_window(&self, command: commands::SelectWindow) -> Handled {
+        let step = match (command.last, command.next, command.previous) {
+            (true, ..) => Some(("!", "no last window")),
+            (_, true, _) => Some(("+", "no next window")),
+            (.., true) => Some(("-", "no previous window")),
+            _ => None,
+        };
+        if let Some((step, none)) = step {
+            return step_window(command.target_window, step, none).map_err(failed);
+        }
+        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
+        client::select_window(&place.session, place.window().id).map_err(failed)
+    }
+
+    fn next_window(&self, command: commands::NextWindow) -> Handled {
+        step_window(command.target_session, "+", "no next window").map_err(failed)
+    }
+
+    fn previous_window(&self, command: commands::PreviousWindow) -> Handled {
+        step_window(command.target_session, "-", "no previous window").map_err(failed)
+    }
+
+    fn last_window(&self, command: commands::LastWindow) -> Handled {
+        step_window(command.target_session, "!", "no last window").map_err(failed)
+    }
+
+    fn kill_window(&self, command: commands::KillWindow) -> Handled {
+        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
+        client::kill_window(&place.session, place.window().id).map_err(failed)
+    }
+
+    fn rename_window(&self, command: commands::RenameWindow) -> Handled {
+        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
+        client::rename_window(&place.session, place.window().id, &command.new_name).map_err(failed)
+    }
+
+    fn select_pane(&self, command: commands::SelectPane) -> Handled {
+        use protocol::PaneStep;
+        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
+        let steps = [
+            (command.left, PaneStep::Left),
+            (command.right, PaneStep::Right),
+            (command.up, PaneStep::Up),
+            (command.down, PaneStep::Down),
+            (command.last, PaneStep::Last),
+        ];
+        match steps.iter().find(|(asked, _)| *asked) {
+            Some((_, step)) => client::step_pane(&place.session, place.pane().id, *step),
+            None => client::select_pane(&place.session, place.pane().id),
+        }
+        .map_err(failed)
+    }
+
+    fn last_pane(&self, command: commands::LastPane) -> Handled {
+        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
+        client::step_pane(&place.session, place.pane().id, protocol::PaneStep::Last).map_err(failed)
+    }
+
+    fn kill_pane(&self, command: commands::KillPane) -> Handled {
+        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
+        client::kill_pane(&place.session, place.pane().id).map_err(failed)
+    }
+
+    fn swap_pane(&self, command: commands::SwapPane) -> Handled {
+        let place = place(command.dst_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::SwapPane {
+                dst_pane: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn rotate_window(&self, command: commands::RotateWindow) -> Handled {
+        let place = place(command.target_window.clone(), target::Kind::Window).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::RotateWindow {
+                target_window: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn resize_pane(&self, command: commands::ResizePane) -> Handled {
+        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::ResizePane {
+                target_pane: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn select_layout(&self, command: commands::SelectLayout) -> Handled {
+        let place = place(command.target_pane.clone(), target::Kind::Window).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::SelectLayout {
+                target_pane: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn next_layout(&self, command: commands::NextLayout) -> Handled {
+        let place = place(command.target_window.clone(), target::Kind::Window).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::NextLayout {
+                target_window: None,
+            }
+            .to_words(),
+        )
+    }
+
+    fn previous_layout(&self, command: commands::PreviousLayout) -> Handled {
+        let place = place(command.target_window.clone(), target::Kind::Window).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::PreviousLayout {
+                target_window: None,
+            }
+            .to_words(),
+        )
+    }
+
+    fn source_file(&self, command: commands::SourceFile) -> Handled {
+        let place = place(command.target_pane.clone(), target::Kind::Session).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::SourceFile {
+                target_pane: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn bind_key(&self, command: commands::BindKey) -> Handled {
+        let place = place(None, target::Kind::Session).map_err(failed)?;
+        // One argument holding a whole command, as a shell passes it, is split.
+        let words = program_of(command.command, command.argument);
+        let (first, rest) = match words.split_first() {
+            Some((first, rest)) => (Some(first.clone()), rest.to_vec()),
+            None => (None, Vec::new()),
+        };
+        Self::forward(
+            &place,
+            &commands::BindKey {
+                command: first,
+                argument: rest,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn unbind_key(&self, command: commands::UnbindKey) -> Handled {
+        let place = place(None, target::Kind::Session).map_err(failed)?;
+        Self::forward(&place, &command.to_words())
+    }
+
+    fn set_option(&self, command: commands::SetOption) -> Handled {
+        let place = place(None, target::Kind::Session).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::SetOption {
+                target_pane: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn set_window_option(&self, command: commands::SetWindowOption) -> Handled {
+        let place = place(None, target::Kind::Session).map_err(failed)?;
+        Self::forward(
+            &place,
+            &commands::SetWindowOption {
+                target_window: None,
+                ..command
+            }
+            .to_words(),
+        )
+    }
+
+    fn list_windows(&self, command: commands::ListWindows) -> Handled {
+        let default = match command.all {
+            true => format!("#{{session_name}}:{}", tmux::LIST_WINDOWS_FORMAT),
+            false => tmux::LIST_WINDOWS_FORMAT.to_string(),
+        };
+        let mut windows = Vec::new();
+        for session in listed_sessions(command.target_session, command.all).map_err(failed)? {
+            windows.extend(windows_of(&session));
+        }
+        print_formatted(&windows, &command.format.unwrap_or(default));
+        Ok(())
+    }
+
+    fn list_panes(&self, command: commands::ListPanes) -> Handled {
+        let default = if command.all {
+            format!(
+                "#{{session_name}}:#{{window_index}}.{}",
+                tmux::LIST_PANES_FORMAT
+            )
+        } else if command.session {
+            format!("#{{window_index}}.{}", tmux::LIST_PANES_FORMAT)
+        } else {
+            tmux::LIST_PANES_FORMAT.to_string()
+        };
+        let windows = if command.all || command.session {
+            let mut windows = Vec::new();
+            for session in listed_sessions(command.target_window, command.all).map_err(failed)? {
+                windows.extend(windows_of(&session));
+            }
+            windows
+        } else {
+            vec![place(command.target_window, target::Kind::Window).map_err(failed)?]
+        };
+        let panes: Vec<target::Place> = windows.iter().flat_map(panes_of).collect();
+        print_formatted(&panes, &command.format.unwrap_or(default));
+        Ok(())
+    }
+
+    fn send_keys(&self, command: commands::SendKeys) -> Handled {
+        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
+        client::send_key_events(
+            &place,
+            &tmux::keys_from_arguments(&command.key, command.literal),
+        )
+        .map_err(failed)
+    }
+
+    fn capture_pane(&self, command: commands::CapturePane) -> Handled {
+        let scrollback = match command.start_line {
+            Some(line) => tmux::scrollback_rows(&line)?,
+            None => 0,
+        };
+        let format = match command.escapes {
+            true => CaptureFormat::Ansi,
+            false => CaptureFormat::Text,
+        };
+        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
+        cmd_capture((&place).into(), None, 0, format, scrollback).map_err(failed)
+    }
+
+    fn set_buffer(&self, command: commands::SetBuffer) -> Handled {
+        let text = command
+            .data
+            .ok_or_else(|| CommandError::Failed("no data specified".into()))?;
+        buffer_done(BufferRequest::Set {
+            name: command.buffer_name,
+            text,
+            append: command.append,
+        })
+        .map_err(failed)
+    }
+
+    fn show_buffer(&self, command: commands::ShowBuffer) -> Handled {
+        for (_, text) in buffers_of(BufferRequest::Show {
+            name: command.buffer_name,
+        })
+        .map_err(failed)?
+        {
+            print!("{text}");
+        }
+        Ok(())
+    }
+
+    fn list_buffers(&self, command: commands::ListBuffers) -> Handled {
+        let format = command
+            .format
+            .unwrap_or_else(|| wmux::buffers::LIST_FORMAT.to_string());
+        for (name, text) in buffers_of(BufferRequest::List).map_err(failed)? {
+            let buffer = wmux::buffers::Buffer::named(name, text);
+            println!("{}", wmux::format::expand(&format, &buffer.variables()));
+        }
+        Ok(())
+    }
+
+    fn delete_buffer(&self, command: commands::DeleteBuffer) -> Handled {
+        buffer_done(BufferRequest::Delete {
+            name: command.buffer_name,
+        })
+        .map_err(failed)
+    }
+
+    fn load_buffer(&self, command: commands::LoadBuffer) -> Handled {
+        let text = match command.path.as_str() {
+            "-" => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|why| CommandError::Failed(why.to_string()))?;
+                text
+            }
+            path => std::fs::read_to_string(path)
+                .map_err(|why| CommandError::Failed(format!("can't read {path}: {why}")))?,
+        };
+        buffer_done(BufferRequest::Set {
+            name: command.buffer_name,
+            text,
+            append: false,
+        })
+        .map_err(failed)
+    }
+
+    fn save_buffer(&self, command: commands::SaveBuffer) -> Handled {
+        let text: String = buffers_of(BufferRequest::Show {
+            name: command.buffer_name,
+        })
+        .map_err(failed)?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+        match command.path.as_str() {
+            "-" => print!("{text}"),
+            path => {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(command.append)
+                    .truncate(!command.append)
+                    .open(path)
+                    .map_err(|why| CommandError::Failed(format!("can't write {path}: {why}")))?;
+                std::io::Write::write_all(&mut file, text.as_bytes())
+                    .map_err(|why| CommandError::Failed(why.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn list_commands(&self, command: commands::ListCommands) -> Handled {
+        for spec in commands::SPECS {
+            if command
+                .command
+                .as_deref()
+                .is_none_or(|name| name == spec.name || spec.alias == Some(name))
+            {
+                println!("{}", spec.usage_with_alias());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// tmux commands (`;` between them) run in turn, each as wmux runs it from
+/// the command line; a command with no -t of its own acts on `target`'s
+/// session through `WMUX_SESSION` and `TMUX_PANE`.
+fn tmux_commands(target: Option<String>, commands: &str) -> Result<()> {
+    let here = std::env::current_exe().context("can't find wmux itself")?;
+    let words = tmux::split_command(commands);
+    let place = place(target, target::Kind::Pane).ok();
+    for command in words
+        .split(|word| word == ";")
+        .filter(|part| !part.is_empty())
+    {
+        let mut wmux = std::process::Command::new(&here);
+        wmux.args(command);
+        if let Some(place) = &place {
+            wmux.env(session::SESSION_ENV, &place.session)
+                .env("TMUX_PANE", format!("%{}", place.pane().id));
+        }
+        let status = wmux
+            .status()
+            .with_context(|| format!("can't run {command:?}"))?;
+        if !status.success() {
+            bail!("{} failed", command.join(" "));
+        }
+    }
+    Ok(())
+}
+
+/// A buffer command whose reply says only that it was carried out.
+fn buffer_done(request: BufferRequest) -> Result<()> {
+    client::buffer(request).map(|_| ())
+}
+
+/// The buffers a buffer command answered with: each name and text.
+fn buffers_of(request: BufferRequest) -> Result<Vec<(String, String)>> {
+    match client::buffer(request)? {
+        ServerMsg::Buffers(buffers) => Ok(buffers),
+        other => bail!("unexpected reply to a buffer command: {other:?}"),
+    }
+}
+
 fn cmd_kill_server() -> Result<()> {
     if session::server_running()? {
         client::kill_server()?;
@@ -1374,13 +1266,6 @@ fn enter_start_directory(directory: Option<std::path::PathBuf>) -> Result<()> {
     };
     std::env::set_current_dir(&directory)
         .with_context(|| format!("cannot start in {}", directory.display()))
-}
-
-/// Runs one of the server's own commands (a configuration file's), through
-/// a session of it: the one the target names, else the one this runs inside.
-fn server_command(target: Option<String>, words: &[String]) -> Result<()> {
-    let place = place(target, target::Kind::Session)?;
-    client::pane_command(&place.session, place.pane().id, &wmux::config::join(words))
 }
 
 /// What a command acts on: what its target names, else the pane it runs
@@ -1459,23 +1344,6 @@ struct SplitWindowArguments {
     /// What to print about the new pane, if anything.
     format: Option<String>,
     command: Vec<String>,
-}
-
-/// The size `split-window` was given for the new pane, by `-l` or `-p`.
-fn pane_size(size: Option<&str>, percentage: Option<u16>) -> Result<Option<wmux::layout::Size>> {
-    use wmux::layout::Size;
-    let number = |text: &str| {
-        text.parse::<u16>()
-            .map_err(|_| anyhow::anyhow!("size is not a number: {text}"))
-    };
-    match (size, percentage) {
-        (Some(size), _) => match size.strip_suffix('%') {
-            Some(percent) => Ok(Some(Size::Percent(number(percent)?))),
-            None => Ok(Some(Size::Cells(number(size)?))),
-        },
-        (None, Some(percent)) => Ok(Some(Size::Percent(percent))),
-        (None, None) => Ok(None),
-    }
 }
 
 fn cmd_split_window(arguments: SplitWindowArguments) -> Result<()> {
@@ -1811,8 +1679,8 @@ fn wait_for_session(name: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     bail!(
-        "the session server did not start within {} seconds \
-         (set WMUX_LOG=1 and check %LOCALAPPDATA%\\wmux\\wmux.log)",
-        launch::SERVER_START_TIMEOUT.as_secs()
+        "the session server did not start within {} seconds ({})",
+        launch::SERVER_START_TIMEOUT.as_secs(),
+        launch::log_hint()
     )
 }
