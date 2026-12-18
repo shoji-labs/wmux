@@ -68,9 +68,62 @@ pub const BUILD_SOCKET: &str = DEFAULT_SOCKET;
 #[cfg(not(wmux_release))]
 pub const BUILD_SOCKET: &str = "development";
 
+/// What a command running inside another program acts on, where this
+/// process's environment must not decide: the library serves callers with a
+/// server, session and pane each. A field left None falls back to the
+/// environment.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    pub socket: Option<String>,
+    pub session: Option<String>,
+    pub pane: Option<u32>,
+}
+
+thread_local! {
+    static SCOPE: std::cell::RefCell<Scope> = std::cell::RefCell::new(Scope::default());
+}
+
+/// Runs `run` with `scope` in force on this thread, and restores the one
+/// before it afterwards, even when `run` panics.
+pub fn scoped<T>(scope: &Scope, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Scope>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                SCOPE.with(|current| *current.borrow_mut() = previous);
+            }
+        }
+    }
+    let previous = SCOPE.with(|current| current.replace(scope.clone()));
+    let _restore = Restore(Some(previous));
+    run()
+}
+
+fn in_scope<T>(field: impl FnOnce(&Scope) -> Option<T>) -> Option<T> {
+    SCOPE.with(|current| field(&current.borrow()))
+}
+
+/// The session a command with no target acts on: the scope's, else
+/// `WMUX_SESSION`.
+pub fn current_session() -> Option<String> {
+    let name =
+        in_scope(|scope| scope.session.clone()).or_else(|| std::env::var(SESSION_ENV).ok())?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The pane a command runs in: the scope's, else `TMUX_PANE`.
+pub fn current_pane() -> Option<u32> {
+    if let Some(pane) = in_scope(|scope| scope.pane) {
+        return Some(pane);
+    }
+    let pane = std::env::var("TMUX_PANE").ok()?;
+    pane.trim().strip_prefix('%')?.parse().ok()
+}
+
 /// The socket this process uses, when it is not the default.
 pub fn socket() -> Option<String> {
-    let named = std::env::var(SOCKET_ENV).ok();
+    let named = in_scope(|scope| scope.socket.clone()).or_else(|| std::env::var(SOCKET_ENV).ok());
     let socket = match named.as_deref().map(str::trim) {
         Some(named) if !named.is_empty() => named,
         _ => BUILD_SOCKET,

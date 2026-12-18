@@ -157,7 +157,8 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/client_ui.rs` | Loads the attach client's terminal relay from `wmux-panes.dll` (ShojiTty's `ConsoleRelay`: console modes, VT input, size, alternate screen, clipboard answers) and gives it the session as a `Peer`. |
 | `src/run.rs` | PowerShell command execution with structured results. |
 | `src/console.rs` | The console's size, getting a console, keeping std handles from children. No reading or writing it: that is the relay's. |
-| `src/main.rs` | CLI only. Keep logic in the library. |
+| `src/exec.rs` | `execute`: runs a tmux command for a `Context` (socket, session, pane, directory, the wmux executable, `Cancel`) and sends its results to an `Output`. Shared by the executable and the in-process library (`docs/in-process.md`); it never prints, exits, changes the directory, sets an environment variable or reads stdin. |
+| `src/main.rs` | CLI only: clap, and `Terminal`, the `Output` that prints and attaches. Keep logic in the library. |
 
 ### Adding a tmux command
 

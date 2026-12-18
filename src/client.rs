@@ -270,14 +270,11 @@ impl crate::target::Sessions for Running {
     }
 
     fn current(&self) -> Option<String> {
-        let name = std::env::var(session::SESSION_ENV).ok()?;
-        let name = name.trim();
-        (!name.is_empty()).then(|| name.to_string())
+        session::current_session()
     }
 
     fn current_pane(&self) -> Option<u32> {
-        let pane = std::env::var("TMUX_PANE").ok()?;
-        pane.trim().strip_prefix('%')?.parse().ok()
+        session::current_pane()
     }
 
     fn tree(&self, session: &str) -> Option<Tree> {

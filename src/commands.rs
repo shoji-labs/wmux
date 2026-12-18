@@ -126,6 +126,8 @@ pub enum CommandError {
     Unsupported(&'static str),
     /// It ran and failed, or its words were wrong.
     Failed(String),
+    /// Its caller cancelled it.
+    Cancelled,
 }
 
 impl std::fmt::Display for CommandError {
@@ -133,6 +135,7 @@ impl std::fmt::Display for CommandError {
         match self {
             CommandError::Unsupported(name) => write!(f, "wmux does not support {name} yet"),
             CommandError::Failed(why) => f.write_str(why),
+            CommandError::Cancelled => f.write_str("cancelled"),
         }
     }
 }
