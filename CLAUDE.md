@@ -577,11 +577,15 @@ needs a government photo ID and a matching selfie.
 ## macOS and Linux
 
 wmux builds and runs its server on macOS and Linux (started 2026-12-17,
-branch `feat/unix-support`). Sessions, `ls`, `send-keys`, `capture-pane`
-and `kill-*` work on a Mac; `attach` does not yet, because ShojiTty's
-`ConsoleRelay` (the client's terminal side) is Windows-only. Its Unix
-half belongs in ShojiTty, beside `UnixConsoleTakeover`, which already
-puts a terminal in raw mode; not in Rust.
+branch `feat/unix-support`). Sessions, `ls`, `send-keys`, `capture-pane`,
+`kill-*` and `attach` work on a Mac. `attach` needs ShojiTty's
+`ConsoleRelay` on Unix (shoji-labs/ShojiTty#82); until a release has it,
+`panes/Directory.Packages.props` names one without. ShojiTty has no
+Windows-only API: what wmux needs from the terminal is added there for
+every system, never worked around in wmux.
+
+**Never assume Windows.** A default, a path, a help text or a guard such
+as `OperatingSystem.IsWindows()` that holds only there is a bug.
 
 - **Layout.** Platform code lives in `src/windows/` and `src/unix/`,
   as `crate::platform`; never inline in shared code.

@@ -97,7 +97,7 @@ enum Command {
         #[arg(short = 'n')]
         window_name: Option<String>,
 
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe. One
+        /// Program to run. Defaults to $WMUX_SHELL, else the system's shell (PowerShell on Windows, $SHELL on macOS and Linux). One
         /// argument holding a whole command line, as tmux takes it, is split.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
@@ -132,7 +132,7 @@ enum Command {
         #[arg(short = 'F')]
         format: Option<String>,
 
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe.
+        /// Program to run. Defaults to $WMUX_SHELL, else the system's shell (PowerShell on Windows, $SHELL on macOS and Linux).
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -236,7 +236,7 @@ enum Command {
         #[arg(long, action = clap::ArgAction::Help)]
         help: Option<bool>,
 
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe.
+        /// Program to run. Defaults to $WMUX_SHELL, else the system's shell (PowerShell on Windows, $SHELL on macOS and Linux).
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
