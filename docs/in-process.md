@@ -11,22 +11,36 @@ output back. This page is the design; the pieces land one PR at a time (see
 commands.spec ──build/commands.rs──┬─> Rust: each command's struct, parse, to_words, Handler
                                    └─> C#:   each supported command's cmdlet (declarations only)
 
-wmux crate (rlib) ── exec::execute(words, &Context, &mut dyn Output)
+wmux crate (rlib) ── exec::execute(words, &Context, &mut dyn Output), attach streams
    ├── wmux.exe     links it; prints what Output receives, attaches, exits
    └── wmuxcore     (cdylib, crate ffi/) wraps it in a C ABI
          └── ShojiLabs.Wmux (NuGet, built by an MSBuild project)
                cmdlets + TmuxCmdlet base class + attributes + typed results
-               └── PwrTmux
+               the wmux:\ provider (sessions > windows > panes)
+               WmuxAttachment (a session's terminal stream, for a ShojiTty control)
+               wmux, the server and its UI library, for every runtime
+               ├── PwrTmux   installs wmux and tmux; exports the cmdlets and the drive
+               └── VTree     browses wmux:\; attaches in a ShojiTty view and detaches back to the tree
 ```
 
 - **Only the client side runs in process.** Sessions live in the wmux server
   and must outlive whoever started them. `new-session` still starts
   `wmux server` from the `wmux` executable, which the package ships beside
   the library.
-- **Attaching stays in the executable.** It needs the terminal and loads the
-  UI library (ShojiTty, NativeAOT .NET); a second .NET runtime never loads
-  inside PowerShell. In process, `attach-session`, and `new-session` without
-  `-d`, fail with an error naming the command to run instead.
+- **The package is how wmux ships everywhere.** winget covers Windows only;
+  the package carries `wmux`, the server's UI library and `wmuxcore` for
+  every runtime, and PwrTmux puts `wmux` and `tmux` on PATH. Where another
+  wmux runs the same socket (a winget install), the protocol check turns the
+  clash into an error that says so, and PwrTmux warns at import when a
+  different `wmux` comes first on PATH.
+- **Attaching in process is a stream, not the executable's terminal relay.**
+  `execute` cannot attach: in process, `attach-session`, and `new-session`
+  without `-d`, fail with an error naming the command to run. A host with a
+  UI of its own attaches through the streaming calls instead
+  ([below](#attaching-in-process)): VTree runs ShojiTty as a managed library
+  inside PowerShell already, so a session shows in a ShojiTty terminal
+  control in VTree's window, and detaching returns to the tree. The server's
+  NativeAOT UI library never loads inside PowerShell.
 - **The executable does not load the library.** It links the same Rust code;
   parity comes from both calling `exec::execute`. Rust has no stable ABI
   between a program and a Rust DLL, and a DLL loaded from beside an
@@ -55,6 +69,11 @@ pub trait Output {
 
 pub fn execute(words: &[String], context: &Context, output: &mut dyn Output) -> Handled;
 ```
+
+The socket, session and pane reach the client code through a thread-local
+scope today; passing the context to `client` explicitly replaces it before
+the library ships (a thread started underneath would otherwise fall back to
+the environment).
 
 `execute` never prints, exits, changes the current directory, sets an
 environment variable or reads stdin: inside PowerShell each of those belongs
@@ -105,6 +124,22 @@ int32_t     wmux_execute(WmuxCall*, const WmuxContext*,
                          const WmuxSink* sink, void* state);
 ```
 
+### Attaching in process
+
+```c
+WmuxAttach* wmux_attach_open(const WmuxContext*, const WmuxString* target,
+                             uint16_t cols, uint16_t rows,
+                             const WmuxAttachSink* sink, void* state); // output bytes, exit
+int32_t     wmux_attach_input(WmuxAttach*, const uint8_t*, size_t);
+int32_t     wmux_attach_resize(WmuxAttach*, uint16_t cols, uint16_t rows);
+void        wmux_attach_detach(WmuxAttach*);   // the session keeps running
+```
+
+The client's attach protocol without the terminal: the host draws the bytes
+and sends the keys. In C#, `WmuxAttachment` wraps it for a ShojiTty
+terminal control; the control lives in ShojiTty, so wmux's own client and
+VTree draw a session with the same code.
+
 Strings are UTF-8 with a length. `WmuxSink` holds the `text`, `row` (keys
 and values) and `error` callbacks. The result is 0 done, 1 failed,
 2 unsupported, 3 cancelled, 4 panicked. Every export runs under
@@ -148,20 +183,33 @@ public sealed partial class SplitTmuxWindowCommand : TmuxCmdlet
 - **Results:** `TmuxSession`, `TmuxWindow`, `TmuxPane` and `TmuxBuffer`, built
   from a row's variables, carry the ids the next cmdlet binds by property
   name (`Get-TmuxPane | Remove-TmuxPane`). The spec's `output:` line names
-  the type.
+  the type. The format variables and the types' properties come from one
+  table, so they cannot drift.
+- **The `wmux:\` drive:** a navigation provider in the same assembly.
+  Sessions hold windows, windows hold panes, each item the same object the
+  cmdlets return; `Remove-Item` kills and `Rename-Item` renames. VTree
+  browses it like any drive, with a viewer entry that attaches.
 - **Packaging:** `dotnet pack` on the SDK-style project, no nuspec. The
   project packs `wmuxcore` and the `wmux` executable of each runtime CI built
   under `runtimes/<rid>/native/` (win-x64, win-arm64, linux-x64, linux-arm64,
   osx-arm64, osx-x64). It targets net10.0, PowerShell 7.6's runtime, with
   `System.Management.Automation` as a private reference; versions live in
   `Directory.Packages.props`.
+- **Loading:** Windows locks a loaded DLL, and every PowerShell that used a
+  cmdlet holds `wmuxcore`. PwrTmux loads it from a folder named by its
+  version, so an update installs beside the copy in use instead of failing.
 
 ## Order
 
-1. `exec::execute`, `Context` and `Output`; the executable calls it.
+1. `exec::execute`, `Context` and `Output`; the executable calls it (#117).
 2. The protocol version request and check.
-3. Cancellation.
-4. `ffi/`: the C ABI, tested through the C interface on all three systems.
-5. The spec's `cmdlet:`, `output:` and `supported` entries, and the C# emitter.
-6. `dotnet/`: the package, its tests, and CI packing and publishing it.
-7. PwrTmux uses the package.
+3. Cancellation, and the context passed to `client` explicitly.
+4. `ffi/`: `wmuxcore` with `execute`, tested through the C interface on all
+   three systems.
+5. Streaming attach in `wmuxcore`.
+6. The spec's `cmdlet:`, `output:` and `supported` entries, the variables
+   table, and the C# emitter.
+7. `ShojiLabs.Wmux`: cmdlets, the `wmux:\` provider, `WmuxAttachment`, the
+   server and its UI library for every runtime; CI packs and publishes it.
+8. PwrTmux uses it, and installs `wmux` and `tmux`.
+9. VTree: the `wmux:\` viewer entry, and attaching in a ShojiTty view.
