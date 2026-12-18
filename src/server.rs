@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::buffers::{self, Buffer, Buffers};
+use crate::commands::{self, CommandError, Handled, Handler as _};
 #[cfg(windows)]
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
@@ -1330,6 +1331,20 @@ impl Session {
             }
             return Ok(());
         }
+        // The commands the spec's handler runs; the rest are matched below.
+        let spec_error = match crate::commands::TmuxCommand::parse(&words) {
+            Ok(parsed) => {
+                let binding = Binding {
+                    session: self,
+                    pane,
+                };
+                match binding.handle(parsed) {
+                    Err(CommandError::Unsupported(_)) => None,
+                    done => return done.map_err(|why| why.to_string()),
+                }
+            }
+            Err(why) => Some(why),
+        };
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let split = |side_by_side| {
             self.split_window(SplitWindow {
@@ -1389,83 +1404,6 @@ impl Session {
                     _ => Err(format!("can't find window: {target}")),
                 }
             }
-            ["display-message", rest @ ..] => {
-                let display = crate::tmux::display_words(rest)?;
-                let text = self.expand_for(pane.id, display.message.as_deref().unwrap_or("#S"));
-                match display.print {
-                    true => Ok(()),
-                    false => self.display(&text, display.milliseconds),
-                }
-            }
-            ["run-shell", rest @ ..] => {
-                let flags = crate::tmux::shell_flags(rest)?;
-                let [command] = flags.arguments.as_slice() else {
-                    return Err("run-shell takes one command".into());
-                };
-                let command = self.expand_for(pane.id, command);
-                let (sess, pane) = (self.clone(), pane.clone());
-                let tmux_command = flags.tmux_command;
-                // tmux shows what the command wrote in the pane; wmux shows its
-                // last line on the status line, as a message.
-                let run = move || {
-                    let result = match tmux_command {
-                        true => sess.pane_command(&pane, &command),
-                        false => run_shell(&command).and_then(|(succeeded, written)| {
-                            if let Some(line) = last_line(&written) {
-                                let _ = sess.display(line, 0);
-                            }
-                            match succeeded {
-                                true => Ok(()),
-                                false => Err("returned an error".into()),
-                            }
-                        }),
-                    };
-                    if let Err(why) = result {
-                        log(&format!("run-shell {command}: {why}"));
-                    }
-                };
-                match flags.background {
-                    true => drop(std::thread::spawn(run)),
-                    false => run(),
-                }
-                Ok(())
-            }
-            ["if-shell", rest @ ..] => {
-                let flags = crate::tmux::shell_flags(rest)?;
-                let (condition, then, otherwise) = match flags.arguments.as_slice() {
-                    [condition, then] => (condition, then, None),
-                    [condition, then, otherwise] => (condition, then, Some(otherwise)),
-                    _ => return Err("if-shell takes a condition and one or two commands".into()),
-                };
-                let condition = self.expand_for(pane.id, condition);
-                let holds = match flags.format {
-                    true => crate::format::is_true(&condition),
-                    false => run_shell(&condition)?.0,
-                };
-                match (holds, otherwise) {
-                    (true, _) => self.pane_command(pane, then),
-                    (false, Some(otherwise)) => self.pane_command(pane, otherwise),
-                    (false, None) => Ok(()),
-                }
-            }
-            ["wait-for", rest @ ..] => {
-                let (step, channel) = crate::tmux::wait_for_words(rest)?;
-                match wait_for(&channel, step) {
-                    ServerMsg::Error(why) => Err(why),
-                    _ => Ok(()),
-                }
-            }
-            ["paste-buffer", flags @ ..] => {
-                let (name, delete) = crate::tmux::paste_buffer_flags(flags)?;
-                match buffer_request(BufferRequest::Paste {
-                    pane: pane.id,
-                    name,
-                    delete,
-                }) {
-                    ServerMsg::Error(why) => Err(why),
-                    _ => Ok(()),
-                }
-            }
             ["swap-pane", "-U"] => self.swap_pane(pane.id, true),
             ["swap-pane", "-D"] => self.swap_pane(pane.id, false),
             ["rotate-window"] | ["rotate-window", "-U"] => self.rotate_window(pane.id, true),
@@ -1485,7 +1423,7 @@ impl Session {
                 let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
                 crate::config::run(&words).map(|()| UiPeers::keys_changed())
             }
-            _ => Err(format!("unknown command: {command}")),
+            _ => Err(spec_error.unwrap_or_else(|| format!("unknown command: {command}"))),
         }
     }
 
@@ -2050,6 +1988,108 @@ fn last_line(written: &str) -> Option<&str> {
         .lines()
         .map(str::trim_end)
         .rfind(|line| !line.is_empty())
+}
+
+/// A tmux command run for a pane: a key binding's, for the active one, or
+/// one from the command line for the pane it names.
+struct Binding<'a> {
+    session: &'a Arc<Session>,
+    pane: &'a Arc<Pane>,
+}
+
+impl crate::commands::Handler for Binding<'_> {
+    fn display_message(&self, command: commands::DisplayMessage) -> Handled {
+        let milliseconds = match command.delay.as_deref() {
+            Some(delay) => delay
+                .parse()
+                .map_err(|_| format!("-d {delay}: not a time"))?,
+            None => 0,
+        };
+        let text = self
+            .session
+            .expand_for(self.pane.id, command.message.as_deref().unwrap_or("#S"));
+        match command.print {
+            true => Ok(()),
+            false => Ok(self.session.display(&text, milliseconds)?),
+        }
+    }
+
+    fn run_shell(&self, command: commands::RunShell) -> Handled {
+        let Some(program) = command.shell_command else {
+            return Err("run-shell needs a command".to_string().into());
+        };
+        let line = std::iter::once(program)
+            .chain(command.argument)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = self.session.expand_for(self.pane.id, &line);
+        let (sess, pane) = (self.session.clone(), self.pane.clone());
+        let tmux_command = command.tmux_command;
+        // tmux shows what the command wrote in the pane; wmux shows its
+        // last line on the status line, as a message.
+        let run = move || {
+            let result = match tmux_command {
+                true => sess.pane_command(&pane, &line),
+                false => run_shell(&line).and_then(|(succeeded, written)| {
+                    if let Some(last) = last_line(&written) {
+                        let _ = sess.display(last, 0);
+                    }
+                    match succeeded {
+                        true => Ok(()),
+                        false => Err("returned an error".into()),
+                    }
+                }),
+            };
+            if let Err(why) = result {
+                log(&format!("run-shell {line}: {why}"));
+            }
+        };
+        match command.background {
+            true => drop(std::thread::spawn(run)),
+            false => run(),
+        }
+        Ok(())
+    }
+
+    fn if_shell(&self, command: commands::IfShell) -> Handled {
+        let condition = self.session.expand_for(self.pane.id, &command.condition);
+        let holds = match command.format {
+            true => crate::format::is_true(&condition),
+            false => run_shell(&condition)?.0,
+        };
+        let chosen = match holds {
+            true => Some(&command.then),
+            false => command.otherwise.as_ref(),
+        };
+        match chosen {
+            Some(chosen) => Ok(self.session.pane_command(self.pane, chosen)?),
+            None => Ok(()),
+        }
+    }
+
+    fn wait_for(&self, command: commands::WaitFor) -> Handled {
+        let step = match (command.signal, command.lock, command.unlock) {
+            (true, _, _) => WaitStep::Signal,
+            (_, true, _) => WaitStep::Lock,
+            (_, _, true) => WaitStep::Unlock,
+            _ => WaitStep::Wait,
+        };
+        match wait_for(&command.name, step) {
+            ServerMsg::Error(why) => Err(why.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn paste_buffer(&self, command: commands::PasteBuffer) -> Handled {
+        match buffer_request(BufferRequest::Paste {
+            pane: self.pane.id,
+            name: command.buffer_name,
+            delete: command.delete,
+        }) {
+            ServerMsg::Error(why) => Err(why.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Text into a pane's program as a paste: by the UI, which brackets it when

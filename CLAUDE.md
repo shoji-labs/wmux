@@ -150,12 +150,33 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
 | `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
 | `src/target.rs` | tmux's targets (`session:window.pane`, `=name`, patterns, ids), resolved against the running sessions. |
+| `src/commands.spec` | Every tmux command (92, seeded from tmux's `cmd_entry` tables): name, alias, description, flags, arguments, in tmux's usage syntax. The single source for a command's words. |
+| `src/commands.rs` | What `build/commands.rs` generates from the spec (a struct per command, `TmuxCommand`, the `Handler` trait with a method per command that refuses it as unsupported) and the tmux argument parser they share. |
 | `src/tmux.rs` | The rest of tmux's vocabulary: command strings, `send-keys` arguments, the format variables of a session. |
 | `src/client.rs` | The client's requests; `attach` carries bytes between the session's pipe and the terminal relay. |
 | `src/client_ui.rs` | Loads the attach client's terminal relay from `wmux-panes.dll` (ShojiTty's `ConsoleRelay`: console modes, VT input, size, alternate screen, clipboard answers) and gives it the session as a `Peer`. |
 | `src/run.rs` | PowerShell command execution with structured results. |
 | `src/console.rs` | The console's size, getting a console, keeping std handles from children. No reading or writing it: that is the relay's. |
 | `src/main.rs` | CLI only. Keep logic in the library. |
+
+### Adding a tmux command
+
+A command's flags and arguments are written once, in `src/commands.spec`;
+nothing else parses its words. To support one:
+
+1. Check its entry in the spec. Name a flag for wmux's code (`-p print`) or
+   an argument (`shell-command=condition`), and add ` -- ` docs: `--help`
+   prints them.
+2. Override its method in the `Handler` impls: `Binding` in
+   `src/server.rs` (key bindings, and a command the command line hands to
+   the server) and `CommandLine` in `src/main.rs`. A command that acts in
+   a session usually needs only `Binding`: the command line forwards its
+   words (`CommandLine::to_server`).
+3. Do not add a clap variant for it: `Command::Tmux` takes every command
+   clap does not know.
+
+The commands still in clap or in `pane_command`'s word matching move to the
+spec's handlers one at a time.
 
 The crate is deliberately split into a lib and a thin bin so integration tests
 can drive the protocol without a console.

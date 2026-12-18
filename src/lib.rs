@@ -36,6 +36,7 @@ pub use platform::{legacy, pipe};
 pub mod buffers;
 pub mod client;
 pub mod client_ui;
+pub mod commands;
 pub mod config;
 pub mod console;
 pub mod format;
