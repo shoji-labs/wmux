@@ -644,7 +644,11 @@ pub fn com_server_main() -> Result<()> {
 /// in this process when the server cannot be reached. A program Windows has
 /// already started must not be lost to that.
 fn host(handoff: Handoff) -> Result<()> {
-    match crate::launch::ensure_server().and_then(|()| handoff.lend_to_server()) {
+    match std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|program| crate::launch::ensure_server(&program))
+        .and_then(|()| handoff.lend_to_server())
+    {
         Ok(name) => {
             server::log(&format!("the server hosts {:?} as {name}", handoff.image));
             // The server holds its own copies of the handles now.

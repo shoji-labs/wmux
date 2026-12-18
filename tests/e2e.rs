@@ -1155,6 +1155,74 @@ fn every_test_server_has_a_name_of_its_own() {
 }
 
 const IDLE_PROGRAM: [&str; 1] = [IDLE];
+
+/// What a command gives back to a program that runs it in process.
+#[derive(Debug, Default)]
+struct Collected {
+    text: String,
+    rows: Vec<wmux::format::Variables>,
+}
+
+impl wmux::exec::Output for Collected {
+    fn text(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn row(&mut self, _format: &str, variables: &wmux::format::Variables) {
+        self.rows.push(variables.clone());
+    }
+}
+
+#[test]
+fn a_command_run_in_process_leaves_the_process_alone() {
+    // Inside PowerShell, the current directory and the environment are the
+    // whole process's: the library takes what it needs from its context.
+    const SESSION_NAME: &str = "session_name";
+    const NEEDS_A_TERMINAL: &str = "needs a terminal";
+    let server = TestServer::named("in-process");
+    let name = format!("in-process-{}", std::process::id());
+    let before = std::env::current_dir().expect("a current directory");
+    let context = wmux::exec::Context {
+        socket: Some(server.socket.clone()),
+        session: None,
+        pane: None,
+        directory: std::env::temp_dir(),
+        program: wmux_exe(),
+        cancel: wmux::exec::Cancel::default(),
+    };
+    let run = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+        let mut collected = Collected::default();
+        wmux::exec::execute(&words, &context, &mut collected).map(|()| collected)
+    };
+
+    let created = run(&["new-session", "-d", "-s", &name, IDLE]).expect("new-session");
+    assert_eq!(created.rows.len(), 1, "one row for the new session");
+    assert_eq!(created.rows[0][SESSION_NAME], name);
+    assert!(
+        server.has_session(&name),
+        "the session runs in the test's server"
+    );
+
+    let panes = run(&["list-panes", "-t", &name]).expect("list-panes");
+    assert_eq!(panes.rows.len(), 1, "one pane");
+    assert_eq!(panes.rows[0][SESSION_NAME], name);
+
+    let attach = run(&["attach-session", "-t", &name]).expect_err("no terminal to attach");
+    assert!(attach.to_string().contains(NEEDS_A_TERMINAL), "{attach}");
+
+    run(&["kill-session", "-t", &name]).expect("kill-session");
+    server.wait_until_gone(&name);
+    assert_eq!(
+        std::env::current_dir().expect("a current directory"),
+        before
+    );
+    assert_ne!(
+        std::env::var(session::SOCKET_ENV).ok(),
+        Some(server.socket.clone()),
+        "the server is named in the context, not the environment"
+    );
+}
 /// The name tmux gives IDLE's window, its program's.
 #[cfg(windows)]
 const IDLE_WINDOW: &str = "cmd";

@@ -21,14 +21,22 @@ pub fn log_hint() -> String {
 /// The server's log, in [`process::log_directory`].
 pub const LOG_FILE: &str = "wmux.log";
 
-/// Starts the server unless it is running, and waits for it to listen.
-pub fn ensure_server() -> Result<()> {
+/// Starts the server from `program` (the wmux executable) unless it is
+/// running, and waits for it to listen.
+pub fn ensure_server(program: &std::path::Path) -> Result<()> {
     if session::server_running()? {
         return Ok(());
     }
     // Two commands can both find no server; the second one's server finds
     // the pipe taken and exits, and both commands use the first.
-    spawn_detached(&["server".to_string()])?;
+    // The server serves the socket this command uses, which a command run
+    // in process has in its scope rather than in the environment.
+    let mut arguments: Vec<String> = match session::socket() {
+        Some(socket) => vec!["-L".to_string(), socket],
+        None => Vec::new(),
+    };
+    arguments.push("server".to_string());
+    spawn(program, &arguments)?;
     let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if session::server_running()? {
@@ -60,16 +68,21 @@ pub fn is_wmux(path: &std::path::Path) -> bool {
 /// outlives the terminal that started it.
 pub fn spawn_detached(arguments: &[String]) -> Result<()> {
     let exe = std::env::current_exe().context("could not locate the wmux executable")?;
+    spawn(&exe, arguments)
+}
+
+/// Launches `program`, which must be wmux, as `spawn_detached` does.
+fn spawn(exe: &std::path::Path, arguments: &[String]) -> Result<()> {
     // The program started is the one running. A test binary that came here
     // would start itself with these arguments, and that copy another.
-    if !is_wmux(&exe) {
+    if !is_wmux(exe) {
         bail!(
             "{} is not wmux, so it cannot be started as wmux's server",
             exe.display()
         );
     }
     console::keep_std_handles_from_children();
-    process::spawn_detached(&exe, arguments)
+    process::spawn_detached(exe, arguments)
 }
 
 /// Picks the shell to run when the user does not name one: `WMUX_SHELL`,

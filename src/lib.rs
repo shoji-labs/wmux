@@ -39,6 +39,7 @@ pub mod client_ui;
 pub mod commands;
 pub mod config;
 pub mod console;
+pub mod exec;
 pub mod format;
 pub mod keys;
 pub mod launch;
