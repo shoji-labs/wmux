@@ -1993,12 +1993,7 @@ fn wait_for(name: &str, step: WaitStep) -> ServerMsg {
 fn run_shell(command: &str) -> std::result::Result<bool, String> {
     use std::process::Stdio;
     let mut process = crate::launch::shell_command(command);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::platform::process::without_window(&mut process);
     process
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2738,7 +2733,8 @@ fn done_if_pane(found: bool, pane: u32) -> ServerMsg {
     }
 }
 
-/// Appends a line to `%LOCALAPPDATA%\wmux\wmux.log` when `WMUX_LOG` is set.
+/// Appends a line to `wmux.log` in the system's log directory
+/// (`platform::process::log_directory`) when `WMUX_LOG` is set.
 ///
 /// A detached server has no console, so this is the only way to see what it
 /// is doing. Off by default to avoid writing to disk during normal use.
@@ -2746,10 +2742,9 @@ pub fn log(message: &str) {
     if std::env::var_os("WMUX_LOG").is_none() {
         return;
     }
-    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(dir) = crate::platform::process::log_directory() else {
         return;
     };
-    let dir = std::path::Path::new(&dir).join("wmux");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -2757,7 +2752,7 @@ pub fn log(message: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("wmux.log"))
+        .open(dir.join(crate::launch::LOG_FILE))
     {
         let _ = writeln!(f, "[{}] {}", std::process::id(), message);
     }

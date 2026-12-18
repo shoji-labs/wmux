@@ -3,7 +3,7 @@
 //! # Access control
 //!
 //! Every socket is in a directory of the user's own (`wmux-<uid>`, see
-//! `session::pipe_dir`) that only they can enter, and is itself readable and
+//! `platform::user::pipe_dir`) that only they can enter, and is itself readable and
 //! writable by them alone, as tmux's are. A directory of that name owned by
 //! anyone else is refused rather than used.
 //!

@@ -10,27 +10,8 @@ use anyhow::{bail, Context, Result};
 /// Prefix shared by every wmux pipe, before the SID.
 const PIPE_PREFIX: &str = "wmux";
 
-/// Directory that Windows exposes the named pipe filesystem under.
-#[cfg(windows)]
-fn pipe_dir() -> String {
-    r"\\.\pipe\".to_string()
-}
-
-/// The directory a Unix user's sockets live in, as tmux's do:
-/// `$TMUX_TMPDIR` or `/tmp`, then `wmux-<uid>`. Not `$TMPDIR`: on macOS that
-/// is a path long enough that a socket in it passes the 104 bytes a socket
-/// address holds. [`crate::pipe::PipeListener::bind`] makes it, private to
-/// the user.
-#[cfg(unix)]
-fn pipe_dir() -> String {
-    let base = std::env::var("TMUX_TMPDIR")
-        .ok()
-        .filter(|dir| !dir.trim().is_empty())
-        .unwrap_or_else(|| "/tmp".to_string());
-    // SAFETY: getuid cannot fail.
-    let uid = unsafe { libc::getuid() };
-    format!("{}/wmux-{uid}/", base.trim_end_matches('/'))
-}
+pub use crate::platform::user::current_user_sid;
+use crate::platform::user::{answers, pipe_dir};
 
 /// Longest session name we accept. Pipe names may be up to 256 characters
 /// total and the SID eats a chunk of that, so we stay well clear.
@@ -125,16 +106,14 @@ pub fn server_pipe_path_for(sid: &str) -> String {
     format!("{}{}", pipe_dir(), server_pipe_leaf_for(sid))
 }
 
-/// The names in the pipe directory. On Unix the directory does not exist
-/// until a server has made it, which means nothing is running.
+/// The names in the pipe directory. A directory that does not exist (no
+/// server has made it yet) holds none.
 fn pipe_directory_names() -> Result<Vec<String>> {
     let dir = pipe_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if cfg!(unix) && e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(e).with_context(|| format!("failed to enumerate named pipes at {dir}"))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("failed to list {dir}")),
     };
     Ok(entries
         .flatten()
@@ -143,22 +122,6 @@ fn pipe_directory_names() -> Result<Vec<String>> {
         .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
         .filter(|leaf| answers(&dir, leaf))
         .collect())
-}
-
-/// Whether a server is behind this name. A named pipe exists only while its
-/// server holds it, so on Windows every listed name has one; and asking
-/// would take the instance the server waits on (see [`session_exists`]).
-#[cfg(windows)]
-fn answers(_dir: &str, _leaf: &str) -> bool {
-    true
-}
-
-/// Whether a server is behind this name. A socket's file stays when its
-/// server dies or exits without removing it, so only a connection tells, as
-/// tmux finds out; the server reads the end of it as a client that left.
-#[cfg(unix)]
-fn answers(dir: &str, leaf: &str) -> bool {
-    std::os::unix::net::UnixStream::connect(format!("{dir}{leaf}")).is_ok()
 }
 
 /// The full path of the current user's server's own pipe.
@@ -249,71 +212,6 @@ pub fn next_free_name() -> Result<String> {
         }
     }
     unreachable!("the loop above returns for some n")
-}
-
-/// The string form of the current process token's user SID, e.g. `S-1-5-21-...`.
-#[cfg(windows)]
-pub fn current_user_sid() -> Result<String> {
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            bail!(
-                "OpenProcessToken failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        // First call sizes the buffer, second call fills it.
-        let mut needed: u32 = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut buf = vec![0u8; needed as usize];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
-        CloseHandle(token);
-        if ok == 0 {
-            bail!(
-                "GetTokenInformation(TokenUser) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut wide: *mut u16 = ptr::null_mut();
-        if ConvertSidToStringSidW(token_user.User.Sid, &mut wide) == 0 {
-            bail!(
-                "ConvertSidToStringSidW failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let mut len = 0usize;
-        while *wide.add(len) != 0 {
-            len += 1;
-        }
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
-        LocalFree(wide.cast());
-        Ok(sid)
-    }
-}
-
-/// The user's uid, which plays the SID's part in every path: the directory
-/// of sockets is already the user's alone, so this only keeps one shape of
-/// name on every system.
-#[cfg(unix)]
-pub fn current_user_sid() -> Result<String> {
-    // SAFETY: getuid cannot fail.
-    Ok(unsafe { libc::getuid() }.to_string())
 }
 
 #[cfg(test)]

@@ -2150,8 +2150,8 @@ fn wait_for_session(name: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     bail!(
-        "the session server did not start within {} seconds \
-         (set WMUX_LOG=1 and check %LOCALAPPDATA%\\wmux\\wmux.log)",
-        launch::SERVER_START_TIMEOUT.as_secs()
+        "the session server did not start within {} seconds ({})",
+        launch::SERVER_START_TIMEOUT.as_secs(),
+        launch::log_hint()
     )
 }

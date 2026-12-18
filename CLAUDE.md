@@ -137,12 +137,12 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | File | Responsibility |
 |---|---|
 | `src/protocol.rs` | Length-prefixed frame codec. Hand-rolled; no serde. |
-| `src/pipe.rs` | The transport's one API over `pipe/windows.rs` (named pipes, overlapped I/O) and `pipe/unix.rs` (Unix domain sockets). |
+| `src/windows/`, `src/unix/` | What each system does its own way, as `crate::platform`: `console`, `library` (loading the panes library), `pipe` (named pipes / Unix sockets), `process` (the detached server, the default shell, the log directory), `user`, `legacy`. A module of one name in each; Windows alone has `handoff` and `default_host`. Shared code holds no platform logic. |
 | `src/session.rs` | Name validation, pipe paths, discovery, user SID. |
 | `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY; its screen is the UI's) or `Backend::Legacy`, client fanout. |
-| `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
-| `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
-| `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
+| `src/windows/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
+| `src/windows/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
+| `src/windows/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
 | `src/layout.rs` | tmux's layout cells: how a window is divided among its panes and the pane beside another. |
 | `src/server_ui.rs` | Loads `wmux-panes.dll`; the calls into the UI and the `Server` callbacks it makes back. |
 | `panes/` | `wmux-panes.dll`: the server's ShojiTty application (NuGet `ShojiTty.*`), compiled ahead of time with C exports. One view per attached client: panes, borders, status line, prefix keys. Also the attach client's terminal (`ClientExports.cs`: ShojiTty's `ConsoleRelay`). `build.rs` publishes it beside the exe. |
@@ -583,28 +583,32 @@ and `kill-*` work on a Mac; `attach` does not yet, because ShojiTty's
 half belongs in ShojiTty, beside `UnixConsoleTakeover`, which already
 puts a terminal in raw mode; not in Rust.
 
-- **Transport.** `pipe/unix.rs` gives named pipes' API over Unix domain
+- **Layout.** Platform code lives in `src/windows/` and `src/unix/`,
+  as `crate::platform`; never inline in shared code.
+- **Transport.** `unix/pipe.rs` gives named pipes' API over Unix domain
   sockets in `$TMUX_TMPDIR` (or `/tmp`) `/wmux-<uid>/`, a directory only
   the user can enter; a name owned by another user is refused. The uid
   plays the SID's part in every name. Not `$TMPDIR`: on macOS it is too
   long for the 104 bytes a socket address holds.
 - **A socket's file outlives its server**, where a pipe goes with its
-  last handle. Discovery (`session::answers`) counts a name only when a
+  last handle. Discovery (`platform::user::answers`) counts a name only when a
   connection to it succeeds, and `bind` takes over a name nobody answers
   on. Connecting is harmless here: the Windows rule against probing a
   pipe does not apply to a socket.
 - **The server is started with `setsid`**, as tmux's is: no controlling
   terminal, so closing the terminal sends it no `SIGHUP`.
 - **The default shell is tmux's**: `WMUX_SHELL`, `SHELL`, `/bin/sh`.
+  The log (`WMUX_LOG`) is `~/Library/Logs/wmux` on macOS,
+  `$XDG_STATE_HOME/wmux` on Linux.
   `run` still assumes PowerShell.
 - **`--legacy` and the default-terminal handoff are Windows-only.**
-  `legacy_unsupported.rs` stands in for `legacy.rs`: its `Legacy` has no
+  `unix/legacy.rs` stands in for `windows/legacy.rs`: its `Legacy` has no
   values, so the server's `Backend::Legacy` arms compile and never run.
 - **`build.rs` publishes `wmux-panes.dylib` / `.so`** with NativeAOT for
-  `osx-*` / `linux-*`; `server_ui.rs` loads it with `dlopen`.
+  `osx-*` / `linux-*`; `unix/library.rs` loads it with `dlopen`.
 
-Test on the Mac with `ssh mac`; its login shell is pwsh. Keep its
-`CARGO_TARGET_DIR` out of any synced folder.
+Test on the Mac with `ssh mac` (its login shell is pwsh): `scp` the tree to
+`/tmp/wmux-unix` and build with `CARGO_TARGET_DIR=/tmp/wmux-target`.
 
 ## ARM64
 

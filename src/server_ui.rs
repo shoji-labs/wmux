@@ -1,4 +1,4 @@
-//! The server's UI: one ShojiTty application in `wmux-panes.dll`
+//! The server's UI: one ShojiTty application in the panes library
 //! (`panes/ServerUi.cs`), on a thread of its own, that draws every attached
 //! client's terminal and decides what its keys do (#57), as tmux's server
 //! does for all its sessions and clients.
@@ -9,29 +9,17 @@
 use std::sync::OnceLock;
 
 use crate::layout::{Rect, Shape, Split};
-
-/// The library's file name, as NativeAOT names a shared library on each
-/// system: the assembly's name and the system's suffix, with no `lib` prefix.
-#[cfg(windows)]
-const LIBRARY: &str = "wmux-panes.dll";
-#[cfg(target_os = "macos")]
-const LIBRARY: &str = "wmux-panes.dylib";
-#[cfg(all(unix, not(target_os = "macos")))]
-const LIBRARY: &str = "wmux-panes.so";
+use crate::platform::library::{Library, PANES as LIBRARY};
 
 /// An export before it is known for what it is.
 pub(crate) type Export = unsafe extern "system" fn() -> isize;
 
-/// `wmux-panes.dll` (`panes/`), compiled ahead of time from .NET and
-/// published beside `wmux.exe` by `build.rs`; loaded for the life of the
-/// process, by the server for its UI and by the attach client for its
-/// terminal ([`crate::client_ui`]).
+/// The panes library (`panes/`: `wmux-panes.dll`, `.dylib` or `.so`),
+/// compiled ahead of time from .NET and published beside the executable by
+/// `build.rs`; loaded for the life of the process, by the server for its UI
+/// and by the attach client for its terminal ([`crate::client_ui`]).
 pub(crate) struct Module {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HMODULE,
-    /// What `dlopen` returned.
-    #[cfg(unix)]
-    handle: *mut std::ffi::c_void,
+    library: Library,
     path: std::path::PathBuf,
 }
 
@@ -44,53 +32,11 @@ pub(crate) fn library() -> Result<&'static Module, &'static str> {
         .map_err(String::as_str)
 }
 
-// SAFETY: a module handle is valid on any thread, for the life of the process.
-unsafe impl Send for Module {}
-unsafe impl Sync for Module {}
-
 impl Module {
-    #[cfg(unix)]
-    fn load() -> Result<Module, String> {
-        use std::os::unix::ffi::OsStrExt;
-        let path = Module::path()?;
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| format!("{} has a NUL in its path", path.display()))?;
-        // SAFETY: a NUL-terminated path; the library stays loaded for the
-        // life of the process, so the functions found in it stay valid.
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            // SAFETY: dlerror returns a NUL-terminated message, or null.
-            let reason = unsafe { libc::dlerror() };
-            let reason = match reason.is_null() {
-                true => "no reason given".into(),
-                false => unsafe { std::ffi::CStr::from_ptr(reason) }.to_string_lossy(),
-            };
-            return Err(format!("{} could not be loaded: {reason}", path.display()));
-        }
-        Ok(Module { handle, path })
-    }
-
-    #[cfg(windows)]
     fn load() -> Result<Module, String> {
         let path = Module::path()?;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        // SAFETY: a NUL-terminated path; the module stays loaded for the
-        // life of the process, so the functions found in it stay valid.
-        let handle =
-            unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
-        if handle.is_null() {
-            return Err(format!(
-                "{} could not be loaded: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Module { handle, path })
+        let library = Library::open(&path)?;
+        Ok(Module { library, path })
     }
 
     /// Beside the executable: the real one, when it was started through a
@@ -98,7 +44,7 @@ impl Module {
     fn path() -> Result<std::path::PathBuf, String> {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
-            .map_err(|e| format!("could not tell where wmux.exe is: {e}"))?;
+            .map_err(|e| format!("could not tell where wmux is: {e}"))?;
         let beside = exe.parent().unwrap_or(std::path::Path::new("."));
         // A test binary is not beside the executable: the build says where
         // it published the library.
@@ -114,27 +60,13 @@ impl Module {
     }
 
     /// An export, to be transmuted to its signature by the caller.
-    #[cfg(unix)]
     pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
-        let symbol = format!("{name}\0");
-        // SAFETY: a loaded library and a NUL-terminated name.
-        let address = unsafe { libc::dlsym(self.handle, symbol.as_ptr().cast()) };
-        match address.is_null() {
-            true => Err(format!("{} has no export {name}", self.path.display())),
-            // SAFETY: a function's address, as every export of the library is.
-            false => Ok(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Export>(address) }),
-        }
-    }
-
-    /// An export, to be transmuted to its signature by the caller.
-    #[cfg(windows)]
-    pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
-        let symbol = format!("{name}\0");
-        // SAFETY: a loaded module and a NUL-terminated name.
-        unsafe {
-            windows_sys::Win32::System::LibraryLoader::GetProcAddress(self.handle, symbol.as_ptr())
-        }
-        .ok_or_else(|| format!("{} has no export {name}", self.path.display()))
+        let address = self
+            .library
+            .symbol(name)
+            .ok_or_else(|| format!("{} has no export {name}", self.path.display()))?;
+        // SAFETY: a function's address, as every export of the library is.
+        Ok(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Export>(address.as_ptr()) })
     }
 }
 
