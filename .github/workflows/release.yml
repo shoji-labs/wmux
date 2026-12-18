@@ -172,13 +172,95 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload '${{ needs.release-please.outputs.tag_name }}' $env:ZIP --clobber
 
+  # macOS and Linux: wmux and its panes library in a tar.gz each, which
+  # winget's installers-regex (zip) leaves alone. No tmux program: these
+  # systems have tmux's own.
+  build-unix:
+    name: Build release artifact (${{ matrix.system }}-${{ matrix.arch }})
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - system: macos
+            arch: arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            library: wmux-panes.dylib
+            machine: arm64
+          # NativeAOT compiles for the other Mac architecture too.
+          - system: macos
+            arch: x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            library: wmux-panes.dylib
+            machine: x86_64
+          # Each Linux architecture on its own: NativeAOT cannot cross-compile
+          # there without the other architecture's system libraries.
+          - system: linux
+            arch: x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            library: wmux-panes.so
+            machine: x86-64
+          - system: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            library: wmux-panes.so
+            machine: aarch64
+    env:
+      EXE: target/${{ matrix.target }}/release/wmux
+      PANES: target/${{ matrix.target }}/release/${{ matrix.library }}
+      WMUX_REQUIRE_PANES: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      # A build that fell back to the runner's own architecture would ship
+      # the wrong binary under this name.
+      - name: Verify architecture
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($path in $env:EXE, $env:PANES) {
+            $kind = file -b $path
+            "${path}: $kind"
+            if ($kind -notmatch '${{ matrix.machine }}') { throw "expected ${{ matrix.machine }} in $path" }
+          }
+
+      - name: Package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '${{ needs.release-please.outputs.version }}'
+          $name = "wmux-$version-${{ matrix.system }}-${{ matrix.arch }}"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item $env:EXE, $env:PANES, README.md, LICENSE $name
+          tar -czf "$name.tar.gz" $name
+          "ARCHIVE=$name.tar.gz" >> $env:GITHUB_ENV
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload '${{ needs.release-please.outputs.tag_name }}' $env:ARCHIVE --clobber
+
   # release-please makes the release a draft, and the build attaches the zips
   # to it. Here it goes public as a prerelease, not the latest release, and
   # its winget pull request is linked at the top of its notes. It becomes the
   # latest release when winget validates that pull request (winget-status.yml).
   winget:
     name: Publish to winget
-    needs: [release-please, build]
+    needs: [release-please, build, build-unix]
     # Without WINGET_TOKEN the draft is simply published, so the release itself
     # never fails just because winget publishing is not set up yet.
     if: needs.release-please.outputs.release_created == 'true'

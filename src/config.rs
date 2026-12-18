@@ -83,9 +83,7 @@ fn file() -> Option<(PathBuf, bool)> {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
+    crate::platform::user::home()
 }
 
 /// `~/x` as the path in the home directory.

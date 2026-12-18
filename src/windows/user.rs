@@ -2,6 +2,11 @@
 
 use anyhow::{bail, Result};
 
+/// The user's home directory: their profile.
+pub fn home() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)
+}
+
 /// Directory that Windows exposes the named pipe filesystem under.
 pub fn pipe_dir() -> String {
     r"\\.\pipe\".to_string()

@@ -1,7 +1,8 @@
 # wmux
 
-Terminal session persistence for Windows. Start a session, detach, close the
-window, reattach later — the shell and everything running in it keep going.
+Terminal session persistence for Windows, macOS and Linux. Start a session,
+detach, close the window, reattach later — the shell and everything running
+in it keep going.
 
 ```powershell
 wmux new -s build          # create a session and attach
@@ -94,7 +95,28 @@ Native builds exist for x64 and ARM64 Windows; winget picks the right one.
 They are also attached to each [GitHub release](https://github.com/shoji-labs/wmux/releases)
 as `wmux-<version>-x64.zip` and `wmux-<version>-arm64.zip`.
 
-Or build from source (requires Rust 1.77+):
+### macOS and Linux
+
+Each [GitHub release](https://github.com/shoji-labs/wmux/releases) has
+`wmux-<version>-macos-arm64.tar.gz`, `-macos-x64`, `-linux-x64` and
+`-linux-arm64`: `wmux` and the library that draws its panes
+(`wmux-panes.dylib` or `.so`), which must stay beside it.
+
+```sh
+tar -xzf wmux-<version>-macos-arm64.tar.gz
+sudo mv wmux-<version>-macos-arm64 /opt/wmux && sudo ln -s /opt/wmux/wmux /usr/local/bin/wmux
+# macOS: the builds are not notarised, so clear the download's quarantine
+xattr -dr com.apple.quarantine /opt/wmux
+```
+
+The Linux builds need glibc 2.39 or later (Ubuntu 24.04, Debian 13,
+Fedora 40). A session runs `$SHELL`, as tmux's do; `wmux run` needs
+PowerShell in the session (`wmux new -s ps pwsh`). `--legacy` and
+`default-host` are Windows' alone.
+
+### From source
+
+Rust 1.77+ and the .NET 10 SDK, which compiles the panes library:
 
 ```powershell
 cargo build --release
@@ -275,7 +297,7 @@ tmux kill-session -t build
 | `load-buffer [-b] <path or ->` | sets a buffer from a file or standard input |
 | `list-buffers [-F]` | the buffers, the newest first (`#{buffer_name}`, `#{buffer_size}`, `#{buffer_sample}`) |
 | `delete-buffer [-b]` | deletes the newest buffer, or the one `-b` names |
-| `run-shell [-b] [-C] [-t] <command>` | runs a command in PowerShell (or `WMUX_SHELL`) with its `#{...}` formats expanded for the pane, and prints its output; `-C` runs a tmux command instead. In a key binding, the last line it writes shows on the status line |
+| `run-shell [-b] [-C] [-t] <command>` | runs a command in the default shell (`WMUX_SHELL`, else PowerShell on Windows and `SHELL` elsewhere) with its `#{...}` formats expanded for the pane, and prints its output; `-C` runs a tmux command instead. In a key binding, the last line it writes shows on the status line |
 | `if-shell [-F] [-t] <condition> <command> [<command>]` | runs the first tmux command when the condition succeeds (with `-F`, when the format is not empty or 0), the other when it fails |
 | `wait-for [-S] [-L] [-U] <channel>` | waits until another command signals the channel (`-S`); `-L` and `-U` take and let go of its lock. A signal no one waited for wakes the next wait at once |
 | `paste-buffer [-t] [-b] [-d]` | pastes a buffer into a pane, bracketed when its program asked for that; `-d` deletes it after |
@@ -422,9 +444,9 @@ Everything is registered under `HKCU`, so no administrator rights are needed.
 |---|---|
 | `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. A file's `set -g prefix` wins. |
 | `WMUX_CONFIG` | The configuration file a server reads, as `-f` names it. |
-| `WMUX_SHELL` | Program `wmux new` runs. Defaults to `pwsh.exe`, then `powershell.exe`; tmux's `SHELL` is not read, since on Windows it usually names bash. |
+| `WMUX_SHELL` | Program `wmux new` runs. On Windows it defaults to `pwsh.exe`, then `powershell.exe`; tmux's `SHELL` is not read there, since it usually names bash. On macOS and Linux it defaults to `SHELL`, then `/bin/sh`, as tmux's does. |
 | `TMUX`, `TMUX_PANE`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` | Set *inside* a session, with tmux's names and formats. |
-| `WMUX_LOG` | Set to anything to log to `%LOCALAPPDATA%\wmux\wmux.log`. |
+| `WMUX_LOG` | Set to anything to log to `wmux.log` in `%LOCALAPPDATA%\wmux` (Windows), `~/Library/Logs/wmux` (macOS) or `$XDG_STATE_HOME/wmux` (Linux, else `~/.local/state/wmux`). |
 | `WMUX_SESSION` | Set *inside* a session to its name. |
 | `WMUX_SOCKET` | The server to use, as `-L` names it. Defaults to `default`. |
 

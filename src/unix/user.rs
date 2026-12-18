@@ -2,6 +2,11 @@
 
 use anyhow::Result;
 
+/// The user's home directory.
+pub fn home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(std::path::PathBuf::from)
+}
+
 /// The directory a Unix user's sockets live in, as tmux's do:
 /// `$TMUX_TMPDIR` or `/tmp`, then `wmux-<uid>`. Not `$TMPDIR`: on macOS that
 /// is a path long enough that a socket in it passes the 104 bytes a socket

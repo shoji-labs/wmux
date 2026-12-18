@@ -2375,9 +2375,7 @@ pub fn run_hub() -> Result<()> {
 /// and would keep that directory from being removed or renamed for as long
 /// as it runs. Each program is started in the directory its client names.
 fn leave_the_callers_directory() {
-    let home = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home = crate::platform::user::home().unwrap_or_else(std::env::temp_dir);
     if let Err(e) = std::env::set_current_dir(&home) {
         log(&format!("could not move to {}: {e}", home.display()));
     }

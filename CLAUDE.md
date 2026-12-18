@@ -630,8 +630,14 @@ as `OperatingSystem.IsWindows()` that holds only there is a bug.
   terminal, so closing the terminal sends it no `SIGHUP`.
 - **The default shell is tmux's**: `WMUX_SHELL`, `SHELL`, `/bin/sh`.
   The log (`WMUX_LOG`) is `~/Library/Logs/wmux` on macOS,
-  `$XDG_STATE_HOME/wmux` on Linux.
-  `run` still assumes PowerShell.
+  `/wmux` on Linux. `run` types PowerShell, so it needs
+  pwsh in the pane; when it times out in a pane started with another
+  shell, its error says so (`run::started_without_powershell`).
+- **Releases** attach `wmux-<ver>-{macos,linux}-{x64,arm64}.tar.gz`:
+  `wmux` and the panes library, no `tmux` program (these systems have
+  tmux's own). Intel macOS is cross-compiled on the Apple Silicon runner;
+  each Linux architecture builds on its own runner (NativeAOT needs the
+  target's system libraries). CI builds all four.
 - **`--legacy` and the default-terminal handoff are Windows-only.**
   `unix/legacy.rs` stands in for `windows/legacy.rs`: its `Legacy` has no
   values, so the server's `Backend::Legacy` arms compile and never run.
