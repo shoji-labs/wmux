@@ -708,53 +708,6 @@ enum WindowStep {
     Index(u32),
 }
 
-/// tmux's `resize-pane [-t %pane] -L|-R|-U|-D [adjustment]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ResizePane {
-    pane: u32,
-    direction: Direction,
-    cells: u16,
-}
-
-impl ResizePane {
-    /// tmux moves a border one cell unless told how far.
-    const ONE_CELL: u16 = 1;
-
-    /// The arguments after `resize-pane`; `current` when no `-t` names a pane.
-    fn parse(arguments: &[&str], current: u32) -> std::result::Result<ResizePane, String> {
-        let mut pane = current;
-        let mut direction = None;
-        let mut cells = Self::ONE_CELL;
-        let mut words = arguments.iter();
-        while let Some(&word) = words.next() {
-            match word {
-                "-t" => {
-                    let target = words.next().copied().unwrap_or_default();
-                    pane = target
-                        .strip_prefix('%')
-                        .and_then(|id| id.parse().ok())
-                        .ok_or_else(|| format!("can't find pane: {target}"))?;
-                }
-                "-L" => direction = Some(Direction::Left),
-                "-R" => direction = Some(Direction::Right),
-                "-U" => direction = Some(Direction::Up),
-                "-D" => direction = Some(Direction::Down),
-                amount => {
-                    cells = amount
-                        .parse()
-                        .map_err(|_| format!("adjustment {amount} is invalid"))?;
-                }
-            }
-        }
-        let direction = direction.ok_or("resize-pane needs -L, -R, -U or -D")?;
-        Ok(ResizePane {
-            pane,
-            direction,
-            cells,
-        })
-    }
-}
-
 /// A session's windows, in index order.
 #[derive(Default)]
 struct Windows {
@@ -1329,100 +1282,28 @@ impl Session {
             }
             return Ok(());
         }
-        // The commands the spec's handler runs; the rest are matched below.
-        let spec_error = match crate::commands::TmuxCommand::parse(&words) {
-            Ok(parsed) => {
-                let binding = Binding {
-                    session: self,
-                    pane,
+        // The UI's mouse drag, what tmux binds to `resize-pane -M`: a size,
+        // not a movement, so a drag reported twice or late still leaves the
+        // border where the mouse put it. wmux's own word, not tmux's.
+        if let [name, index, size] = words.as_slice() {
+            if name == "resize-cell" {
+                return match (index.parse(), size.parse()) {
+                    (Ok(index), Ok(size)) => self.resize_cell(index, size),
+                    _ => Err("resize-cell needs a cell and a size".to_string()),
                 };
-                match binding.handle(parsed) {
-                    Err(CommandError::Unsupported(_)) => None,
-                    done => return done.map_err(|why| why.to_string()),
-                }
             }
-            Err(why) => Some(why),
-        };
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let split = |side_by_side| {
-            self.split_window(SplitWindow {
-                pane: pane.id,
-                side_by_side,
-                select: true,
-                ..Default::default()
-            })
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))
-        };
-        let step = |step| self.step_pane(pane.id, step);
-        match words.as_slice() {
-            ["new-window"] => self
-                .new_window(NewWindow {
-                    select: true,
-                    ..Default::default()
-                })
-                .map(|_| ())
-                .map_err(|e| format!("{e:#}")),
-            ["split-window", "-h"] => split(true),
-            ["split-window", "-v"] | ["split-window"] => split(false),
-            ["select-pane", "-L"] => step(PaneStep::Left),
-            ["select-pane", "-R"] => step(PaneStep::Right),
-            ["select-pane", "-U"] => step(PaneStep::Up),
-            ["select-pane", "-D"] => step(PaneStep::Down),
-            ["select-pane", "-t", ":.+"] => step(PaneStep::Next),
-            ["last-pane"] => step(PaneStep::Last),
-            ["kill-pane"] => match self.kill_pane(pane.id) {
-                true => Ok(()),
-                false => Err(format!("can't find pane: %{}", pane.id)),
-            },
-            ["kill-window"] => match self.kill_window(pane.window) {
-                true => Ok(()),
-                false => Err(format!("can't find window: @{}", pane.window)),
-            },
-            ["resize-pane", "-Z"] => self.toggle_zoom(pane.id),
-            ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
-                .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),
-            // The UI's mouse drag, what tmux binds to `resize-pane -M`: a
-            // size, not a movement, so a drag reported twice or late still
-            // leaves the border where the mouse put it.
-            ["resize-cell", index, size] => match (index.parse(), size.parse()) {
-                (Ok(index), Ok(size)) => self.resize_cell(index, size),
-                _ => Err("resize-cell needs a cell and a size".to_string()),
-            },
-            ["select-pane", "-t", target] => match target.strip_prefix('%').map(str::parse) {
-                Some(Ok(id)) if self.select_pane(id) => Ok(()),
-                _ => Err(format!("can't find pane: {target}")),
-            },
-            ["next-window"] => self.step_window(WindowStep::Next),
-            ["previous-window"] => self.step_window(WindowStep::Previous),
-            ["last-window"] => self.step_window(WindowStep::Last),
-            ["select-window", "-t", target] => {
-                match target.strip_prefix(":=").map(str::parse::<u32>) {
-                    Some(Ok(index)) => self.step_window(WindowStep::Index(index)),
-                    _ => Err(format!("can't find window: {target}")),
-                }
-            }
-            ["swap-pane", "-U"] => self.swap_pane(pane.id, true),
-            ["swap-pane", "-D"] => self.swap_pane(pane.id, false),
-            ["rotate-window"] | ["rotate-window", "-U"] => self.rotate_window(pane.id, true),
-            ["rotate-window", "-D"] => self.rotate_window(pane.id, false),
-            ["next-layout"] | ["select-layout", "-n"] => {
-                self.with_panes(pane.id, |panes| panes.arrange_next(true))
-            }
-            ["previous-layout"] | ["select-layout", "-p"] => {
-                self.with_panes(pane.id, |panes| panes.arrange_next(false))
-            }
-            ["select-layout", name] => match Preset::named(name) {
-                Some(preset) => self.with_panes(pane.id, |panes| panes.arrange(preset)),
-                None => Err(format!("unknown layout: {name}")),
-            },
-            // A configuration file's commands: the server's, not the pane's.
-            [name, ..] if crate::config::runs(name) => {
-                let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
-                crate::config::run(&words).map(|()| UiPeers::keys_changed())
-            }
-            _ => Err(spec_error.unwrap_or_else(|| format!("unknown command: {command}"))),
         }
+        let parsed = crate::commands::TmuxCommand::parse(&words)?;
+        // A configuration file's commands: the server's, not the pane's.
+        if let Some(done) = crate::config::run(&parsed) {
+            return done.map(|()| UiPeers::keys_changed());
+        }
+        Binding {
+            session: self,
+            pane,
+        }
+        .handle(parsed)
+        .map_err(|why| why.to_string())
     }
 
     /// Makes current the window a step from the current one leads to.
@@ -1996,7 +1877,209 @@ struct Binding<'a> {
     pane: &'a Arc<Pane>,
 }
 
+impl Binding<'_> {
+    /// The pane a binding's -t names: its own when none, else a pane id.
+    fn pane_named(&self, target: Option<&str>) -> std::result::Result<u32, String> {
+        match target {
+            None => Ok(self.pane.id),
+            Some(target) => target
+                .strip_prefix('%')
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| format!("can't find pane: {target}")),
+        }
+    }
+
+    /// A binding's window commands act on its own window; -t is not read.
+    fn own_window(target: Option<&str>) -> std::result::Result<(), String> {
+        match target {
+            None => Ok(()),
+            Some(target) => Err(format!("a key binding can't name a window yet: {target}")),
+        }
+    }
+
+    fn step(&self, step: PaneStep) -> Handled {
+        Ok(self.session.step_pane(self.pane.id, step)?)
+    }
+}
+
 impl crate::commands::Handler for Binding<'_> {
+    fn new_window(&self, command: commands::NewWindow) -> Handled {
+        let program = std::iter::once(command.shell_command)
+            .flatten()
+            .chain(command.argument);
+        self.session
+            .new_window(NewWindow {
+                name: command.window_name.unwrap_or_default(),
+                select: !command.detached,
+                directory: command.start_directory.unwrap_or_default(),
+                command: program.collect(),
+                ..Default::default()
+            })
+            .map(|_| ())
+            .map_err(|e| CommandError::Failed(format!("{e:#}")))
+    }
+
+    fn split_window(&self, command: commands::SplitWindow) -> Handled {
+        let size =
+            crate::layout::Size::parse(command.size.as_deref(), command.percentage.as_deref())?;
+        let program = std::iter::once(command.shell_command)
+            .flatten()
+            .chain(command.argument);
+        self.session
+            .split_window(SplitWindow {
+                pane: self.pane_named(command.target_pane.as_deref())?,
+                side_by_side: command.horizontal,
+                before: command.before,
+                select: !command.detached,
+                size,
+                directory: command.start_directory.unwrap_or_default(),
+                command: program.collect(),
+            })
+            .map(|_| ())
+            .map_err(|e| CommandError::Failed(format!("{e:#}")))
+    }
+
+    fn select_pane(&self, command: commands::SelectPane) -> Handled {
+        let steps = [
+            (command.left, PaneStep::Left),
+            (command.right, PaneStep::Right),
+            (command.up, PaneStep::Up),
+            (command.down, PaneStep::Down),
+            (command.last, PaneStep::Last),
+        ];
+        if let Some((_, step)) = steps.iter().find(|(asked, _)| *asked) {
+            return self.step(*step);
+        }
+        match command.target_pane.as_deref() {
+            Some(":.+") => self.step(PaneStep::Next),
+            target => {
+                let id = self.pane_named(target)?;
+                match self.session.select_pane(id) {
+                    true => Ok(()),
+                    false => Err(format!("can't find pane: %{id}").into()),
+                }
+            }
+        }
+    }
+
+    fn last_pane(&self, command: commands::LastPane) -> Handled {
+        Self::own_window(command.target_window.as_deref())?;
+        self.step(PaneStep::Last)
+    }
+
+    fn kill_pane(&self, command: commands::KillPane) -> Handled {
+        let id = self.pane_named(command.target_pane.as_deref())?;
+        match self.session.kill_pane(id) {
+            true => Ok(()),
+            false => Err(format!("can't find pane: %{id}").into()),
+        }
+    }
+
+    fn kill_window(&self, command: commands::KillWindow) -> Handled {
+        Self::own_window(command.target_window.as_deref())?;
+        match self.session.kill_window(self.pane.window) {
+            true => Ok(()),
+            false => Err(format!("can't find window: @{}", self.pane.window).into()),
+        }
+    }
+
+    fn resize_pane(&self, command: commands::ResizePane) -> Handled {
+        /// tmux moves a border one cell unless told how far.
+        const ONE_CELL: &str = "1";
+        let id = self.pane_named(command.target_pane.as_deref())?;
+        if command.zoom {
+            return Ok(self.session.toggle_zoom(id)?);
+        }
+        let ways = [
+            (command.left, Direction::Left),
+            (command.right, Direction::Right),
+            (command.up, Direction::Up),
+            (command.down, Direction::Down),
+        ];
+        let Some((given, direction)) = ways
+            .into_iter()
+            .find_map(|(way, direction)| way.map(|given| (given, direction)))
+        else {
+            return Err("resize-pane needs -L, -R, -U, -D or -Z".to_string().into());
+        };
+        let amount = given
+            .or(command.adjustment)
+            .unwrap_or_else(|| ONE_CELL.to_string());
+        let cells = amount
+            .parse()
+            .map_err(|_| format!("adjustment {amount} is invalid"))?;
+        Ok(self.session.resize_pane(id, direction, cells)?)
+    }
+
+    fn next_window(&self, _: commands::NextWindow) -> Handled {
+        Ok(self.session.step_window(WindowStep::Next)?)
+    }
+
+    fn previous_window(&self, _: commands::PreviousWindow) -> Handled {
+        Ok(self.session.step_window(WindowStep::Previous)?)
+    }
+
+    fn last_window(&self, _: commands::LastWindow) -> Handled {
+        Ok(self.session.step_window(WindowStep::Last)?)
+    }
+
+    fn select_window(&self, command: commands::SelectWindow) -> Handled {
+        let step = match (
+            command.last,
+            command.next,
+            command.previous,
+            command.target_window.as_deref(),
+        ) {
+            (true, ..) => WindowStep::Last,
+            (_, true, ..) => WindowStep::Next,
+            (_, _, true, _) => WindowStep::Previous,
+            (.., Some(target)) => match target.strip_prefix(":=").map(str::parse::<u32>) {
+                Some(Ok(index)) => WindowStep::Index(index),
+                _ => return Err(format!("can't find window: {target}").into()),
+            },
+            _ => return Ok(()),
+        };
+        Ok(self.session.step_window(step)?)
+    }
+
+    fn swap_pane(&self, command: commands::SwapPane) -> Handled {
+        match (command.up, command.down) {
+            (true, _) => Ok(self.session.swap_pane(self.pane.id, true)?),
+            (_, true) => Ok(self.session.swap_pane(self.pane.id, false)?),
+            _ => Err("swap-pane needs -U or -D".to_string().into()),
+        }
+    }
+
+    fn rotate_window(&self, command: commands::RotateWindow) -> Handled {
+        Ok(self.session.rotate_window(self.pane.id, !command.down)?)
+    }
+
+    fn next_layout(&self, _: commands::NextLayout) -> Handled {
+        Ok(self
+            .session
+            .with_panes(self.pane.id, |panes| panes.arrange_next(true))?)
+    }
+
+    fn previous_layout(&self, _: commands::PreviousLayout) -> Handled {
+        Ok(self
+            .session
+            .with_panes(self.pane.id, |panes| panes.arrange_next(false))?)
+    }
+
+    fn select_layout(&self, command: commands::SelectLayout) -> Handled {
+        match (command.next, command.previous, command.layout_name) {
+            (_, true, _) => self.previous_layout(Default::default()),
+            (false, _, Some(name)) => match Preset::named(&name) {
+                Some(preset) => Ok(self
+                    .session
+                    .with_panes(self.pane.id, |panes| panes.arrange(preset))?),
+                None => Err(format!("unknown layout: {name}").into()),
+            },
+            // tmux's select-layout with no preset lays out the last chosen again.
+            _ => self.next_layout(Default::default()),
+        }
+    }
+
     fn display_message(&self, command: commands::DisplayMessage) -> Handled {
         let milliseconds = match command.delay.as_deref() {
             Some(delay) => delay
@@ -2832,35 +2915,5 @@ pub fn log(message: &str) {
         .open(dir.join("wmux.log"))
     {
         let _ = writeln!(f, "[{}] {}", std::process::id(), message);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resize_pane_takes_tmux_s_arguments() {
-        const CURRENT: u32 = 3;
-        const NAMED: u32 = 7;
-        const FIVE: u16 = 5;
-        assert_eq!(
-            ResizePane::parse(&["-L"], CURRENT),
-            Ok(ResizePane {
-                pane: CURRENT,
-                direction: Direction::Left,
-                cells: ResizePane::ONE_CELL,
-            })
-        );
-        assert_eq!(
-            ResizePane::parse(&["-t", "%7", "-D", "5"], CURRENT),
-            Ok(ResizePane {
-                pane: NAMED,
-                direction: Direction::Down,
-                cells: FIVE,
-            })
-        );
-        assert!(ResizePane::parse(&["5"], CURRENT).is_err(), "no direction");
-        assert!(ResizePane::parse(&["-R", "far"], CURRENT).is_err());
     }
 }

@@ -61,6 +61,25 @@ pub enum Size {
     Percent(u16),
 }
 
+impl Size {
+    /// split-window's size: -l in cells or as a percentage (30%), else -p,
+    /// tmux's older spelling of a percentage; None for half.
+    pub fn parse(size: Option<&str>, percentage: Option<&str>) -> Result<Option<Size>, String> {
+        let number = |text: &str| {
+            text.parse::<u16>()
+                .map_err(|_| format!("size is not a number: {text}"))
+        };
+        match (size, percentage) {
+            (Some(size), _) => match size.strip_suffix('%') {
+                Some(percent) => Ok(Some(Size::Percent(number(percent)?))),
+                None => Ok(Some(Size::Cells(number(size)?))),
+            },
+            (None, Some(percent)) => Ok(Some(Size::Percent(number(percent)?))),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 /// Where the pane beside another is looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

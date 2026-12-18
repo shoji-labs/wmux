@@ -11,8 +11,10 @@ struct Flag {
     /// The value it takes: none, one (<value>), any number (<value>...) or
     /// one that may be left out ([value]).
     value: Value,
-    /// tmux's name for its value, or wmux's for a flag without one.
+    /// tmux's name for its value.
     name: Option<String>,
+    /// wmux's name for the field, when tmux's value name would not do.
+    field: Option<String>,
     doc: String,
 }
 
@@ -86,31 +88,35 @@ fn parse(spec: &str) -> Result<Vec<Command>, String> {
                 .filter(char::is_ascii_alphanumeric)
                 .ok_or_else(|| wrong("no flag letter"))?;
             let rest = chars.as_str().trim();
-            let (value, name) = if rest.is_empty() {
-                (Value::None, None)
+            // <value>, <value>... or [value], then wmux's name for the field;
+            // a flag with no value may have the name alone.
+            let (value, name, field) = if rest.is_empty() {
+                (Value::None, None, None)
             } else if let Some(inner) = rest.strip_prefix('<') {
-                let (inner, repeated) = match inner.strip_suffix("...") {
-                    Some(inner) => (inner, true),
-                    None => (inner, false),
+                let (inner, after) = inner.split_once('>').ok_or_else(|| wrong("no closing >"))?;
+                let (repeated, after) = match after.strip_prefix("...") {
+                    Some(after) => (true, after),
+                    None => (false, after),
                 };
-                let inner = inner
-                    .strip_suffix('>')
-                    .ok_or_else(|| wrong("no closing >"))?;
+                let value = if repeated {
+                    Value::Repeated
+                } else {
+                    Value::Required
+                };
                 (
-                    if repeated {
-                        Value::Repeated
-                    } else {
-                        Value::Required
-                    },
+                    value,
                     Some(inner.to_string()),
+                    Some(after.trim().to_string()).filter(|f| !f.is_empty()),
                 )
             } else if let Some(inner) = rest.strip_prefix('[') {
-                let inner = inner
-                    .strip_suffix(']')
-                    .ok_or_else(|| wrong("no closing ]"))?;
-                (Value::Optional, Some(inner.to_string()))
+                let (inner, after) = inner.split_once(']').ok_or_else(|| wrong("no closing ]"))?;
+                (
+                    Value::Optional,
+                    Some(inner.to_string()),
+                    Some(after.trim().to_string()).filter(|f| !f.is_empty()),
+                )
             } else {
-                (Value::None, Some(rest.to_string()))
+                (Value::None, None, Some(rest.to_string()))
             };
             if command.flags.iter().any(|known| known.letter == letter) {
                 return Err(wrong("the flag is given twice"));
@@ -119,6 +125,7 @@ fn parse(spec: &str) -> Result<Vec<Command>, String> {
                 letter,
                 value,
                 name,
+                field,
                 doc,
             });
             continue;
@@ -185,7 +192,7 @@ fn arguments(text: &str) -> Result<Vec<Argument>, String> {
                 arguments.push(Argument {
                     name,
                     field,
-                    required: depth == 0 && !variadic,
+                    required: depth == 0,
                     variadic,
                 });
             }
@@ -259,8 +266,9 @@ fn fields(command: &Command) -> (Vec<String>, Vec<String>) {
     let flags = command
         .flags
         .iter()
-        .map(|flag| match (&flag.name, flag.value) {
-            (Some(name), _) => unique(snake(name), Some(flag.letter)),
+        .map(|flag| match (&flag.field, &flag.name) {
+            (Some(field), _) => unique(snake(field), Some(flag.letter)),
+            (None, Some(name)) => unique(snake(name), Some(flag.letter)),
             (None, _) if flag.letter.is_ascii_uppercase() => unique(
                 format!("flag_upper_{}", flag.letter.to_ascii_lowercase()),
                 None,
@@ -428,7 +436,59 @@ fn generate(commands: &[Command]) -> String {
             };
             let _ = writeln!(out, "            {field}: {read},");
         }
-        out.push_str("        }\n    }\n}\n\n");
+        out.push_str("        }\n    }\n\n");
+        out.push_str("    /// The command as words, as [`TmuxCommand::parse`] reads them back.\n");
+        out.push_str("    pub fn to_words(&self) -> Vec<String> {\n");
+        if command.flags.is_empty() && command.arguments.is_empty() {
+            let _ = writeln!(
+                out,
+                "        vec![{}.to_string()]\n    }}\n}}\n",
+                quoted(&command.name)
+            );
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "        let mut words = vec![{}.to_string()];",
+            quoted(&command.name)
+        );
+        for (flag, field) in command.flags.iter().zip(&flag_fields) {
+            let letter = format!("\"-{}\".to_string()", flag.letter);
+            let _ = match flag.value {
+                Value::None => writeln!(out, "        if self.{field} {{\n            words.push({letter});\n        }}"),
+                Value::Required => writeln!(out, "        if let Some(value) = &self.{field} {{\n            words.extend([{letter}, value.clone()]);\n        }}"),
+                Value::Repeated => writeln!(out, "        for value in &self.{field} {{\n            words.extend([{letter}, value.clone()]);\n        }}"),
+                Value::Optional => writeln!(out, "        if let Some(value) = &self.{field} {{\n            words.push({letter});\n            words.extend(value.clone());\n        }}"),
+            };
+        }
+        if command.arguments.is_empty() {
+            out.push_str("        words\n    }\n}\n\n");
+            continue;
+        }
+        let parts: Vec<String> = command
+            .arguments
+            .iter()
+            .zip(&argument_fields)
+            .map(
+                |(argument, field)| match (argument.required, argument.variadic) {
+                    (_, true) => format!("self.{field}.iter().cloned()"),
+                    (true, _) => format!("std::iter::once(self.{field}.clone())"),
+                    (false, _) => format!("self.{field}.clone().into_iter()"),
+                },
+            )
+            .collect();
+        let (first, rest) = parts.split_first().expect("a command with arguments");
+        // .chain takes an Option as it is; only the first needs .into_iter().
+        let chained: String = rest
+            .iter()
+            .map(|part| format!(".chain({})", part.trim_end_matches(".into_iter()")))
+            .collect();
+        let _ = writeln!(
+            out,
+            "        let arguments: Vec<String> = {first}{chained}.collect();"
+        );
+        out.push_str("        if arguments.first().is_some_and(|first| first.starts_with('-')) {\n            words.push(\"--\".to_string());\n        }\n");
+        out.push_str("        words.extend(arguments);\n        words\n    }\n}\n\n");
     }
 
     out.push_str("/// Every command the spec names, in its order.\n");
