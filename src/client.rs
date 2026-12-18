@@ -212,8 +212,45 @@ pub fn wait_for(channel: &str, step: crate::protocol::WaitStep) -> Result<()> {
 fn ask_server(request: ClientMsg) -> Result<ServerMsg> {
     let conn = PipeConn::connect(&session::server_pipe_path()?)
         .context("the wmux server is not running")?;
-    request.write_to(&mut &conn)?;
-    ServerMsg::read_from(&mut &conn).context("the wmux server did not answer")
+    request.write_to(&mut &conn).map_err(explained)?;
+    ServerMsg::read_from(&mut &conn)
+        .map_err(explained)
+        .context("the wmux server did not answer")
+}
+
+/// The protocol the running server speaks: None when no server runs, and 0
+/// for a server older than [`crate::protocol::PROTOCOL`].
+pub fn server_protocol() -> Option<u32> {
+    let conn = PipeConn::connect(&session::server_pipe_path().ok()?).ok()?;
+    ClientMsg::Version.write_to(&mut &conn).ok()?;
+    match ServerMsg::read_from(&mut &conn) {
+        Ok(ServerMsg::Version(protocol)) => Some(protocol),
+        _ => Some(0),
+    }
+}
+
+/// What explains a request's failure when the running server is another
+/// wmux's, which speaks another protocol; None when it is not.
+pub fn protocol_mismatch(server: Option<u32>) -> Option<String> {
+    let server = server?;
+    (server != crate::protocol::PROTOCOL).then(|| {
+        format!(
+            "the running wmux server speaks protocol {server} and this wmux {}: \
+             `wmux kill-server` restarts it, ending its sessions",
+            crate::protocol::PROTOCOL
+        )
+    })
+}
+
+/// `error`, with the protocol mismatch that explains it when there is one.
+/// Asked only after a request failed, so a server of the same wmux costs
+/// nothing, and one of an older wmux keeps serving what it still can.
+fn explained(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = error.into();
+    match protocol_mismatch(server_protocol()) {
+        Some(why) => error.context(why),
+        None => error,
+    }
 }
 
 /// The pane a request is for: a session, and one of its panes when that is
@@ -285,8 +322,10 @@ impl crate::target::Sessions for Running {
 /// One request made of a session, and its reply.
 fn ask_session(name: &str, request: ClientMsg) -> Result<ServerMsg> {
     let conn = PaneRef::from(name).connect()?;
-    request.write_to(&mut &conn)?;
-    ServerMsg::read_from(&mut &conn).with_context(|| format!("session {name:?} did not answer"))
+    request.write_to(&mut &conn).map_err(explained)?;
+    ServerMsg::read_from(&mut &conn)
+        .map_err(explained)
+        .with_context(|| format!("session {name:?} did not answer"))
 }
 
 /// A reply that says only whether the request was carried out.

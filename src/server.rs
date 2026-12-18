@@ -2330,6 +2330,7 @@ impl Hub {
             }
             ClientMsg::Buffer(request) => buffer_request(request),
             ClientMsg::WaitFor { channel, step } => wait_for(&channel, step),
+            ClientMsg::Version => ServerMsg::Version(crate::protocol::PROTOCOL),
             _ => ServerMsg::Error("that is asked of a session, not of the server".into()),
         };
         let _ = reply.write_to(&mut &conn);
@@ -2866,6 +2867,9 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                 ClientMsg::Buffer(request) => buffer_request(request).write_to(&mut &*conn)?,
                 ClientMsg::WaitFor { channel, step } => {
                     wait_for(&channel, step).write_to(&mut &*conn)?
+                }
+                ClientMsg::Version => {
+                    ServerMsg::Version(crate::protocol::PROTOCOL).write_to(&mut &*conn)?
                 }
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
