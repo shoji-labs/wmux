@@ -26,6 +26,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 use crate::buffers::{self, Buffer, Buffers};
 use crate::commands::{self, CommandError, Handled, Handler as _};
+#[cfg(windows)]
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
 use crate::layout::{Direction, Layout, Preset, Rect, Shape, Split};
@@ -52,6 +53,7 @@ const OUTBOUND_QUEUE: usize = 1024;
 
 /// How long a handed-off session waits, after its program exits, for the
 /// console host to deliver the last of its output.
+#[cfg(windows)]
 const FINAL_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a server started for a session waits for the request to start
@@ -250,7 +252,8 @@ impl Pane {
     fn screens() -> Result<&'static server_ui::Ui> {
         server_ui::running().ok_or_else(|| {
             anyhow::anyhow!(
-                "the screen is kept by wmux-panes.dll, which is not running: {}",
+                "the screen is kept by {}, which is not running: {}",
+                crate::platform::library::PANES,
                 server_ui::failure().unwrap_or("it was not started")
             )
         })
@@ -1847,11 +1850,10 @@ fn wait_for(name: &str, step: WaitStep) -> ServerMsg {
 /// A shell command a binding runs (run-shell, if-shell's condition), with no
 /// console of its own: whether it succeeded, and what it wrote.
 fn run_shell(command: &str) -> std::result::Result<(bool, String), String> {
-    use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    crate::launch::shell_command(command)
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut process = crate::launch::shell_command(command);
+    crate::platform::process::without_window(&mut process);
+    process
         .stdin(Stdio::null())
         .output()
         .map(|output| {
@@ -2212,6 +2214,14 @@ impl Hub {
 
     /// Takes over a console Windows handed to another wmux process, and
     /// returns the name its session was given.
+    #[cfg(not(windows))]
+    fn adopt(self: &Arc<Self>, _adoption: Adoption) -> Result<String> {
+        anyhow::bail!("only Windows hands wmux a console to adopt")
+    }
+
+    /// Takes over a console Windows handed to another wmux process, and
+    /// returns the name its session was given.
+    #[cfg(windows)]
     fn adopt(self: &Arc<Self>, adoption: Adoption) -> Result<String> {
         // SAFETY: the sender duplicated these handles into this process for
         // it to own; nothing else here knows their values.
@@ -2365,9 +2375,7 @@ pub fn run_hub() -> Result<()> {
 /// and would keep that directory from being removed or renamed for as long
 /// as it runs. Each program is started in the directory its client names.
 fn leave_the_callers_directory() {
-    let home = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home = crate::platform::user::home().unwrap_or_else(std::env::temp_dir);
     if let Err(e) = std::env::set_current_dir(&home) {
         log(&format!("could not move to {}: {e}", home.display()));
     }
@@ -2433,6 +2441,7 @@ fn start_pane(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
 }
 
 /// A pseudoconsole somebody else created, handed to wmux to host.
+#[cfg(windows)]
 pub(crate) struct ForeignPty {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn std::io::Write + Send>,
@@ -2443,6 +2452,7 @@ pub(crate) struct ForeignPty {
 
 /// Hosts a pseudoconsole that was created elsewhere: the default-terminal
 /// handoff, where OpenConsole owns the console and wmux gets its pipes.
+#[cfg(windows)]
 pub(crate) fn run_foreign(
     listener: PipeListener,
     name: &str,
@@ -2461,6 +2471,7 @@ pub(crate) fn run_foreign(
 }
 
 /// Makes a pane of a pseudoconsole that was created elsewhere.
+#[cfg(windows)]
 fn foreign_pane(
     pty: ForeignPty,
     cols: u16,
@@ -2893,7 +2904,8 @@ fn done_if_pane(found: bool, pane: u32) -> ServerMsg {
     }
 }
 
-/// Appends a line to `%LOCALAPPDATA%\wmux\wmux.log` when `WMUX_LOG` is set.
+/// Appends a line to `wmux.log` in the system's log directory
+/// (`platform::process::log_directory`) when `WMUX_LOG` is set.
 ///
 /// A detached server has no console, so this is the only way to see what it
 /// is doing. Off by default to avoid writing to disk during normal use.
@@ -2901,10 +2913,9 @@ pub fn log(message: &str) {
     if std::env::var_os("WMUX_LOG").is_none() {
         return;
     }
-    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(dir) = crate::platform::process::log_directory() else {
         return;
     };
-    let dir = std::path::Path::new(&dir).join("wmux");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -2912,7 +2923,7 @@ pub fn log(message: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("wmux.log"))
+        .open(dir.join(crate::launch::LOG_FILE))
     {
         let _ = writeln!(f, "[{}] {}", std::process::id(), message);
     }

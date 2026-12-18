@@ -8,6 +8,7 @@
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
+use crate::platform::library::PANES;
 use crate::server_ui::{library, Export};
 
 /// What the relay does for the terminal besides relaying (`ClientExports`
@@ -74,7 +75,7 @@ pub fn relay(peer: &dyn Peer, options: i32) -> Result<()> {
     // which returns only once the relay has ended.
     match unsafe { run(&callbacks, options) } {
         0 => Ok(()),
-        _ => bail!("the terminal could not be relayed by wmux-panes.dll"),
+        _ => bail!("the terminal could not be relayed by {PANES}"),
     }
 }
 

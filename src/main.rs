@@ -6,8 +6,10 @@
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use wmux::commands::{self, CommandError, Handled, Handler as _};
+#[cfg(windows)]
+use wmux::default_host;
 use wmux::protocol::{BufferRequest, ServerMsg};
-use wmux::{client, console, default_host, launch, protocol, run, server, session, target, tmux};
+use wmux::{client, console, launch, protocol, run, server, session, target, tmux};
 
 /// Default screen for `wmux new -d`. A legacy console that cannot be this
 /// large (the limit depends on the monitor and console font) is clamped to
@@ -101,7 +103,7 @@ enum Command {
         #[arg(short = 'n')]
         window_name: Option<String>,
 
-        /// Program to run. Defaults to $WMUX_SHELL, else pwsh.exe. One
+        /// Program to run. Defaults to $WMUX_SHELL, else the system's shell (PowerShell on Windows, $SHELL on macOS and Linux). One
         /// argument holding a whole command line, as tmux takes it, is split.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
@@ -271,6 +273,7 @@ enum Command {
     /// that exits with a non-zero code stays in `wmux ls` until you attach to
     /// it or kill it, so its output is never lost.
     #[command(name = "default-host")]
+    #[cfg(windows)]
     DefaultHost {
         #[command(subcommand)]
         action: DefaultHostAction,
@@ -299,6 +302,7 @@ enum Command {
 
     /// Internal: the COM server Windows starts for a default-terminal handoff.
     #[command(hide = true)]
+    #[cfg(windows)]
     ComServer {
         /// COM appends -Embedding.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -307,6 +311,7 @@ enum Command {
 
     /// Internal: the trampoline inside a legacy session's hidden console.
     #[command(hide = true)]
+    #[cfg(windows)]
     ConsoleHost {
         /// The pipe the server asks this process to read and drive the
         /// console over.
@@ -324,6 +329,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[cfg(windows)]
 enum DefaultHostAction {
     /// Register wmux as the default terminal. Needs Windows Terminal or
     /// Windows Terminal Preview installed, for its OpenConsole.
@@ -440,6 +446,7 @@ fn run() -> Result<()> {
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
         Command::Tmux(words) => tmux_command_line(words),
+        #[cfg(windows)]
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
             DefaultHostAction::Disable => default_host::disable(),
@@ -471,7 +478,9 @@ fn run() -> Result<()> {
                 server::ExitPolicy { keep_failed },
             )
         }
+        #[cfg(windows)]
         Command::ComServer { .. } => wmux::handoff::com_server_main(),
+        #[cfg(windows)]
         Command::ConsoleHost {
             control,
             cols,
@@ -1670,8 +1679,8 @@ fn wait_for_session(name: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     bail!(
-        "the session server did not start within {} seconds \
-         (set WMUX_LOG=1 and check %LOCALAPPDATA%\\wmux\\wmux.log)",
-        launch::SERVER_START_TIMEOUT.as_secs()
+        "the session server did not start within {} seconds ({})",
+        launch::SERVER_START_TIMEOUT.as_secs(),
+        launch::log_hint()
     )
 }

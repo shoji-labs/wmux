@@ -1,25 +1,37 @@
-//! wmux — terminal session persistence for Windows.
+//! wmux — terminal session persistence and tmux's commands, on Windows,
+//! macOS and Linux.
 //!
 //! The crate is split into a library and a thin binary so that the session
 //! protocol can be driven directly from integration tests. Attaching for real
-//! needs a console; the protocol does not, which is what makes the
+//! needs a terminal; the protocol does not, which is what makes the
 //! detach/reattach behaviour testable in CI.
 //!
 //! # Architecture
 //!
 //! ```text
-//!   wmux new ──spawns──> wmux server (DETACHED_PROCESS, no console)
+//!   wmux new ──spawns──> wmux server (no terminal of its own)
 //!                             │
-//!                             ├── ConPTY ──> pwsh.exe
-//!                             ├── wmux-panes.dll (ShojiTty: screen models, drawing, input)
-//!                             └── named pipe ──< wmux attach (any terminal)
+//!                             ├── pseudoconsole (ConPTY, or a Unix pty) ──> the shell
+//!                             ├── the panes library (ShojiTty: screen models, drawing, input)
+//!                             └── named pipe / Unix socket ──< wmux attach (any terminal)
 //! ```
 //!
-//! The server keeps a terminal model of every pane because ConPTY only ever
-//! hands out a *stream*. Once bytes have gone by there is no way to ask
-//! Windows what the screen looks like now, so the server's UI (ShojiTty, in
-//! `wmux-panes.dll`) replays the stream into a screen model per pane, draws
-//! each new client from it, and answers `capture` from it.
+//! The server keeps a terminal model of every pane because a pseudoconsole
+//! only ever hands out a *stream*. Once bytes have gone by there is no way
+//! to ask what the screen looks like now, so the server's UI (ShojiTty, in
+//! the panes library) replays the stream into a screen model per pane,
+//! draws each new client from it, and answers `capture` from it.
+
+/// What wmux does differently on each system: `src/windows/` or
+/// `src/unix/`, with a module of the same name in each for what every
+/// system needs.
+#[cfg_attr(windows, path = "windows/mod.rs")]
+#[cfg_attr(unix, path = "unix/mod.rs")]
+mod platform;
+
+#[cfg(windows)]
+pub use platform::{default_host, handoff};
+pub use platform::{legacy, pipe};
 
 pub mod buffers;
 pub mod client;
@@ -27,14 +39,10 @@ pub mod client_ui;
 pub mod commands;
 pub mod config;
 pub mod console;
-pub mod default_host;
 pub mod format;
-pub mod handoff;
 pub mod keys;
 pub mod launch;
 pub mod layout;
-pub mod legacy;
-pub mod pipe;
 pub mod protocol;
 pub mod run;
 pub mod server;

@@ -10,8 +10,8 @@ use anyhow::{bail, Context, Result};
 /// Prefix shared by every wmux pipe, before the SID.
 const PIPE_PREFIX: &str = "wmux";
 
-/// Directory that Windows exposes the named pipe filesystem under.
-const PIPE_DIR: &str = r"\\.\pipe\";
+pub use crate::platform::user::current_user_sid;
+use crate::platform::user::{answers, pipe_dir};
 
 /// Longest session name we accept. Pipe names may be up to 256 characters
 /// total and the SID eats a chunk of that, so we stay well clear.
@@ -43,7 +43,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 /// Builds the full pipe path for a session belonging to the given user SID.
 pub fn pipe_path_for(sid: &str, name: &str) -> String {
-    format!("{PIPE_DIR}{}", pipe_leaf_for(sid, name))
+    format!("{}{}", pipe_dir(), pipe_leaf_for(sid, name))
 }
 
 /// Builds the full pipe path for a session belonging to the current user.
@@ -103,7 +103,25 @@ fn server_pipe_leaf_for(sid: &str) -> String {
 
 /// The full path of the server's own pipe, for the given user SID.
 pub fn server_pipe_path_for(sid: &str) -> String {
-    format!("{PIPE_DIR}{}", server_pipe_leaf_for(sid))
+    format!("{}{}", pipe_dir(), server_pipe_leaf_for(sid))
+}
+
+/// The names in the pipe directory. A directory that does not exist (no
+/// server has made it yet) holds none.
+fn pipe_directory_names() -> Result<Vec<String>> {
+    let dir = pipe_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("failed to list {dir}")),
+    };
+    Ok(entries
+        .flatten()
+        // Pipe names are almost always ASCII; skip anything that is not
+        // valid UTF-16-to-UTF-8 rather than failing the whole listing.
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|leaf| answers(&dir, leaf))
+        .collect())
 }
 
 /// The full path of the current user's server's own pipe.
@@ -115,11 +133,7 @@ pub fn server_pipe_path() -> Result<String> {
 /// [`session_exists`] gives.
 pub fn server_running() -> Result<bool> {
     let leaf = server_pipe_leaf_for(&current_user_sid()?);
-    let entries = std::fs::read_dir(PIPE_DIR)
-        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
-    Ok(entries
-        .flatten()
-        .any(|entry| entry.file_name().to_str() == Some(leaf.as_str())))
+    Ok(pipe_directory_names()?.contains(&leaf))
 }
 
 /// Recovers a session name from a pipe leaf name, if it belongs to `sid`.
@@ -138,22 +152,10 @@ pub fn session_name_from_leaf(sid: &str, leaf: &str) -> Option<String> {
 /// pipe disappears and it stops showing up here.
 pub fn list_sessions() -> Result<Vec<String>> {
     let sid = current_user_sid()?;
-    let entries = std::fs::read_dir(PIPE_DIR)
-        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
-
-    let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let leaf = entry.file_name();
-        let leaf = match leaf.to_str() {
-            Some(s) => s,
-            // Pipe names are almost always ASCII; skip anything that is not
-            // valid UTF-16-to-UTF-8 rather than failing the whole listing.
-            None => continue,
-        };
-        if let Some(name) = session_name_from_leaf(&sid, leaf) {
-            names.push(name);
-        }
-    }
+    let mut names: Vec<String> = pipe_directory_names()?
+        .iter()
+        .filter_map(|leaf| session_name_from_leaf(&sid, leaf))
+        .collect();
     names.sort();
     names.dedup();
     Ok(names)
@@ -212,67 +214,6 @@ pub fn next_free_name() -> Result<String> {
     unreachable!("the loop above returns for some n")
 }
 
-/// The string form of the current process token's user SID, e.g. `S-1-5-21-...`.
-#[cfg(windows)]
-pub fn current_user_sid() -> Result<String> {
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            bail!(
-                "OpenProcessToken failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        // First call sizes the buffer, second call fills it.
-        let mut needed: u32 = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut buf = vec![0u8; needed as usize];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
-        CloseHandle(token);
-        if ok == 0 {
-            bail!(
-                "GetTokenInformation(TokenUser) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut wide: *mut u16 = ptr::null_mut();
-        if ConvertSidToStringSidW(token_user.User.Sid, &mut wide) == 0 {
-            bail!(
-                "ConvertSidToStringSidW failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let mut len = 0usize;
-        while *wide.add(len) != 0 {
-            len += 1;
-        }
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
-        LocalFree(wide.cast());
-        Ok(sid)
-    }
-}
-
-#[cfg(not(windows))]
-pub fn current_user_sid() -> Result<String> {
-    bail!("wmux only runs on Windows")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,7 +264,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             pipe_path_for(SID, SESSION),
-            format!(r"\\.\pipe\wmux.{SID}.{server}{SESSION}")
+            format!(r"{}wmux.{SID}.{server}{SESSION}", pipe_dir())
         );
     }
 

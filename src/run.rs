@@ -184,7 +184,30 @@ pub fn run(
 
     let result = wait_for_result(&artifacts, timeout);
     artifacts.cleanup();
-    result
+    result.map_err(|error| match started_without_powershell(session_name) {
+        Some(program) => error.context(format!(
+            "session {session_name:?} started {program:?}, not PowerShell, and run types \
+             PowerShell: start pwsh in it, or start a session with `wmux new -s <name> pwsh`"
+        )),
+        None => error,
+    })
+}
+
+/// The program the pane `run` typed into was started with, when that was
+/// not PowerShell: a session's shell is the system's, which is PowerShell
+/// on Windows only. The program may have started PowerShell since, so this
+/// only explains a run that did not finish.
+fn started_without_powershell(session_name: &str) -> Option<String> {
+    let tree = client::tree(session_name).ok()?;
+    let window = tree.windows.iter().find(|window| window.current)?;
+    let pane = window.panes.iter().find(|pane| pane.active)?;
+    (!is_powershell(&pane.command)).then(|| pane.command.clone())
+}
+
+/// Whether a pane's command line starts PowerShell.
+fn is_powershell(command: &str) -> bool {
+    let program = crate::tmux::window_name(command).to_lowercase();
+    program == "pwsh" || program == "powershell"
 }
 
 fn wait_for_result(artifacts: &Artifacts, timeout: Duration) -> Result<String> {
@@ -260,6 +283,21 @@ mod tests {
             ps_single_quote("';Remove-Item C:\\ -Recurse;'"),
             "''';Remove-Item C:\\ -Recurse;'''"
         );
+    }
+
+    #[test]
+    fn powershell_is_known_by_its_program_whatever_its_path() {
+        for command in [
+            "pwsh -NoLogo",
+            "/opt/homebrew/bin/pwsh",
+            r"C:\Program Files\PowerShell\7\pwsh.exe -NoLogo",
+            "powershell.exe",
+        ] {
+            assert!(is_powershell(command), "{command}");
+        }
+        for command in ["/bin/zsh", "bash -l", "cmd.exe", "pwsh-preview-not"] {
+            assert!(!is_powershell(command), "{command}");
+        }
     }
 
     #[test]

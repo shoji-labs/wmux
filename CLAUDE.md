@@ -137,12 +137,12 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | File | Responsibility |
 |---|---|
 | `src/protocol.rs` | Length-prefixed frame codec. Hand-rolled; no serde. |
-| `src/pipe.rs` | Named pipe listener and connection, overlapped I/O. |
+| `src/windows/`, `src/unix/` | What each system does its own way, as `crate::platform`: `console`, `library` (loading the panes library), `pipe` (named pipes / Unix sockets), `process` (the detached server, the default shell, the log directory), `user`, `legacy`. A module of one name in each; Windows alone has `handoff` and `default_host`. Shared code holds no platform logic. |
 | `src/session.rs` | Name validation, pipe paths, discovery, user SID. |
 | `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY; its screen is the UI's) or `Backend::Legacy`, client fanout. |
-| `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
-| `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
-| `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
+| `src/windows/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
+| `src/windows/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
+| `src/windows/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
 | `src/layout.rs` | tmux's layout cells: how a window is divided among its panes and the pane beside another. |
 | `src/server_ui.rs` | Loads `wmux-panes.dll`; the calls into the UI and the `Server` callbacks it makes back. |
 | `panes/` | `wmux-panes.dll`: the server's ShojiTty application (NuGet `ShojiTty.*`), compiled ahead of time with C exports. One view per attached client: panes, borders, status line, prefix keys. Also the attach client's terminal (`ClientExports.cs`: ShojiTty's `ConsoleRelay`). `build.rs` publishes it beside the exe. |
@@ -601,6 +601,64 @@ report at https://www.microsoft.com/en-us/wdsi/filesubmission.
 Individual developers are eligible for Artifact Signing; the old requirement
 for three years of company trading history was dropped. Identity validation
 needs a government photo ID and a matching selfie.
+
+## macOS and Linux
+
+wmux builds and runs its server on macOS and Linux (started 2026-12-17,
+branch `feat/unix-support`). Sessions, `ls`, `send-keys`, `capture-pane`,
+`kill-*` and `attach` work on a Mac. `attach` uses ShojiTty's
+`ConsoleRelay`, on Unix since ShojiTty 0.24.0. ShojiTty has no
+Windows-only API: what wmux needs from the terminal is added there for
+every system, never worked around in wmux.
+
+**Never assume Windows.** A default, a path, a help text or a guard such
+as `OperatingSystem.IsWindows()` that holds only there is a bug.
+
+- **Layout.** Platform code lives in `src/windows/` and `src/unix/`,
+  as `crate::platform`; never inline in shared code.
+- **Transport.** `unix/pipe.rs` gives named pipes' API over Unix domain
+  sockets in `$TMUX_TMPDIR` (or `/tmp`) `/wmux-<uid>/`, a directory only
+  the user can enter; a name owned by another user is refused. The uid
+  plays the SID's part in every name. Not `$TMPDIR`: on macOS it is too
+  long for the 104 bytes a socket address holds.
+- **A socket's file outlives its server**, where a pipe goes with its
+  last handle. Discovery (`platform::user::answers`) counts a name only when a
+  connection to it succeeds, and `bind` takes over a name nobody answers
+  on. Connecting is harmless here: the Windows rule against probing a
+  pipe does not apply to a socket.
+- **The server is started with `setsid`**, as tmux's is: no controlling
+  terminal, so closing the terminal sends it no `SIGHUP`.
+- **The default shell is tmux's**: `WMUX_SHELL`, `SHELL`, `/bin/sh`.
+  The log (`WMUX_LOG`) is `~/Library/Logs/wmux` on macOS,
+  `/wmux` on Linux. `run` types PowerShell, so it needs
+  pwsh in the pane; when it times out in a pane started with another
+  shell, its error says so (`run::started_without_powershell`).
+- **Releases** attach `wmux-<ver>-{macos,linux}-{x64,arm64}.tar.gz`:
+  `wmux` and the panes library, no `tmux` program (these systems have
+  tmux's own). Intel macOS is cross-compiled on the Apple Silicon runner;
+  each Linux architecture builds on its own runner (NativeAOT needs the
+  target's system libraries). CI builds all four.
+- **`--legacy` and the default-terminal handoff are Windows-only.**
+  `unix/legacy.rs` stands in for `windows/legacy.rs`: its `Legacy` has no
+  values, so the server's `Backend::Legacy` arms compile and never run.
+- **`build.rs` publishes `wmux-panes.dylib` / `.so`** with NativeAOT for
+  `osx-*` / `linux-*`; `unix/library.rs` loads it with `dlopen`.
+
+**pwsh's prompt is not readiness on Unix.** Keys that arrive before
+PSReadLine puts the terminal in raw mode have their Enter turned into a
+line feed (`ICRNL`), which PSReadLine takes as a second line of the same
+command: it never runs. Windows queues keys as records, so it never shows
+there. The e2e tests wait with `wait_for_pwsh`, which runs a probe. The
+e2e tests' idle program is `IDLE` (`cmd.exe` / `sh`); never write
+`cmd.exe` or cmd syntax into a test that is not Windows-only.
+
+Test on the Mac with `ssh mac` (its login shell is pwsh): copy the tree to
+`/tmp/wmux-unix` and build with `CARGO_TARGET_DIR=/tmp/wmux-target`. Copy
+with `tar` over ssh, not `scp`: Windows scp fails on OneDrive's reparse
+points and leaves directories unwritable. Run the tests with
+`$env:SHELL="/bin/zsh"`: CI's runners have bash or zsh, and a pwsh
+`SHELL` hides a test that runs PowerShell through the default shell
+(`run-shell`, `if-shell`); write those with `echo`, which every shell has.
 
 ## ARM64
 

@@ -37,6 +37,10 @@ winresource = "0.1"
 # no screen model: the UI (ShojiTty, in wmux-panes.dll) does.
 vt100 = "0.18"
 
+[target.'cfg(unix)'.dependencies]
+# getuid, setsid, dlopen and a socket peer's process id.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [

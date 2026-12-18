@@ -8,6 +8,11 @@ permissions:
   contents: write
   pull-requests: write
 
+# Every step is pwsh, on Windows, Linux and macOS alike.
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   release-please:
     name: Release PR / tag
@@ -82,7 +87,6 @@ jobs:
       # A cross-compile that silently fell back to the host target would ship
       # an x64 binary in the arm64 zip. Read the PE header and refuse.
       - name: Verify architecture
-        shell: pwsh
         run: |
           foreach ($file in $env:EXE, $env:TMUX_EXE, $env:PANES) {
             $bytes = [IO.File]::ReadAllBytes($file)
@@ -94,7 +98,6 @@ jobs:
 
       # The zip has no installer to bring the VC++ runtime (.cargo/config.toml).
       - name: Verify the C runtime is linked in
-        shell: pwsh
         run: |
           foreach ($file in $env:EXE, $env:TMUX_EXE) {
             $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file))
@@ -107,19 +110,18 @@ jobs:
       # release is signed automatically.
       - name: Check for signing credentials
         id: signing
-        shell: bash
         env:
           TENANT: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
           CLIENT: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
           SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
           ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT_NAME }}
         run: |
-          if [ -n "$TENANT" ] && [ -n "$CLIENT" ] && [ -n "$SECRET" ] && [ -n "$ACCOUNT" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Azure Artifact Signing is not configured; shipping an unsigned build." >&2
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
+          if ($env:TENANT -and $env:CLIENT -and $env:SECRET -and $env:ACCOUNT) {
+            'ready=true' >> $env:GITHUB_OUTPUT
+          } else {
+            '::notice::Azure Artifact Signing is not configured; shipping an unsigned build.'
+            'ready=false' >> $env:GITHUB_OUTPUT
+          }
 
       # Signs the executable *before* it is zipped, so the signature travels
       # with the binary that users actually run. Signing the archive instead
@@ -147,7 +149,6 @@ jobs:
 
       - name: Verify signature
         if: steps.signing.outputs.ready == 'true'
-        shell: pwsh
         run: |
           foreach ($file in $env:EXE, $env:TMUX_EXE, $env:PANES) {
             $sig = Get-AuthenticodeSignature $file
@@ -158,7 +159,6 @@ jobs:
           }
 
       - name: Package
-        shell: pwsh
         run: |
           $version = '${{ needs.release-please.outputs.version }}'
           # The architecture in the name is what winget-releaser reads to
@@ -168,10 +168,91 @@ jobs:
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Attach to release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload '${{ needs.release-please.outputs.tag_name }}' $env:ZIP --clobber
+
+  # macOS and Linux: wmux and its panes library in a tar.gz each, which
+  # winget's installers-regex (zip) leaves alone. No tmux program: these
+  # systems have tmux's own.
+  build-unix:
+    name: Build release artifact (${{ matrix.system }}-${{ matrix.arch }})
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - system: macos
+            arch: arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            library: wmux-panes.dylib
+            machine: arm64
+          # NativeAOT compiles for the other Mac architecture too.
+          - system: macos
+            arch: x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            library: wmux-panes.dylib
+            machine: x86_64
+          # Each Linux architecture on its own: NativeAOT cannot cross-compile
+          # there without the other architecture's system libraries.
+          - system: linux
+            arch: x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            library: wmux-panes.so
+            machine: x86-64
+          - system: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            library: wmux-panes.so
+            machine: aarch64
+    env:
+      EXE: target/${{ matrix.target }}/release/wmux
+      PANES: target/${{ matrix.target }}/release/${{ matrix.library }}
+      WMUX_REQUIRE_PANES: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      # A build that fell back to the runner's own architecture would ship
+      # the wrong binary under this name.
+      - name: Verify architecture
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($path in $env:EXE, $env:PANES) {
+            $kind = file -b $path
+            "${path}: $kind"
+            if ($kind -notmatch '${{ matrix.machine }}') { throw "expected ${{ matrix.machine }} in $path" }
+          }
+
+      - name: Package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '${{ needs.release-please.outputs.version }}'
+          $name = "wmux-$version-${{ matrix.system }}-${{ matrix.arch }}"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item $env:EXE, $env:PANES, README.md, LICENSE $name
+          tar -czf "$name.tar.gz" $name
+          "ARCHIVE=$name.tar.gz" >> $env:GITHUB_ENV
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload '${{ needs.release-please.outputs.tag_name }}' $env:ARCHIVE --clobber
 
   # release-please makes the release a draft, and the build attaches the zips
   # to it. Here it goes public as a prerelease, not the latest release, and
@@ -179,7 +260,7 @@ jobs:
   # latest release when winget validates that pull request (winget-status.yml).
   winget:
     name: Publish to winget
-    needs: [release-please, build]
+    needs: [release-please, build, build-unix]
     # Without WINGET_TOKEN the draft is simply published, so the release itself
     # never fails just because winget publishing is not set up yet.
     if: needs.release-please.outputs.release_created == 'true'
@@ -196,22 +277,22 @@ jobs:
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
-          if [ -z "$WINGET_TOKEN" ]; then
-            echo "WINGET_TOKEN is not set; skipping the winget submission." >&2
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
+          if (-not $env:WINGET_TOKEN) {
+            '::notice::WINGET_TOKEN is not set; skipping the winget submission.'
+            'ready=false' >> $env:GITHUB_OUTPUT
+          } else {
+            'ready=true' >> $env:GITHUB_OUTPUT
+          }
 
       - name: Publish the release
         if: steps.gate.outputs.ready != 'true'
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+        run: gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
 
       # winget downloads the zips while it validates the pull request, and a
       # draft's are not public: the release goes out as a prerelease first.
       - name: Publish as a prerelease
         if: steps.gate.outputs.ready == 'true'
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+        run: gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false
 
       # WinGet Releaser is the community-standard publisher and is what most
       # winget-pkgs PRs are generated by. It handles forking, branching, the
@@ -243,7 +324,6 @@ jobs:
       # the tmux command.
       - name: List tmux.exe beside wmux.exe in the manifest
         if: steps.gate.outputs.ready == 'true'
-        shell: pwsh
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
           PR_URL: ${{ steps.submit.outputs.pr-url }}
@@ -254,7 +334,6 @@ jobs:
       # request is closed, with a link to this one, and its release says so.
       - name: Link the pull request and close the ones it supersedes
         if: steps.gate.outputs.ready == 'true'
-        shell: pwsh
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
           PR_URL: ${{ steps.submit.outputs.pr-url }}
