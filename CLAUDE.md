@@ -611,6 +611,14 @@ as `OperatingSystem.IsWindows()` that holds only there is a bug.
 - **`build.rs` publishes `wmux-panes.dylib` / `.so`** with NativeAOT for
   `osx-*` / `linux-*`; `unix/library.rs` loads it with `dlopen`.
 
+**pwsh's prompt is not readiness on Unix.** Keys that arrive before
+PSReadLine puts the terminal in raw mode have their Enter turned into a
+line feed (`ICRNL`), which PSReadLine takes as a second line of the same
+command: it never runs. Windows queues keys as records, so it never shows
+there. The e2e tests wait with `wait_for_pwsh`, which runs a probe. The
+e2e tests' idle program is `IDLE` (`cmd.exe` / `sh`); never write
+`cmd.exe` or cmd syntax into a test that is not Windows-only.
+
 Test on the Mac with `ssh mac` (its login shell is pwsh): `scp` the tree to
 `/tmp/wmux-unix` and build with `CARGO_TARGET_DIR=/tmp/wmux-target`.
 

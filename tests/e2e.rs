@@ -56,7 +56,31 @@ impl Drop for TestSession {
 // The child is handed to `TestSession`, whose Drop kills and reaps it on every
 // exit path. Clippy cannot see across the move.
 fn start_session(tag: &str) -> TestSession {
-    start_session_with(tag, &[], &["pwsh.exe", "-NoLogo", "-NoProfile"])
+    start_session_with(tag, &[], &["pwsh", "-NoLogo", "-NoProfile"])
+}
+
+/// Waits until the session's pwsh reads what is typed. Its prompt is not
+/// enough on macOS and Linux: keys that arrive before PSReadLine puts the
+/// terminal in raw mode have their Enter turned into a line feed, which
+/// PSReadLine takes as a second line of the same command, so the command
+/// never runs. tmux's sessions do the same. A probe that runs proves the
+/// shell reads keys; one that does not is abandoned with Ctrl-C.
+fn wait_for_pwsh(name: &str) {
+    const PROBES: u32 = 5;
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    wmux::client::capture_wait(name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    if cfg!(windows) {
+        return;
+    }
+    for probe in 0..PROBES {
+        // Built at run time, so the echo of the probe never matches.
+        wmux::client::send_keys(name, &format!("'READ'+'Y{probe}'\r")).unwrap();
+        if wmux::client::capture_wait(name, &format!("READY{probe}"), PROBE_TIMEOUT).is_ok() {
+            return;
+        }
+        wmux::client::send_keys(name, "\x03").unwrap();
+    }
+    panic!("pwsh in {name} never ran what was typed");
 }
 
 fn start_session_with(tag: &str, server_args: &[&str], command: &[&str]) -> TestSession {
@@ -309,7 +333,7 @@ fn shell_state_persists_across_separate_send_and_capture_calls() {
     // do it, and the shell's variables have to survive between them.
     let session = start_session("state");
 
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     wmux::client::send_keys(&session.name, "$demo = 6 * 7\r").expect("assign a variable");
     // A fresh connection, as if from a completely separate invocation.
@@ -328,7 +352,7 @@ fn shell_state_persists_across_separate_send_and_capture_calls() {
 #[test]
 fn capture_does_not_register_as_an_attached_client() {
     let session = start_session("captureonly");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     let conn = connect(&session.name);
     ClientMsg::Info.write_to(&mut &*conn).expect("send info");
@@ -377,7 +401,7 @@ fn wmux_command(arguments: &[&str]) -> (bool, String, String) {
 #[test]
 fn tmux_targets_and_formats_describe_a_session_its_window_and_its_pane() {
     let session = start_session("formats");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
     let name = session.name.as_str();
     let pane = format!("{name}:0.0");
     let size = format!("{COLS}x{ROWS}");
@@ -419,7 +443,7 @@ fn tmux_targets_and_formats_describe_a_session_its_window_and_its_pane() {
 #[test]
 fn a_session_tells_its_program_it_runs_under_tmux() {
     let session = start_session("tmuxenv");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
     let marker = "under-tmux";
     let command = format!(
         "if ($env:TMUX -and $env:TMUX_PANE -and $env:TERM_PROGRAM -eq 'tmux' -and $env:TERM_PROGRAM_VERSION) {{ '{marker}' }}"
@@ -442,7 +466,7 @@ fn run_returns_the_pipeline_as_json_not_a_screen_scrape() {
     use wmux::run::{self, Format};
 
     let session = start_session("runjson");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     let json = run::run(
         &session.name,
@@ -467,7 +491,7 @@ fn run_survives_output_far_wider_than_the_terminal() {
     // 4000 characters on an 80-column screen. A screen scrape would return
     // this wrapped across 50 rows, and most of it would have scrolled away.
     let session = start_session("runwide");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     let text = run::run(
         &session.name,
@@ -490,7 +514,7 @@ fn run_reports_a_failing_command_without_killing_the_session() {
     use wmux::run::{self, Format};
 
     let session = start_session("runerr");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     let json = run::run(
         &session.name,
@@ -517,6 +541,10 @@ fn run_reports_a_failing_command_without_killing_the_session() {
 }
 
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
+)]
 fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
     // A session's ConPTY *is* a real console, so wmux can host its own client
     // and exercise the whole key path: input bytes -> conhost key records ->
@@ -574,6 +602,10 @@ fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
 }
 
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
+)]
 fn a_lone_prefix_is_swallowed_rather_than_reaching_the_shell() {
     // If the prefix leaked through, PSReadLine would act on it. Sending the
     // prefix followed by Enter must leave the command line untouched, so the
@@ -616,6 +648,10 @@ fn a_lone_prefix_is_swallowed_rather_than_reaching_the_shell() {
 }
 
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
+)]
 fn detach_from_outside_works_without_any_keyboard() {
     // The escape hatch: if the prefix key cannot be delivered at all, a second
     // terminal can still free the attached client.
@@ -654,6 +690,10 @@ fn detach_from_outside_works_without_any_keyboard() {
 }
 
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
+)]
 fn bare_wmux_detach_inside_a_session_detaches_it() {
     // Typing `wmux detach` at a session's own prompt should do what the prefix
     // key does. The session server exports WMUX_SESSION, so the command can
@@ -724,7 +764,7 @@ fn keys(specs: &[&str]) -> Vec<wmux::keys::Key> {
 #[test]
 fn named_keys_reach_a_conpty_session_as_vt() {
     let session = start_session("ptykeys");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     // Type a command, then take it apart with editing keys: Home and Delete
     // only work if they arrive as the escape sequences PSReadLine expects.
@@ -742,7 +782,7 @@ fn named_keys_reach_a_conpty_session_as_vt() {
 #[test]
 fn a_conpty_snapshot_carries_colours_and_scrollback() {
     let session = start_session("ptysnap");
-    wmux::client::capture_wait(&session.name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    wait_for_pwsh(&session.name);
 
     // Enough lines to push the first ones into scrollback, then one coloured.
     wmux::client::send_keys(
@@ -781,10 +821,12 @@ fn resizing_without_attaching_changes_the_reported_size() {
 
 // --- legacy console sessions ----------------------------------------------
 
+#[cfg(windows)]
 fn start_legacy(tag: &str, command: &[&str]) -> TestSession {
     start_session_with(tag, &["--legacy"], command)
 }
 
+#[cfg(windows)]
 #[test]
 fn a_legacy_session_runs_in_a_real_console_and_can_be_typed_into() {
     let session = start_legacy("legacytype", &["cmd.exe", "/k", "prompt", "LEGACY$G"]);
@@ -814,6 +856,7 @@ fn a_legacy_session_runs_in_a_real_console_and_can_be_typed_into() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn a_legacy_snapshot_reads_attributes_straight_from_the_console() {
     let session = start_legacy("legacysnap", &["cmd.exe", "/k", "prompt", "LEGACY$G"]);
@@ -833,6 +876,7 @@ fn a_legacy_snapshot_reads_attributes_straight_from_the_console() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn named_keys_reach_a_legacy_console_as_key_records() {
     let session = start_legacy("legacykeys", &["cmd.exe", "/k", "prompt", "LEGACY$G"]);
@@ -849,6 +893,7 @@ fn named_keys_reach_a_legacy_console_as_key_records() {
     assert!(!screen.contains("garbageecho"), "{screen}");
 }
 
+#[cfg(windows)]
 #[test]
 fn a_legacy_session_can_be_resized_and_refuses_impossible_sizes() {
     let session = start_legacy("legacyresize", &["cmd.exe", "/k"]);
@@ -865,6 +910,7 @@ fn a_legacy_session_can_be_resized_and_refuses_impossible_sizes() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn attaching_to_a_legacy_session_is_refused_with_an_explanation() {
     let session = start_legacy("legacyattach", &["cmd.exe", "/k"]);
@@ -881,6 +927,7 @@ fn attaching_to_a_legacy_session_is_refused_with_an_explanation() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn killing_a_legacy_session_takes_the_program_with_it() {
     let marker = format!("wmuxkill{}", std::process::id());
@@ -949,7 +996,7 @@ fn a_failed_program_is_kept_with_its_last_screen_until_killed() {
     let session = start_session_with(
         "keepfail",
         &["--keep-failed"],
-        &["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", &script],
+        &["pwsh", "-NoLogo", "-NoProfile", "-Command", &script],
     );
 
     assert_eq!(wait_for_exit_code(&session.name, SHELL_TIMEOUT), exit_code);
@@ -1010,7 +1057,7 @@ fn a_program_that_succeeds_is_not_kept() {
     let session = start_session_with(
         "keepok",
         &["--keep-failed"],
-        &["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", "exit 0"],
+        &["pwsh", "-NoLogo", "-NoProfile", "-Command", "exit 0"],
     );
     assert!(
         wait_until_gone(&session.name, SHELL_TIMEOUT),
@@ -1025,7 +1072,7 @@ fn killing_a_running_program_is_not_kept_as_a_failure() {
     let session = start_session_with(
         "keepkill",
         &["--keep-failed"],
-        &["pwsh.exe", "-NoLogo", "-NoProfile", "-NoExit"],
+        &["pwsh", "-NoLogo", "-NoProfile", "-NoExit"],
     );
     ClientMsg::Kill
         .write_to(&mut &*connect(&session.name))
@@ -1094,7 +1141,52 @@ impl Drop for TestServer {
     }
 }
 
-const IDLE_PROGRAM: [&str; 1] = ["cmd.exe"];
+/// A program that sits at its prompt: the system's own small shell.
+#[cfg(windows)]
+const IDLE: &str = "cmd.exe";
+#[cfg(not(windows))]
+const IDLE: &str = "sh";
+const IDLE_PROGRAM: [&str; 1] = [IDLE];
+/// The name tmux gives IDLE's window, its program's.
+#[cfg(windows)]
+const IDLE_WINDOW: &str = "cmd";
+#[cfg(not(windows))]
+const IDLE_WINDOW: &str = "sh";
+/// What IDLE's prompt ends with.
+#[cfg(windows)]
+const IDLE_PROMPT: &str = ">";
+#[cfg(not(windows))]
+const IDLE_PROMPT: &str = "$";
+
+/// IDLE's command to print the pane it was told.
+#[cfg(windows)]
+const SHOW_PANE: &str = "echo PANE=%TMUX_PANE%";
+#[cfg(not(windows))]
+const SHOW_PANE: &str = "echo PANE=$TMUX_PANE";
+/// SHOW_PANE, then the directory.
+#[cfg(windows)]
+const SHOW_PANE_AND_CD: &str = "echo PANE=%TMUX_PANE% & cd";
+#[cfg(not(windows))]
+const SHOW_PANE_AND_CD: &str = "echo PANE=$TMUX_PANE; pwd";
+
+/// IDLE, printing `text` before its first prompt.
+fn idle_after_echo(text: &str) -> [String; 3] {
+    if cfg!(windows) {
+        [IDLE.into(), "/k".into(), format!("echo {text}")]
+    } else {
+        [
+            IDLE.into(),
+            "-c".into(),
+            format!("echo {text}; exec {IDLE}"),
+        ]
+    }
+}
+
+/// Window flags as `list-windows` gives them, with IDLE's window name for
+/// `cmd`.
+fn idle_named<const N: usize>(flags: [&str; N]) -> [String; N] {
+    flags.map(|flags| flags.replace("cmd", IDLE_WINDOW))
+}
 const SERVER_AND_IDS: &str = "#{pid} #{session_id} #{window_id} #{pane_id}";
 
 #[test]
@@ -1137,6 +1229,13 @@ fn sessions_share_one_server_that_ends_with_the_last_of_them() {
     assert_ne!(new_server_pid, server_pid);
 }
 
+/// IDLE's arguments to print the pane and the server it was told, then its
+/// directory.
+#[cfg(windows)]
+const SHOW_PANE_AND_DIRECTORY: [&str; 2] = ["/k", "echo PANE=%TMUX_PANE% TMUX=%TMUX% & cd"];
+#[cfg(not(windows))]
+const SHOW_PANE_AND_DIRECTORY: [&str; 2] = ["-c", "echo PANE=$TMUX_PANE TMUX=$TMUX; pwd; exec sh"];
+
 #[test]
 fn a_program_starts_in_its_clients_directory_and_is_told_its_pane() {
     let server = TestServer::named("where");
@@ -1155,9 +1254,9 @@ fn a_program_starts_in_its_clients_directory_and_is_told_its_pane() {
         &[
             "-c",
             &directory.to_string_lossy(),
-            "cmd.exe",
-            "/k",
-            "echo PANE=%TMUX_PANE% TMUX=%TMUX% & cd",
+            IDLE,
+            SHOW_PANE_AND_DIRECTORY[0],
+            SHOW_PANE_AND_DIRECTORY[1],
         ],
     );
 
@@ -1226,6 +1325,7 @@ fn a_program_that_cannot_start_is_reported_by_the_command_that_asked() {
     assert!(!server.has_session(&name));
 }
 
+#[cfg(windows)]
 #[test]
 fn a_legacy_session_lives_in_the_server_with_ids_of_its_own() {
     let server = TestServer::named("legacy");
@@ -1284,7 +1384,7 @@ fn buffers_are_set_listed_shown_pasted_and_deleted_from_the_command_line() {
         ]);
         assert!(appeared, "{text:?} never showed: {error}\n{screen}");
     };
-    wait_for(">");
+    wait_for(IDLE_PROMPT);
     let ok = |args: &[&str]| {
         let (done, out, error) = server.wmux(args);
         assert!(done, "{args:?} failed: {error}");
@@ -1354,6 +1454,31 @@ fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
     assert_eq!(ok(&["show-buffer", "-b", "chosen"]), "otherwise");
 }
 
+#[cfg(not(windows))]
+#[test]
+fn a_new_session_runs_the_shell_shell_names() {
+    // As tmux's do: WMUX_SHELL first, then SHELL.
+    const SHELL: &str = "/bin/sh";
+    let server = TestServer::named("shell");
+    let name = format!("shell-{}", std::process::id());
+    let started = Command::new(wmux_exe())
+        .env("SHELL", SHELL)
+        .env_remove("WMUX_SHELL")
+        .args(["-L", &server.socket, "new-session", "-d", "-s", &name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run wmux new-session");
+    assert!(started.success(), "could not start {name}");
+    let program = server.describe(&name, "#{pane_start_command}");
+    assert!(
+        program.contains(SHELL),
+        "the session runs {program:?}, not {SHELL}"
+    );
+}
+
+#[cfg(windows)]
 #[test]
 fn a_new_session_runs_powershell_whatever_shell_names() {
     // Git Bash and Claude Code set SHELL to bash; wmux's sessions (and `run`)
@@ -1463,10 +1588,10 @@ fn a_session_holds_windows_that_are_opened_selected_renamed_and_killed() {
     let flags = || windows(&server, &name, WINDOW_AND_FLAGS);
 
     let (opened, place, error) =
-        server.wmux(&["new-window", "-t", &name, "-n", "logs", "-P", "cmd.exe"]);
+        server.wmux(&["new-window", "-t", &name, "-n", "logs", "-P", IDLE]);
     assert!(opened, "new-window failed: {error}");
     assert_eq!(place, at("1.0"));
-    assert_eq!(flags(), ["0:cmd-", "1:logs*"]);
+    assert_eq!(flags(), idle_named(["0:cmd-", "1:logs*"]));
 
     // A window opened with -d at an index of its own leaves the current one.
     let (_, id, _) = server.wmux(&[
@@ -1477,11 +1602,11 @@ fn a_session_holds_windows_that_are_opened_selected_renamed_and_killed() {
         "-P",
         "-F",
         "#{window_id}",
-        "cmd.exe",
+        IDLE,
     ]);
     assert_eq!(id, "@2");
-    assert_eq!(flags(), ["0:cmd-", "1:logs*", "5:cmd"]);
-    let (opened, _, error) = server.wmux(&["new-window", "-t", &at("5"), "cmd.exe"]);
+    assert_eq!(flags(), idle_named(["0:cmd-", "1:logs*", "5:cmd"]));
+    let (opened, _, error) = server.wmux(&["new-window", "-t", &at("5"), IDLE]);
     assert!(!opened);
     assert!(
         error.contains("create window failed: index 5 in use"),
@@ -1489,15 +1614,15 @@ fn a_session_holds_windows_that_are_opened_selected_renamed_and_killed() {
     );
 
     assert!(server.wmux(&["select-window", "-t", &at("0")]).0);
-    assert_eq!(flags(), ["0:cmd*", "1:logs-", "5:cmd"]);
+    assert_eq!(flags(), idle_named(["0:cmd*", "1:logs-", "5:cmd"]));
     assert!(server.wmux(&["last-window", "-t", &name]).0);
-    assert_eq!(flags(), ["0:cmd-", "1:logs*", "5:cmd"]);
+    assert_eq!(flags(), idle_named(["0:cmd-", "1:logs*", "5:cmd"]));
     assert!(server.wmux(&["next-window", "-t", &name]).0);
     assert!(server.wmux(&["next-window", "-t", &name]).0);
-    assert_eq!(flags(), ["0:cmd*", "1:logs", "5:cmd-"]);
+    assert_eq!(flags(), idle_named(["0:cmd*", "1:logs", "5:cmd-"]));
     assert!(server.wmux(&["previous-window", "-t", &name]).0);
     assert!(server.wmux(&["rename-window", "-t", &at("5"), "editor"]).0);
-    assert_eq!(flags(), ["0:cmd-", "1:logs", "5:editor*"]);
+    assert_eq!(flags(), idle_named(["0:cmd-", "1:logs", "5:editor*"]));
 
     // Keys and captures reach the window that is named, shown or not.
     let marker = format!("ONLY-IN-LOGS-{}", std::process::id());
@@ -1523,7 +1648,7 @@ fn a_session_holds_windows_that_are_opened_selected_renamed_and_killed() {
         assert!(Instant::now() < deadline, "the window never went away");
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(flags(), ["0:cmd*", "1:logs"]);
+    assert_eq!(flags(), idle_named(["0:cmd*", "1:logs"]));
     let (stepped, _, error) = server.wmux(&["last-window", "-t", &name]);
     assert!(!stepped);
     assert!(
@@ -1543,7 +1668,7 @@ fn a_window_has_a_pane_of_its_own_and_goes_when_its_program_ends() {
     let name = server.start("life", &IDLE_PROGRAM);
     let directory = std::env::temp_dir();
     let directory = directory.to_string_lossy();
-    let directory = directory.trim_end_matches('\\');
+    let directory = directory.trim_end_matches(std::path::MAIN_SEPARATOR);
 
     let (opened, _, error) = server.wmux(&[
         "new-window",
@@ -1554,7 +1679,7 @@ fn a_window_has_a_pane_of_its_own_and_goes_when_its_program_ends() {
         "told",
         "-c",
         directory,
-        "cmd.exe",
+        IDLE,
     ]);
     assert!(opened, "new-window failed: {error}");
     let told = format!("{name}:told");
@@ -1563,13 +1688,7 @@ fn a_window_has_a_pane_of_its_own_and_goes_when_its_program_ends() {
 
     assert!(
         server
-            .wmux(&[
-                "send-keys",
-                "-t",
-                &told,
-                "echo PANE=%TMUX_PANE% & cd",
-                "Enter"
-            ])
+            .wmux(&["send-keys", "-t", &told, SHOW_PANE_AND_CD, "Enter"])
             .0
     );
     let expected = format!("PANE={pane}");
@@ -1612,11 +1731,12 @@ fn an_attached_client_is_shown_the_current_window_and_only_that() {
     }
     .write_to(&mut &*conn)
     .expect("send attach");
-    wait_for_screen_text(&rx, ">", SHELL_TIMEOUT);
+    wait_for_screen_text(&rx, IDLE_PROMPT, SHELL_TIMEOUT);
 
     // A new window takes the client with it.
-    let echo = format!("echo {second_marker}");
-    let (opened, _, error) = wmux_command(&["new-window", "-t", name, "cmd.exe", "/k", &echo]);
+    let echo = idle_after_echo(&second_marker);
+    let (opened, _, error) =
+        wmux_command(&["new-window", "-t", name, &echo[0], &echo[1], &echo[2]]);
     assert!(opened, "new-window failed: {error}");
     wait_for_screen_text(&rx, &second_marker, SHELL_TIMEOUT);
 
@@ -1697,9 +1817,9 @@ fn select_layout_lays_the_panes_out_as_tmux_s_presets() {
     const PANE_AND_SIZE: &str = "#{pane_width}x#{pane_height} at #{pane_left},#{pane_top}";
     let server = TestServer::named("layout");
     // tmux's own default size, so the panes are the sizes tmux gives them.
-    let name = server.start("layout", &["-x", "80", "-y", "24", "cmd.exe"]);
+    let name = server.start("layout", &["-x", "80", "-y", "24", IDLE]);
     for _ in 0..2 {
-        let (split, _, error) = server.wmux(&["split-window", "-h", "-d", "-t", &name, "cmd.exe"]);
+        let (split, _, error) = server.wmux(&["split-window", "-h", "-d", "-t", &name, IDLE]);
         assert!(split, "split-window failed: {error}");
     }
 
@@ -1732,7 +1852,7 @@ fn panes_swap_rotate_and_zoom_from_the_command_line() {
     const PANE_ID: &str = "#{pane_id}";
     const WIDTH: &str = "#{pane_width}";
     let server = TestServer::named("swap");
-    let name = server.start("swap", &["-x", "80", "-y", "24", "cmd.exe"]);
+    let name = server.start("swap", &["-x", "80", "-y", "24", IDLE]);
     let first = server.describe(&name, PANE_ID);
     let (split, second, error) = server.wmux(&[
         "split-window",
@@ -1743,7 +1863,7 @@ fn panes_swap_rotate_and_zoom_from_the_command_line() {
         "-P",
         "-F",
         PANE_ID,
-        "cmd.exe",
+        IDLE,
     ]);
     assert!(split, "split-window failed: {error}");
     let second = second.trim().to_string();
@@ -1779,7 +1899,7 @@ fn panes_swap_rotate_and_zoom_from_the_command_line() {
 fn a_window_is_split_into_panes_that_are_selected_and_killed() {
     let server = TestServer::named("panes");
     // tmux's own default size, so the panes are the sizes tmux gives them.
-    let name = server.start("split", &["-x", "80", "-y", "24", "cmd.exe"]);
+    let name = server.start("split", &["-x", "80", "-y", "24", IDLE]);
     let first = server.describe(&name, "#{pane_id}");
     assert_eq!(
         server.describe(&name, "#{pane_width}x#{pane_height}"),
@@ -1795,7 +1915,7 @@ fn a_window_is_split_into_panes_that_are_selected_and_killed() {
         "-P",
         "-F",
         "#{pane_id}",
-        "cmd.exe",
+        IDLE,
     ]);
     assert!(split, "split-window failed: {error}");
     let second = second.trim().to_string();
@@ -1817,7 +1937,7 @@ fn a_window_is_split_into_panes_that_are_selected_and_killed() {
         "-P",
         "-F",
         "#{pane_id}",
-        "cmd.exe",
+        IDLE,
     ]);
     assert!(split, "split-window failed: {error}");
     let third = third.trim().to_string();
@@ -1847,7 +1967,7 @@ fn a_window_is_split_into_panes_that_are_selected_and_killed() {
     // Each pane is a program of its own, told which pane it is.
     assert!(
         server
-            .wmux(&["send-keys", "-t", &third, "echo PANE=%TMUX_PANE%", "Enter"])
+            .wmux(&["send-keys", "-t", &third, SHOW_PANE, "Enter"])
             .0
     );
     let expected = format!("PANE={third}");
@@ -1932,15 +2052,22 @@ fn an_attached_client_is_shown_every_pane_in_its_place() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
 
     // The new pane's program draws to the right of the line, the first
     // pane's to the left of it.
-    let echo = format!("echo {right_marker}");
-    let (split, _, error) =
-        wmux_command(&["split-window", "-h", "-t", name, "cmd.exe", "/k", &echo]);
+    let echo = idle_after_echo(&right_marker);
+    let (split, _, error) = wmux_command(&[
+        "split-window",
+        "-h",
+        "-t",
+        name,
+        &echo[0],
+        &echo[1],
+        &echo[2],
+    ]);
     assert!(split, "split-window failed: {error}");
     let screen = watch_until(
         &mut terminal,
@@ -1975,7 +2102,9 @@ fn an_attached_client_is_shown_every_pane_in_its_place() {
     let screen = watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.matches("TYPED-HERE").count() == 2,
+        // The echo and the output; keys that arrive before the shell reads
+        // them are echoed once more, by the terminal.
+        |screen| screen.matches("TYPED-HERE").count() >= 2,
         "what was typed",
     );
     assert!(
@@ -2023,7 +2152,7 @@ fn the_prefix_shows_what_the_next_key_does_and_esc_puts_it_away() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
 
@@ -2076,7 +2205,7 @@ fn a_tmux_conf_moves_the_prefix_and_binds_keys_the_menu_shows() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
 
@@ -2123,7 +2252,7 @@ fn status_options_move_the_status_line_to_the_top_and_turn_it_off() {
         watch_until(
             &mut terminal,
             &rx,
-            |screen| screen.contains('>') && check_status(screen, &status, check),
+            |screen| screen.contains(IDLE_PROMPT) && check_status(screen, &status, check),
             what,
         );
         let _ = std::fs::remove_file(&config);
@@ -2184,7 +2313,7 @@ fn display_message_and_run_shell_output_show_on_the_status_line() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
 
@@ -2239,7 +2368,7 @@ fn prefix_x_asks_before_it_kills_the_pane() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
     let typed = |bytes: &[u8]| {
@@ -2312,7 +2441,7 @@ fn prefix_bracket_enters_copy_mode_and_q_leaves_it() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
     let typed = |bytes: &[u8]| {
@@ -2370,7 +2499,7 @@ fn prefix_close_bracket_pastes_what_copy_mode_copied() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
     let typed = |bytes: &[u8]| {
@@ -2444,7 +2573,7 @@ fn prefix_q_numbers_the_panes_and_a_number_makes_its_pane_active() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
     let typed = |bytes: &[u8]| {
@@ -2514,7 +2643,7 @@ fn a_right_click_opens_tmux_s_pane_menu_whose_keys_run_it() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
 
@@ -2558,7 +2687,7 @@ fn the_prefix_and_z_zoom_the_active_pane_to_the_whole_window_and_back() {
     watch_until(
         &mut terminal,
         &rx,
-        |screen| screen.contains('>'),
+        |screen| screen.contains(IDLE_PROMPT),
         "a prompt",
     );
     let (split, _, error) = wmux_command(&["split-window", "-h", "-t", name]);

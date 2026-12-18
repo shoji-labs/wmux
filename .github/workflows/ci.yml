@@ -119,5 +119,10 @@ jobs:
       - name: Unit tests
         run: cargo test --lib --bins
 
+      # Real servers, sessions and pwsh. The attach tests wait for a ShojiTty
+      # release with its terminal relay on Unix (shoji-labs/ShojiTty#82).
+      - name: End-to-end tests
+        run: cargo test --test e2e -- --test-threads=2
+
       - name: Release build
         run: cargo build --release
