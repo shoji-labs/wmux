@@ -7,16 +7,18 @@
 //! [`Output`].
 
 use std::cell::RefCell;
+use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
 
+use crate::client::Client;
 use crate::commands::{self, CommandError, Handled, Handler as _};
 use crate::format::Variables;
 use crate::protocol::{self, BufferRequest, ServerMsg};
-use crate::{client, config, console, launch, server, session, target, tmux};
+use crate::{config, console, launch, server, session, target, tmux};
+
+pub use crate::client::Cancel;
 
 /// Default screen for a detached session. A legacy console that cannot be
 /// this large (the limit depends on the monitor and console font) is clamped
@@ -29,11 +31,11 @@ const DETACHED_SIZE: console::Size = console::Size {
 /// What a command needs from whoever runs it.
 #[derive(Clone, Debug)]
 pub struct Context {
-    /// The server (`-L`); None: `WMUX_SOCKET`, then the build's default.
+    /// The server (`-L`); None: the build's default.
     pub socket: Option<String>,
-    /// The session a command with no target acts on; None: `WMUX_SESSION`.
+    /// The session a command with no target acts on (`WMUX_SESSION`).
     pub session: Option<String>,
-    /// The pane the command runs in; None: `TMUX_PANE`.
+    /// The pane the command runs in (`TMUX_PANE`).
     pub pane: Option<u32>,
     /// Where new programs start: the caller's location.
     pub directory: PathBuf,
@@ -43,39 +45,27 @@ pub struct Context {
 }
 
 impl Context {
-    /// This process's: its current directory, its own executable, and the
-    /// environment for the rest.
+    /// This process's: its current directory, its own executable, and
+    /// `WMUX_SOCKET`, `WMUX_SESSION` and `TMUX_PANE`.
     pub fn from_process() -> Result<Context> {
         Ok(Context {
-            socket: None,
-            session: None,
-            pane: None,
+            socket: std::env::var(session::SOCKET_ENV).ok(),
+            session: session::session_from_environment(),
+            pane: session::pane_from_environment(),
             directory: std::env::current_dir().context("can't read the current directory")?,
             program: std::env::current_exe().context("can't find wmux itself")?,
             cancel: Cancel::default(),
         })
     }
 
-    fn scope(&self) -> session::Scope {
-        session::Scope {
-            socket: self.socket.clone(),
+    /// The client that asks the server for this context.
+    pub fn client(&self) -> Client {
+        Client {
+            server: session::Server::named(self.socket.as_deref()),
             session: self.session.clone(),
             pane: self.pane,
+            cancel: self.cancel.clone(),
         }
-    }
-}
-
-/// Asks a running command to stop, from any thread.
-#[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -114,7 +104,12 @@ pub fn execute(words: &[String], context: &Context, output: &mut dyn Output) -> 
         return Ok(());
     }
     let command = commands::TmuxCommand::parse(words)?;
-    with_executor(context, output, |executor| executor.handle(command))
+    let handled = with_executor(context, output, |executor| executor.handle(command));
+    // A cancelled request fails however its connection happened to end.
+    match handled {
+        Err(_) if context.cancel.is_cancelled() => Err(CommandError::Cancelled),
+        handled => handled,
+    }
 }
 
 /// Runs `run` with an executor for `context`, for what the executable does
@@ -126,14 +121,16 @@ pub fn with_executor<T>(
 ) -> T {
     let executor = Executor {
         context,
+        client: context.client(),
         output: RefCell::new(output),
     };
-    session::scoped(&context.scope(), || run(&executor))
+    run(&executor)
 }
 
 /// Runs the tmux commands for a context, its results going to an output.
 pub struct Executor<'a> {
     context: &'a Context,
+    client: Client,
     output: RefCell<&'a mut dyn Output>,
 }
 
@@ -173,8 +170,10 @@ struct NewWindowArguments {
 
 impl Executor<'_> {
     /// `words` to the server of `place`'s session, for its pane.
-    fn forward(place: &target::Place, words: &[String]) -> Handled {
-        client::pane_command(&place.session, place.pane().id, &config::join(words)).map_err(failed)
+    fn forward(&self, place: &target::Place, words: &[String]) -> Handled {
+        self.client
+            .pane_command(&place.session, place.pane().id, &config::join(words))
+            .map_err(failed)
     }
 }
 
@@ -190,6 +189,63 @@ impl Executor<'_> {
             self.output
                 .borrow_mut()
                 .row(format, &tmux::variables(place));
+        }
+    }
+
+    /// Runs `shell` to its end, and kills it if the command is cancelled
+    /// first.
+    fn finish(
+        &self,
+        shell: &mut std::process::Command,
+        line: &str,
+    ) -> Result<std::process::ExitStatus, CommandError> {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(20);
+        // What it prints is the command's output: inside another program the
+        // console is not the caller's to write to.
+        let mut child = shell
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+        let printed = [
+            child
+                .stdout
+                .take()
+                .map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+        ]
+        .map(|stream| {
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                if let Some(mut stream) = stream {
+                    let _ = stream.read_to_end(&mut text);
+                }
+                text
+            })
+        });
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|why| CommandError::Failed(format!("can't wait for {line:?}: {why}")))?
+            {
+                for reader in printed {
+                    let text = reader.join().unwrap_or_default();
+                    if !text.is_empty() {
+                        self.text(&String::from_utf8_lossy(&text));
+                    }
+                }
+                return Ok(status);
+            }
+            if self.context.cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                // A grandchild can keep the pipes open: the readers are left.
+                return Err(CommandError::Cancelled);
+            }
+            std::thread::sleep(POLL);
         }
     }
 
@@ -217,11 +273,21 @@ impl Executor<'_> {
             arguments.command,
         )?;
         if let Some(window_name) = arguments.window_name {
-            let first = client::tree(&name)?.windows.first().map(|window| window.id);
-            client::rename_window(&name, first.unwrap_or_default(), &window_name)?;
+            let first = self
+                .client
+                .tree(&name)?
+                .windows
+                .first()
+                .map(|window| window.id);
+            self.client
+                .rename_window(&name, first.unwrap_or_default(), &window_name)?;
         }
         if arguments.detached {
-            let created = place(Some(format!("={name}:")), target::Kind::Session)?;
+            let created = place(
+                &self.client,
+                Some(format!("={name}:")),
+                target::Kind::Session,
+            )?;
             self.print_formatted(&[created], "#{session_name}");
             return Ok(());
         }
@@ -233,9 +299,13 @@ impl Executor<'_> {
         let Some(format) = format else {
             return self.list_sessions_plain();
         };
-        for name in session::list_sessions()? {
+        for name in self.client.server.list_sessions()? {
             self.print_formatted(
-                &[place(Some(format!("={name}:")), target::Kind::Session)?],
+                &[place(
+                    &self.client,
+                    Some(format!("={name}:")),
+                    target::Kind::Session,
+                )?],
                 &format,
             );
         }
@@ -244,13 +314,13 @@ impl Executor<'_> {
 
     /// The sessions, as wmux lists them: name, size, state and program.
     fn list_sessions_plain(&self) -> Result<()> {
-        let names = session::list_sessions()?;
+        let names = self.client.server.list_sessions()?;
         if names.is_empty() {
             self.text("no sessions\n");
             return Ok(());
         }
         for name in names {
-            match client::query_info(&name) {
+            match self.client.query_info(&name) {
                 Ok(protocol::ServerMsg::InfoReply {
                     cols,
                     rows,
@@ -278,7 +348,7 @@ impl Executor<'_> {
         let name = match name {
             Some(name) => name,
             None => {
-                let mut names = session::list_sessions()?;
+                let mut names = self.client.server.list_sessions()?;
                 match names.len() {
                     0 => bail!("no sessions are running; start one with `wmux new`"),
                     1 => names.remove(0),
@@ -294,16 +364,16 @@ impl Executor<'_> {
 
     /// Ends the session the target names.
     pub fn kill(&self, target: Option<String>) -> Result<()> {
-        let name = place(target, target::Kind::Session)?.session;
-        client::kill(&name)?;
+        let name = place(&self.client, target, target::Kind::Session)?.session;
+        self.client.kill(&name)?;
         self.text(&format!("[killed {name}]\n"));
         Ok(())
     }
 
     /// Detaches every client of the session named, or of the current one.
     pub fn detach(&self, name: Option<String>) -> Result<()> {
-        let name = session::resolve_target(name, session::current_session())?;
-        client::detach_clients(&name)?;
+        let name = session::resolve_target(name, self.client.session.clone())?;
+        self.client.detach_clients(&name)?;
         self.text(&format!("[detached {name}]\n"));
         Ok(())
     }
@@ -313,7 +383,7 @@ impl Executor<'_> {
     fn run_commands(&self, target: Option<String>, commands: &str) -> Handled {
         let words = tmux::split_command(commands);
         let mut context = self.context.clone();
-        if let Ok(place) = place(target, target::Kind::Pane) {
+        if let Ok(place) = place(&self.client, target, target::Kind::Pane) {
             context.pane = Some(place.pane().id);
             context.session = Some(place.session);
         }
@@ -331,10 +401,10 @@ impl Executor<'_> {
     }
 
     fn split_window(&self, arguments: SplitWindowArguments) -> Result<()> {
-        let target = place(arguments.target, target::Kind::Pane)?;
+        let target = place(&self.client, arguments.target, target::Kind::Pane)?;
         // tmux starts the program where the command was run, unless told.
         let directory = self.directory(arguments.start_directory);
-        let (_, pane) = client::split_window(
+        let (_, pane) = self.client.split_window(
             &target.session,
             protocol::SplitWindow {
                 pane: target.pane().id,
@@ -348,7 +418,11 @@ impl Executor<'_> {
         )?;
         if let Some(format) = arguments.format {
             let session = &target.session;
-            let opened = place(Some(format!("={session}:.%{pane}")), target::Kind::Pane)?;
+            let opened = place(
+                &self.client,
+                Some(format!("={session}:.%{pane}")),
+                target::Kind::Pane,
+            )?;
             self.print_formatted(&[opened], &format);
         }
         Ok(())
@@ -356,11 +430,11 @@ impl Executor<'_> {
 
     fn new_window(&self, arguments: NewWindowArguments) -> Result<()> {
         let (session, index) =
-            target::resolve_new_window(&arguments.target.unwrap_or_default(), &client::Running)
+            target::resolve_new_window(&arguments.target.unwrap_or_default(), &self.client)
                 .map_err(anyhow::Error::msg)?;
         // tmux starts the program where the command was run, unless told.
         let directory = self.directory(arguments.start_directory);
-        let (window, _) = client::new_window(
+        let (window, _) = self.client.new_window(
             &session,
             protocol::NewWindow {
                 name: arguments.name.unwrap_or_default(),
@@ -371,7 +445,11 @@ impl Executor<'_> {
             },
         )?;
         if let Some(format) = arguments.format {
-            let opened = place(Some(format!("={session}:@{window}")), target::Kind::Window)?;
+            let opened = place(
+                &self.client,
+                Some(format!("={session}:@{window}")),
+                target::Kind::Window,
+            )?;
             self.print_formatted(&[opened], &format);
         }
         Ok(())
@@ -394,10 +472,10 @@ impl Executor<'_> {
                 session::validate_name(&n)?;
                 n
             }
-            None => session::next_free_name()?,
+            None => self.client.server.next_free_name()?,
         };
 
-        if session::session_exists(&name).unwrap_or(false) {
+        if self.client.server.session_exists(&name).unwrap_or(false) {
             bail!("a session named {name:?} is already running; use `wmux attach {name}`");
         }
 
@@ -432,7 +510,7 @@ impl Executor<'_> {
                 server::Mode::Legacy { history } => Some(history),
             },
         })?;
-        wait_for_session(&name)?;
+        wait_for_session(&self.client, &name)?;
         Ok(name)
     }
 
@@ -444,8 +522,8 @@ impl Executor<'_> {
         const ATTEMPTS: u32 = 3;
         let mut unreachable = None;
         for _ in 0..ATTEMPTS {
-            launch::ensure_server(&self.context.program)?;
-            match client::new_session(request.clone()) {
+            launch::ensure_server(&self.client.server, &self.context.program)?;
+            match self.client.new_session(request.clone()) {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(refusal)) => bail!("could not start session {:?}: {refusal}", request.name),
                 Err(e) => unreachable = Some(e),
@@ -458,14 +536,19 @@ impl Executor<'_> {
 
 impl commands::Handler for Executor<'_> {
     fn display_message(&self, command: commands::DisplayMessage) -> Handled {
-        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        let place = place(
+            &self.client,
+            command.target_pane.clone(),
+            target::Kind::Pane,
+        )
+        .map_err(failed)?;
         let format = command.message.unwrap_or_else(|| "#S".to_string());
         // With no client to show it, it prints, as before tmux's -p was needed.
         if command.print || place.tree.clients == 0 {
             self.print_formatted(&[place], &format);
             return Ok(());
         }
-        Self::forward(
+        self.forward(
             &place,
             &commands::DisplayMessage {
                 target_pane: None,
@@ -477,8 +560,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn paste_buffer(&self, command: commands::PasteBuffer) -> Handled {
-        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_pane.clone(),
+            target::Kind::Pane,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::PasteBuffer {
                 target_pane: None,
@@ -495,7 +583,7 @@ impl commands::Handler for Executor<'_> {
             (_, _, true) => protocol::WaitStep::Unlock,
             _ => protocol::WaitStep::Wait,
         };
-        client::wait_for(&command.name, step).map_err(failed)
+        self.client.wait_for(&command.name, step).map_err(failed)
     }
 
     fn run_shell(&self, command: commands::RunShell) -> Handled {
@@ -506,7 +594,7 @@ impl commands::Handler for Executor<'_> {
             .chain(command.argument)
             .collect::<Vec<_>>()
             .join(" ");
-        let line = formatted(command.target_pane.clone(), &line);
+        let line = formatted(&self.client, command.target_pane.clone(), &line);
         if command.tmux_command {
             return self.run_commands(command.target_pane, &line);
         }
@@ -518,9 +606,7 @@ impl commands::Handler for Executor<'_> {
                 .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
             return Ok(());
         }
-        let status = shell
-            .status()
-            .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+        let status = self.finish(&mut shell, &line)?;
         match status.code() {
             Some(0) => Ok(()),
             code => Err(CommandError::Failed(format!(
@@ -531,14 +617,20 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn if_shell(&self, command: commands::IfShell) -> Handled {
-        let condition = formatted(command.target_pane.clone(), &command.condition);
+        let condition = formatted(
+            &self.client,
+            command.target_pane.clone(),
+            &command.condition,
+        );
         let holds = match command.format {
             true => crate::format::is_true(&condition),
-            false => launch::shell_command(&condition)
-                .current_dir(&self.context.directory)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .map_err(|why| CommandError::Failed(format!("can't run {condition:?}: {why}")))?
+            false => self
+                .finish(
+                    launch::shell_command(&condition)
+                        .current_dir(&self.context.directory)
+                        .stdout(std::process::Stdio::null()),
+                    &condition,
+                )?
                 .success(),
         };
         let chosen = match holds {
@@ -575,7 +667,7 @@ impl commands::Handler for Executor<'_> {
     fn attach_session(&self, command: commands::AttachSession) -> Handled {
         let named = match command.target_session {
             Some(target) => Some(
-                place(Some(target), target::Kind::Session)
+                place(&self.client, Some(target), target::Kind::Session)
                     .map_err(failed)?
                     .session,
             ),
@@ -593,7 +685,7 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn kill_server(&self, _: commands::KillServer) -> Handled {
-        kill_server().map_err(failed)
+        kill_server(&self.client).map_err(failed)
     }
 
     fn list_sessions(&self, command: commands::ListSessions) -> Handled {
@@ -601,7 +693,7 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn has_session(&self, command: commands::HasSession) -> Handled {
-        place(command.target_session, target::Kind::Session)
+        place(&self.client, command.target_session, target::Kind::Session)
             .map(|_| ())
             .map_err(failed)
     }
@@ -651,37 +743,52 @@ impl commands::Handler for Executor<'_> {
             _ => None,
         };
         if let Some((step, none)) = step {
-            return step_window(command.target_window, step, none).map_err(failed);
+            return step_window(&self.client, command.target_window, step, none).map_err(failed);
         }
-        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
-        client::select_window(&place.session, place.window().id).map_err(failed)
+        let place =
+            place(&self.client, command.target_window, target::Kind::Window).map_err(failed)?;
+        self.client
+            .select_window(&place.session, place.window().id)
+            .map_err(failed)
     }
 
     fn next_window(&self, command: commands::NextWindow) -> Handled {
-        step_window(command.target_session, "+", "no next window").map_err(failed)
+        step_window(&self.client, command.target_session, "+", "no next window").map_err(failed)
     }
 
     fn previous_window(&self, command: commands::PreviousWindow) -> Handled {
-        step_window(command.target_session, "-", "no previous window").map_err(failed)
+        step_window(
+            &self.client,
+            command.target_session,
+            "-",
+            "no previous window",
+        )
+        .map_err(failed)
     }
 
     fn last_window(&self, command: commands::LastWindow) -> Handled {
-        step_window(command.target_session, "!", "no last window").map_err(failed)
+        step_window(&self.client, command.target_session, "!", "no last window").map_err(failed)
     }
 
     fn kill_window(&self, command: commands::KillWindow) -> Handled {
-        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
-        client::kill_window(&place.session, place.window().id).map_err(failed)
+        let place =
+            place(&self.client, command.target_window, target::Kind::Window).map_err(failed)?;
+        self.client
+            .kill_window(&place.session, place.window().id)
+            .map_err(failed)
     }
 
     fn rename_window(&self, command: commands::RenameWindow) -> Handled {
-        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
-        client::rename_window(&place.session, place.window().id, &command.new_name).map_err(failed)
+        let place =
+            place(&self.client, command.target_window, target::Kind::Window).map_err(failed)?;
+        self.client
+            .rename_window(&place.session, place.window().id, &command.new_name)
+            .map_err(failed)
     }
 
     fn select_pane(&self, command: commands::SelectPane) -> Handled {
         use protocol::PaneStep;
-        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
+        let place = place(&self.client, command.target_pane, target::Kind::Pane).map_err(failed)?;
         let steps = [
             (command.left, PaneStep::Left),
             (command.right, PaneStep::Right),
@@ -690,25 +797,33 @@ impl commands::Handler for Executor<'_> {
             (command.last, PaneStep::Last),
         ];
         match steps.iter().find(|(asked, _)| *asked) {
-            Some((_, step)) => client::step_pane(&place.session, place.pane().id, *step),
-            None => client::select_pane(&place.session, place.pane().id),
+            Some((_, step)) => self
+                .client
+                .step_pane(&place.session, place.pane().id, *step),
+            None => self.client.select_pane(&place.session, place.pane().id),
         }
         .map_err(failed)
     }
 
     fn last_pane(&self, command: commands::LastPane) -> Handled {
-        let place = place(command.target_window, target::Kind::Window).map_err(failed)?;
-        client::step_pane(&place.session, place.pane().id, protocol::PaneStep::Last).map_err(failed)
+        let place =
+            place(&self.client, command.target_window, target::Kind::Window).map_err(failed)?;
+        self.client
+            .step_pane(&place.session, place.pane().id, protocol::PaneStep::Last)
+            .map_err(failed)
     }
 
     fn kill_pane(&self, command: commands::KillPane) -> Handled {
-        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
-        client::kill_pane(&place.session, place.pane().id).map_err(failed)
+        let place = place(&self.client, command.target_pane, target::Kind::Pane).map_err(failed)?;
+        self.client
+            .kill_pane(&place.session, place.pane().id)
+            .map_err(failed)
     }
 
     fn swap_pane(&self, command: commands::SwapPane) -> Handled {
-        let place = place(command.dst_pane.clone(), target::Kind::Pane).map_err(failed)?;
-        Self::forward(
+        let place =
+            place(&self.client, command.dst_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        self.forward(
             &place,
             &commands::SwapPane {
                 dst_pane: None,
@@ -719,8 +834,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn rotate_window(&self, command: commands::RotateWindow) -> Handled {
-        let place = place(command.target_window.clone(), target::Kind::Window).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_window.clone(),
+            target::Kind::Window,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::RotateWindow {
                 target_window: None,
@@ -731,8 +851,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn resize_pane(&self, command: commands::ResizePane) -> Handled {
-        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_pane.clone(),
+            target::Kind::Pane,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::ResizePane {
                 target_pane: None,
@@ -743,8 +868,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn select_layout(&self, command: commands::SelectLayout) -> Handled {
-        let place = place(command.target_pane.clone(), target::Kind::Window).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_pane.clone(),
+            target::Kind::Window,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::SelectLayout {
                 target_pane: None,
@@ -755,8 +885,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn next_layout(&self, command: commands::NextLayout) -> Handled {
-        let place = place(command.target_window.clone(), target::Kind::Window).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_window.clone(),
+            target::Kind::Window,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::NextLayout {
                 target_window: None,
@@ -766,8 +901,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn previous_layout(&self, command: commands::PreviousLayout) -> Handled {
-        let place = place(command.target_window.clone(), target::Kind::Window).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_window.clone(),
+            target::Kind::Window,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::PreviousLayout {
                 target_window: None,
@@ -777,8 +917,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn source_file(&self, command: commands::SourceFile) -> Handled {
-        let place = place(command.target_pane.clone(), target::Kind::Session).map_err(failed)?;
-        Self::forward(
+        let place = place(
+            &self.client,
+            command.target_pane.clone(),
+            target::Kind::Session,
+        )
+        .map_err(failed)?;
+        self.forward(
             &place,
             &commands::SourceFile {
                 target_pane: None,
@@ -789,14 +934,14 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn bind_key(&self, command: commands::BindKey) -> Handled {
-        let place = place(None, target::Kind::Session).map_err(failed)?;
+        let place = place(&self.client, None, target::Kind::Session).map_err(failed)?;
         // One argument holding a whole command, as a shell passes it, is split.
         let words = program_of(command.command, command.argument);
         let (first, rest) = match words.split_first() {
             Some((first, rest)) => (Some(first.clone()), rest.to_vec()),
             None => (None, Vec::new()),
         };
-        Self::forward(
+        self.forward(
             &place,
             &commands::BindKey {
                 command: first,
@@ -808,13 +953,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn unbind_key(&self, command: commands::UnbindKey) -> Handled {
-        let place = place(None, target::Kind::Session).map_err(failed)?;
-        Self::forward(&place, &command.to_words())
+        let place = place(&self.client, None, target::Kind::Session).map_err(failed)?;
+        self.forward(&place, &command.to_words())
     }
 
     fn set_option(&self, command: commands::SetOption) -> Handled {
-        let place = place(None, target::Kind::Session).map_err(failed)?;
-        Self::forward(
+        let place = place(&self.client, None, target::Kind::Session).map_err(failed)?;
+        self.forward(
             &place,
             &commands::SetOption {
                 target_pane: None,
@@ -825,8 +970,8 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn set_window_option(&self, command: commands::SetWindowOption) -> Handled {
-        let place = place(None, target::Kind::Session).map_err(failed)?;
-        Self::forward(
+        let place = place(&self.client, None, target::Kind::Session).map_err(failed)?;
+        self.forward(
             &place,
             &commands::SetWindowOption {
                 target_window: None,
@@ -842,8 +987,10 @@ impl commands::Handler for Executor<'_> {
             false => tmux::LIST_WINDOWS_FORMAT.to_string(),
         };
         let mut windows = Vec::new();
-        for session in listed_sessions(command.target_session, command.all).map_err(failed)? {
-            windows.extend(windows_of(&session));
+        for session in
+            listed_sessions(&self.client, command.target_session, command.all).map_err(failed)?
+        {
+            windows.extend(windows_of(&self.client, &session));
         }
         self.print_formatted(&windows, &command.format.unwrap_or(default));
         Ok(())
@@ -862,12 +1009,14 @@ impl commands::Handler for Executor<'_> {
         };
         let windows = if command.all || command.session {
             let mut windows = Vec::new();
-            for session in listed_sessions(command.target_window, command.all).map_err(failed)? {
-                windows.extend(windows_of(&session));
+            for session in
+                listed_sessions(&self.client, command.target_window, command.all).map_err(failed)?
+            {
+                windows.extend(windows_of(&self.client, &session));
             }
             windows
         } else {
-            vec![place(command.target_window, target::Kind::Window).map_err(failed)?]
+            vec![place(&self.client, command.target_window, target::Kind::Window).map_err(failed)?]
         };
         let panes: Vec<target::Place> = windows.iter().flat_map(panes_of).collect();
         self.print_formatted(&panes, &command.format.unwrap_or(default));
@@ -875,12 +1024,13 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn send_keys(&self, command: commands::SendKeys) -> Handled {
-        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
-        client::send_key_events(
-            &place,
-            &tmux::keys_from_arguments(&command.key, command.literal),
-        )
-        .map_err(failed)
+        let place = place(&self.client, command.target_pane, target::Kind::Pane).map_err(failed)?;
+        self.client
+            .send_key_events(
+                &place,
+                &tmux::keys_from_arguments(&command.key, command.literal),
+            )
+            .map_err(failed)
     }
 
     fn capture_pane(&self, command: commands::CapturePane) -> Handled {
@@ -888,11 +1038,17 @@ impl commands::Handler for Executor<'_> {
             Some(line) => tmux::scrollback_rows(&line)?,
             None => 0,
         };
-        let place = place(command.target_pane, target::Kind::Pane).map_err(failed)?;
+        let place = place(&self.client, command.target_pane, target::Kind::Pane).map_err(failed)?;
         let screen = match (command.escapes, scrollback) {
-            (false, 0) => client::capture(&place),
-            (false, _) => client::snapshot(&place, scrollback).map(|screen| screen.to_text()),
-            (true, _) => client::snapshot(&place, scrollback).map(|screen| screen.to_ansi()),
+            (false, 0) => self.client.capture(&place),
+            (false, _) => self
+                .client
+                .snapshot(&place, scrollback)
+                .map(|screen| screen.to_text()),
+            (true, _) => self
+                .client
+                .snapshot(&place, scrollback)
+                .map(|screen| screen.to_ansi()),
         }
         .map_err(failed)?;
         self.text(&format!("{screen}\n"));
@@ -903,18 +1059,24 @@ impl commands::Handler for Executor<'_> {
         let text = command
             .data
             .ok_or_else(|| CommandError::Failed("no data specified".into()))?;
-        buffer_done(BufferRequest::Set {
-            name: command.buffer_name,
-            text,
-            append: command.append,
-        })
+        buffer_done(
+            &self.client,
+            BufferRequest::Set {
+                name: command.buffer_name,
+                text,
+                append: command.append,
+            },
+        )
         .map_err(failed)
     }
 
     fn show_buffer(&self, command: commands::ShowBuffer) -> Handled {
-        for (_, text) in buffers_of(BufferRequest::Show {
-            name: command.buffer_name,
-        })
+        for (_, text) in buffers_of(
+            &self.client,
+            BufferRequest::Show {
+                name: command.buffer_name,
+            },
+        )
         .map_err(failed)?
         {
             self.text(&text);
@@ -926,7 +1088,7 @@ impl commands::Handler for Executor<'_> {
         let format = command
             .format
             .unwrap_or_else(|| crate::buffers::LIST_FORMAT.to_string());
-        for (name, text) in buffers_of(BufferRequest::List).map_err(failed)? {
+        for (name, text) in buffers_of(&self.client, BufferRequest::List).map_err(failed)? {
             let buffer = crate::buffers::Buffer::named(name, text);
             self.output.borrow_mut().row(&format, &buffer.variables());
         }
@@ -934,9 +1096,12 @@ impl commands::Handler for Executor<'_> {
     }
 
     fn delete_buffer(&self, command: commands::DeleteBuffer) -> Handled {
-        buffer_done(BufferRequest::Delete {
-            name: command.buffer_name,
-        })
+        buffer_done(
+            &self.client,
+            BufferRequest::Delete {
+                name: command.buffer_name,
+            },
+        )
         .map_err(failed)
     }
 
@@ -946,18 +1111,24 @@ impl commands::Handler for Executor<'_> {
             path => std::fs::read_to_string(path)
                 .map_err(|why| CommandError::Failed(format!("can't read {path}: {why}")))?,
         };
-        buffer_done(BufferRequest::Set {
-            name: command.buffer_name,
-            text,
-            append: false,
-        })
+        buffer_done(
+            &self.client,
+            BufferRequest::Set {
+                name: command.buffer_name,
+                text,
+                append: false,
+            },
+        )
         .map_err(failed)
     }
 
     fn save_buffer(&self, command: commands::SaveBuffer) -> Handled {
-        let text: String = buffers_of(BufferRequest::Show {
-            name: command.buffer_name,
-        })
+        let text: String = buffers_of(
+            &self.client,
+            BufferRequest::Show {
+                name: command.buffer_name,
+            },
+        )
         .map_err(failed)?
         .into_iter()
         .map(|(_, text)| text)
@@ -1004,41 +1175,41 @@ fn program_of(shell_command: Option<String>, argument: Vec<String>) -> Vec<Strin
 
 /// `text` with its formats expanded for the target pane, when there is one
 /// to name; as it is otherwise.
-fn formatted(target: Option<String>, text: &str) -> String {
-    match place(target, target::Kind::Pane) {
+fn formatted(client: &Client, target: Option<String>, text: &str) -> String {
+    match place(client, target, target::Kind::Pane) {
         Ok(place) => crate::format::expand(text, &tmux::variables(&place)),
         Err(_) => text.to_string(),
     }
 }
 
 /// A buffer command whose reply says only that it was carried out.
-fn buffer_done(request: BufferRequest) -> Result<()> {
-    client::buffer(request).map(|_| ())
+fn buffer_done(client: &Client, request: BufferRequest) -> Result<()> {
+    client.buffer(request).map(|_| ())
 }
 
 /// The buffers a buffer command answered with: each name and text.
-fn buffers_of(request: BufferRequest) -> Result<Vec<(String, String)>> {
-    match client::buffer(request)? {
+fn buffers_of(client: &Client, request: BufferRequest) -> Result<Vec<(String, String)>> {
+    match client.buffer(request)? {
         ServerMsg::Buffers(buffers) => Ok(buffers),
         other => bail!("unexpected reply to a buffer command: {other:?}"),
     }
 }
 
-fn kill_server() -> Result<()> {
-    if session::server_running()? {
-        client::kill_server()?;
+fn kill_server(client: &Client) -> Result<()> {
+    if client.server.running()? {
+        client.kill_server()?;
     }
     // Sessions that live in processes of their own.
-    for name in session::list_sessions()? {
-        let _ = client::kill(&name);
+    for name in client.server.list_sessions()? {
+        let _ = client.kill(&name);
     }
     Ok(())
 }
 
 /// What a command acts on: what its target names, else the pane it runs
 /// inside, else the only session running.
-pub fn place(target: Option<String>, kind: target::Kind) -> Result<target::Place> {
-    target::resolve(&target.unwrap_or_default(), kind, &client::Running).map_err(anyhow::Error::msg)
+pub fn place(client: &Client, target: Option<String>, kind: target::Kind) -> Result<target::Place> {
+    target::resolve(&target.unwrap_or_default(), kind, client).map_err(anyhow::Error::msg)
 }
 
 /// The program and arguments a command line names. tmux takes the whole
@@ -1053,17 +1224,17 @@ fn program(command: Vec<String>) -> Vec<String> {
 }
 
 /// The sessions a listing command covers: all of them, or the target's.
-fn listed_sessions(target: Option<String>, all: bool) -> Result<Vec<String>> {
+fn listed_sessions(client: &Client, target: Option<String>, all: bool) -> Result<Vec<String>> {
     if all {
-        return session::list_sessions();
+        return client.server.list_sessions();
     }
-    Ok(vec![place(target, target::Kind::Session)?.session])
+    Ok(vec![place(client, target, target::Kind::Session)?.session])
 }
 
 /// Each window of a session, at its active pane. None for a session that
 /// went away since it was listed.
-fn windows_of(session: &str) -> Vec<target::Place> {
-    let Ok(first) = place(Some(format!("={session}:^")), target::Kind::Window) else {
+fn windows_of(client: &Client, session: &str) -> Vec<target::Place> {
+    let Ok(first) = place(client, Some(format!("={session}:^")), target::Kind::Window) else {
         return Vec::new();
     };
     (0..first.tree.windows.len())
@@ -1080,9 +1251,10 @@ fn panes_of(window: &target::Place) -> Vec<target::Place> {
 
 /// Makes the window `step` names (`+`, `-`, `!`) the current one of the
 /// target's session. `none` is what tmux says when there is no such window.
-fn step_window(target: Option<String>, step: &str, none: &str) -> Result<()> {
-    let from = place(target, target::Kind::Session)?;
+fn step_window(client: &Client, target: Option<String>, step: &str, none: &str) -> Result<()> {
+    let from = place(client, target, target::Kind::Session)?;
     let to = place(
+        client,
         Some(format!("={}:{step}", from.session)),
         target::Kind::Window,
     )
@@ -1090,14 +1262,17 @@ fn step_window(target: Option<String>, step: &str, none: &str) -> Result<()> {
     if to.window().id == from.window().id {
         bail!("{none}");
     }
-    client::select_window(&to.session, to.window().id)
+    client.select_window(&to.session, to.window().id)
 }
 
 /// Polls until the server publishes its pipe, so `new` never races `attach`.
-fn wait_for_session(name: &str) -> Result<()> {
+fn wait_for_session(client: &Client, name: &str) -> Result<()> {
     let deadline = std::time::Instant::now() + launch::SERVER_START_TIMEOUT;
     while std::time::Instant::now() < deadline {
-        if session::session_exists(name).unwrap_or(false) {
+        if client.cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        if client.server.session_exists(name).unwrap_or(false) {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(25));

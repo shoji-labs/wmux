@@ -15,6 +15,16 @@ use wmux::pipe::PipeConn;
 use wmux::protocol::{ClientMsg, ServerMsg};
 use wmux::session;
 
+/// A client of the server this process's environment names.
+fn client() -> wmux::client::Client {
+    wmux::client::Client::from_environment()
+}
+
+/// The server this process's environment names.
+fn server() -> session::Server {
+    session::Server::from_environment()
+}
+
 /// How long to wait for the server process to publish its pipe.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long to wait for a shell to start and echo something back.
@@ -68,17 +78,24 @@ fn start_session(tag: &str) -> TestSession {
 fn wait_for_pwsh(name: &str) {
     const PROBES: u32 = 5;
     const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-    wmux::client::capture_wait(name, "PS ", SHELL_TIMEOUT).expect("shell should start");
+    client()
+        .capture_wait(name, "PS ", SHELL_TIMEOUT)
+        .expect("shell should start");
     if cfg!(windows) {
         return;
     }
     for probe in 0..PROBES {
         // Built at run time, so the echo of the probe never matches.
-        wmux::client::send_keys(name, &format!("'READ'+'Y{probe}'\r")).unwrap();
-        if wmux::client::capture_wait(name, &format!("READY{probe}"), PROBE_TIMEOUT).is_ok() {
+        client()
+            .send_keys(name, &format!("'READ'+'Y{probe}'\r"))
+            .unwrap();
+        if client()
+            .capture_wait(name, &format!("READY{probe}"), PROBE_TIMEOUT)
+            .is_ok()
+        {
             return;
         }
-        wmux::client::send_keys(name, "\x03").unwrap();
+        client().send_keys(name, "\x03").unwrap();
     }
     panic!("pwsh in {name} never ran what was typed");
 }
@@ -116,7 +133,7 @@ fn start_session_in(
 
     let deadline = Instant::now() + BOOT_TIMEOUT;
     while Instant::now() < deadline {
-        if session::session_exists(&name).unwrap_or(false) {
+        if server().session_exists(&name).unwrap_or(false) {
             return TestSession { name, child };
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -125,7 +142,7 @@ fn start_session_in(
 }
 
 fn connect(name: &str) -> Arc<PipeConn> {
-    let path = session::pipe_path(name).expect("pipe path");
+    let path = server().pipe_path(name).expect("pipe path");
     Arc::new(PipeConn::connect(&path).expect("connect to session pipe"))
 }
 
@@ -229,7 +246,9 @@ fn session_survives_detach_and_replays_the_screen_on_reattach() {
     // The session must still be running with nobody attached.
     std::thread::sleep(Duration::from_millis(250));
     assert!(
-        session::session_exists(&session.name).expect("list sessions"),
+        server()
+            .session_exists(&session.name)
+            .expect("list sessions"),
         "the session should outlive its client"
     );
 
@@ -256,7 +275,7 @@ fn session_survives_detach_and_replays_the_screen_on_reattach() {
 fn a_new_session_is_discoverable_and_reports_its_geometry() {
     let session = start_session("info");
 
-    let names = session::list_sessions().expect("list sessions");
+    let names = server().list_sessions().expect("list sessions");
     assert!(
         names.contains(&session.name),
         "{:?} should appear in {names:?}",
@@ -336,12 +355,16 @@ fn shell_state_persists_across_separate_send_and_capture_calls() {
 
     wait_for_pwsh(&session.name);
 
-    wmux::client::send_keys(&session.name, "$demo = 6 * 7\r").expect("assign a variable");
+    client()
+        .send_keys(&session.name, "$demo = 6 * 7\r")
+        .expect("assign a variable");
     // A fresh connection, as if from a completely separate invocation.
-    wmux::client::send_keys(&session.name, "Write-Output \"answer=$demo\"\r")
+    client()
+        .send_keys(&session.name, "Write-Output \"answer=$demo\"\r")
         .expect("read the variable back");
 
-    let screen = wmux::client::capture_wait(&session.name, "answer=42", Duration::from_secs(20))
+    let screen = client()
+        .capture_wait(&session.name, "answer=42", Duration::from_secs(20))
         .expect("the variable should still be set");
 
     assert!(
@@ -376,7 +399,9 @@ fn a_session_names_the_process_attached_to_it() {
     let rx = spawn_reader(attached.clone());
     wait_for_screen_text(&rx, "PS ", SHELL_TIMEOUT);
 
-    let pids = wmux::client::attached_pids(&session.name).expect("list the clients");
+    let pids = client()
+        .attached_pids(&session.name)
+        .expect("list the clients");
 
     // This test is the attached client; the asking connection is not one.
     assert_eq!(pids, vec![std::process::id()]);
@@ -562,30 +587,37 @@ fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
     // in the echoed command.
     let marker = format!("KBMARK{}", std::process::id());
     let (head, tail) = marker.split_at(6);
-    wmux::client::send_keys(
-        &inner.name,
-        &format!("Write-Output ('{head}' + '{tail}')\r"),
-    )
-    .expect("mark inner");
-    wmux::client::capture_wait(&inner.name, &marker, Duration::from_secs(30))
+    client()
+        .send_keys(
+            &inner.name,
+            &format!("Write-Output ('{head}' + '{tail}')\r"),
+        )
+        .expect("mark inner");
+    client()
+        .capture_wait(&inner.name, &marker, Duration::from_secs(30))
         .expect("inner should show its marker");
 
     // Attach to inner from inside outer.
     let exe = wmux_exe();
-    wmux::client::send_keys(
-        &outer.name,
-        &format!("& '{}' attach {}\r", exe.display(), inner.name),
-    )
-    .expect("start attach inside outer");
+    client()
+        .send_keys(
+            &outer.name,
+            &format!("& '{}' attach {}\r", exe.display(), inner.name),
+        )
+        .expect("start attach inside outer");
 
     // Outer's screen is now inner's screen, which proves the repaint landed.
-    wmux::client::capture_wait(&outer.name, &marker, Duration::from_secs(45))
+    client()
+        .capture_wait(&outer.name, &marker, Duration::from_secs(45))
         .expect("attaching should repaint inner's screen onto outer");
 
     // The actual test: Ctrl-B, then d.
-    wmux::client::send_keys(&outer.name, "\u{2}d").expect("send the detach sequence");
+    client()
+        .send_keys(&outer.name, "\u{2}d")
+        .expect("send the detach sequence");
 
-    let screen = wmux::client::capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
+    let screen = client()
+        .capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
         .expect("the prefix must be intercepted by the client, not forwarded to the session");
     assert!(
         screen.contains("[detached from"),
@@ -593,7 +625,7 @@ fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
     );
 
     assert!(
-        session::session_exists(&inner.name).expect("list sessions"),
+        server().session_exists(&inner.name).expect("list sessions"),
         "detaching must leave the session running"
     );
 }
@@ -613,30 +645,39 @@ fn a_lone_prefix_is_swallowed_rather_than_reaching_the_shell() {
     // would match outer's *own* prompt and race ahead of the attach.
     let marker = format!("SOLOMARK{}", std::process::id());
     let (head, tail) = marker.split_at(8);
-    wmux::client::send_keys(
-        &inner.name,
-        &format!("Write-Output ('{head}' + '{tail}')\r"),
-    )
-    .expect("mark inner");
-    wmux::client::capture_wait(&inner.name, &marker, Duration::from_secs(30))
+    client()
+        .send_keys(
+            &inner.name,
+            &format!("Write-Output ('{head}' + '{tail}')\r"),
+        )
+        .expect("mark inner");
+    client()
+        .capture_wait(&inner.name, &marker, Duration::from_secs(30))
         .expect("inner should show its marker");
 
     let exe = wmux_exe();
-    wmux::client::send_keys(
-        &outer.name,
-        &format!("& '{}' attach {}\r", exe.display(), inner.name),
-    )
-    .expect("start attach inside outer");
-    wmux::client::capture_wait(&outer.name, &marker, Duration::from_secs(45))
+    client()
+        .send_keys(
+            &outer.name,
+            &format!("& '{}' attach {}\r", exe.display(), inner.name),
+        )
+        .expect("start attach inside outer");
+    client()
+        .capture_wait(&outer.name, &marker, Duration::from_secs(45))
         .expect("attach should repaint inner's screen onto outer");
 
     // A lone prefix arms the detector and forwards nothing.
-    wmux::client::send_keys(&outer.name, "\u{2}").expect("send a bare prefix");
+    client()
+        .send_keys(&outer.name, "\u{2}")
+        .expect("send a bare prefix");
     std::thread::sleep(Duration::from_secs(2));
 
     // Then 'd' completes the sequence even though it arrived in a later read.
-    wmux::client::send_keys(&outer.name, "d").expect("complete the sequence");
-    wmux::client::capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
+    client()
+        .send_keys(&outer.name, "d")
+        .expect("complete the sequence");
+    client()
+        .capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
         .expect("a prefix split across reads must still detach");
 }
 
@@ -652,28 +693,37 @@ fn detach_from_outside_works_without_any_keyboard() {
 
     let marker = format!("EXTMARK{}", std::process::id());
     let (head, tail) = marker.split_at(7);
-    wmux::client::send_keys(
-        &inner.name,
-        &format!("Write-Output ('{head}' + '{tail}')\r"),
-    )
-    .expect("mark inner");
-    wmux::client::capture_wait(&inner.name, &marker, Duration::from_secs(30)).expect("marked");
+    client()
+        .send_keys(
+            &inner.name,
+            &format!("Write-Output ('{head}' + '{tail}')\r"),
+        )
+        .expect("mark inner");
+    client()
+        .capture_wait(&inner.name, &marker, Duration::from_secs(30))
+        .expect("marked");
 
     let exe = wmux_exe();
-    wmux::client::send_keys(
-        &outer.name,
-        &format!("& '{}' attach {}\r", exe.display(), inner.name),
-    )
-    .expect("attach from outer");
-    wmux::client::capture_wait(&outer.name, &marker, Duration::from_secs(45)).expect("attached");
+    client()
+        .send_keys(
+            &outer.name,
+            &format!("& '{}' attach {}\r", exe.display(), inner.name),
+        )
+        .expect("attach from outer");
+    client()
+        .capture_wait(&outer.name, &marker, Duration::from_secs(45))
+        .expect("attached");
 
     // No keystrokes involved at all.
-    wmux::client::detach_clients(&inner.name).expect("detach from outside");
+    client()
+        .detach_clients(&inner.name)
+        .expect("detach from outside");
 
-    wmux::client::capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
+    client()
+        .capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
         .expect("the attached client should have returned to its shell");
     assert!(
-        session::session_exists(&inner.name).expect("list sessions"),
+        server().session_exists(&inner.name).expect("list sessions"),
         "an external detach must leave the session running"
     );
 }
@@ -691,29 +741,37 @@ fn bare_wmux_detach_inside_a_session_detaches_it() {
 
     let marker = format!("SELFMARK{}", std::process::id());
     let (head, tail) = marker.split_at(8);
-    wmux::client::send_keys(
-        &inner.name,
-        &format!("Write-Output ('{head}' + '{tail}')\r"),
-    )
-    .expect("mark inner");
-    wmux::client::capture_wait(&inner.name, &marker, Duration::from_secs(30)).expect("marked");
+    client()
+        .send_keys(
+            &inner.name,
+            &format!("Write-Output ('{head}' + '{tail}')\r"),
+        )
+        .expect("mark inner");
+    client()
+        .capture_wait(&inner.name, &marker, Duration::from_secs(30))
+        .expect("marked");
 
     let exe = wmux_exe();
-    wmux::client::send_keys(
-        &outer.name,
-        &format!("& '{}' attach {}\r", exe.display(), inner.name),
-    )
-    .expect("attach from outer");
-    wmux::client::capture_wait(&outer.name, &marker, Duration::from_secs(45)).expect("attached");
+    client()
+        .send_keys(
+            &outer.name,
+            &format!("& '{}' attach {}\r", exe.display(), inner.name),
+        )
+        .expect("attach from outer");
+    client()
+        .capture_wait(&outer.name, &marker, Duration::from_secs(45))
+        .expect("attached");
 
     // Typed *into the session*, with no session name given.
-    wmux::client::send_keys(&inner.name, &format!("& '{}' detach\r", exe.display()))
+    client()
+        .send_keys(&inner.name, &format!("& '{}' detach\r", exe.display()))
         .expect("run bare detach inside the session");
 
-    wmux::client::capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
+    client()
+        .capture_wait(&outer.name, "[detached from", Duration::from_secs(45))
         .expect("a bare `wmux detach` inside a session should detach its viewer");
     assert!(
-        session::session_exists(&inner.name).expect("list sessions"),
+        server().session_exists(&inner.name).expect("list sessions"),
         "the session must keep running"
     );
 }
@@ -721,7 +779,7 @@ fn bare_wmux_detach_inside_a_session_detaches_it() {
 #[test]
 fn killing_a_session_removes_it() {
     let session = start_session("kill");
-    assert!(session::session_exists(&session.name).unwrap());
+    assert!(server().session_exists(&session.name).unwrap());
 
     let conn = connect(&session.name);
     ClientMsg::Kill.write_to(&mut &*conn).expect("send kill");
@@ -729,7 +787,7 @@ fn killing_a_session_removes_it() {
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if !session::session_exists(&session.name).unwrap_or(true) {
+        if !server().session_exists(&session.name).unwrap_or(true) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -753,10 +811,14 @@ fn named_keys_reach_a_conpty_session_as_vt() {
 
     // Type a command, then take it apart with editing keys: Home and Delete
     // only work if they arrive as the escape sequences PSReadLine expects.
-    wmux::client::send_keys(&session.name, "XWrite-Output ('KEY'+'OK')").unwrap();
-    wmux::client::send_key_events(&session.name, &keys(&["Home", "Delete", "End", "Enter"]))
+    client()
+        .send_keys(&session.name, "XWrite-Output ('KEY'+'OK')")
         .unwrap();
-    let screen = wmux::client::capture_wait(&session.name, "KEYOK", SHELL_TIMEOUT)
+    client()
+        .send_key_events(&session.name, &keys(&["Home", "Delete", "End", "Enter"]))
+        .unwrap();
+    let screen = client()
+        .capture_wait(&session.name, "KEYOK", SHELL_TIMEOUT)
         .expect("the edited command should run");
     assert!(
         !screen.contains("XWrite"),
@@ -770,14 +832,16 @@ fn a_conpty_snapshot_carries_colours_and_scrollback() {
     wait_for_pwsh(&session.name);
 
     // Enough lines to push the first ones into scrollback, then one coloured.
-    wmux::client::send_keys(
+    client().send_keys(
         &session.name,
         "1..40 | % { \"line$_\" }; Write-Host ('CO'+'LOUR') -ForegroundColor Yellow -BackgroundColor DarkBlue\r",
     )
     .unwrap();
-    wmux::client::capture_wait(&session.name, "COLOUR", SHELL_TIMEOUT).unwrap();
+    client()
+        .capture_wait(&session.name, "COLOUR", SHELL_TIMEOUT)
+        .unwrap();
 
-    let snap = wmux::client::snapshot(&session.name, 1000).unwrap();
+    let snap = client().snapshot(&session.name, 1000).unwrap();
     let lines = snap.lines();
     assert!(snap.history > 0, "there should be history above the screen");
     assert!(
@@ -800,7 +864,7 @@ fn a_conpty_snapshot_carries_colours_and_scrollback() {
 #[test]
 fn resizing_without_attaching_changes_the_reported_size() {
     let session = start_session("resize");
-    let (cols, rows) = wmux::client::resize(&session.name, 132, 43).unwrap();
+    let (cols, rows) = client().resize(&session.name, 132, 43).unwrap();
     assert_eq!((cols, rows), (132, 43));
 }
 
@@ -815,12 +879,17 @@ fn start_legacy(tag: &str, command: &[&str]) -> TestSession {
 #[test]
 fn a_legacy_session_runs_in_a_real_console_and_can_be_typed_into() {
     let session = start_legacy("legacytype", &["cmd.exe", "/k", "prompt", "LEGACY$G"]);
-    wmux::client::capture_wait(&session.name, "LEGACY>", SHELL_TIMEOUT).expect("cmd should start");
+    client()
+        .capture_wait(&session.name, "LEGACY>", SHELL_TIMEOUT)
+        .expect("cmd should start");
 
     // Plain text arrives as one key record per character; every character
     // has to make it, not just the first.
-    wmux::client::send_keys(&session.name, "echo TYPED%PROMPT:~0,3%\r").unwrap();
-    let screen = wmux::client::capture_wait(&session.name, "TYPEDLEG", SHELL_TIMEOUT)
+    client()
+        .send_keys(&session.name, "echo TYPED%PROMPT:~0,3%\r")
+        .unwrap();
+    let screen = client()
+        .capture_wait(&session.name, "TYPEDLEG", SHELL_TIMEOUT)
         .expect("the echoed text should appear");
     assert!(screen.contains("echo TYPED"), "{screen}");
 
@@ -845,13 +914,15 @@ fn a_legacy_session_runs_in_a_real_console_and_can_be_typed_into() {
 #[test]
 fn a_legacy_snapshot_reads_attributes_straight_from_the_console() {
     let session = start_legacy("legacysnap", &["cmd.exe", "/k", "prompt", "LEGACY$G"]);
-    wmux::client::capture_wait(&session.name, "LEGACY>", SHELL_TIMEOUT).expect("cmd should start");
+    client()
+        .capture_wait(&session.name, "LEGACY>", SHELL_TIMEOUT)
+        .expect("cmd should start");
 
     // `color 1E` repaints the whole console yellow on blue.
-    wmux::client::send_keys(&session.name, "color 1E\r").unwrap();
+    client().send_keys(&session.name, "color 1E\r").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let snap = wmux::client::snapshot(&session.name, 0).unwrap();
+        let snap = client().snapshot(&session.name, 0).unwrap();
         assert_eq!((snap.cols, snap.rows), (COLS, ROWS));
         if snap.cells.iter().all(|c| c.attr == 0x1E) {
             break;
@@ -865,15 +936,22 @@ fn a_legacy_snapshot_reads_attributes_straight_from_the_console() {
 #[test]
 fn named_keys_reach_a_legacy_console_as_key_records() {
     let session = start_legacy("legacykeys", &["cmd.exe", "/k", "prompt", "LEGACY$G"]);
-    wmux::client::capture_wait(&session.name, "LEGACY>", SHELL_TIMEOUT).expect("cmd should start");
+    client()
+        .capture_wait(&session.name, "LEGACY>", SHELL_TIMEOUT)
+        .expect("cmd should start");
 
     // cmd's line editor: Esc clears the line, Left/Ins/Home move and edit.
-    wmux::client::send_keys(&session.name, "garbage").unwrap();
-    wmux::client::send_key_events(&session.name, &keys(&["Esc"])).unwrap();
-    wmux::client::send_keys(&session.name, "echo KEYS-WORK").unwrap();
-    wmux::client::send_key_events(&session.name, &keys(&["Home", "Right", "Right"])).unwrap();
-    wmux::client::send_keys(&session.name, "\r").unwrap();
-    let screen = wmux::client::capture_wait(&session.name, "\nKEYS-WORK", SHELL_TIMEOUT)
+    client().send_keys(&session.name, "garbage").unwrap();
+    client()
+        .send_key_events(&session.name, &keys(&["Esc"]))
+        .unwrap();
+    client().send_keys(&session.name, "echo KEYS-WORK").unwrap();
+    client()
+        .send_key_events(&session.name, &keys(&["Home", "Right", "Right"]))
+        .unwrap();
+    client().send_keys(&session.name, "\r").unwrap();
+    let screen = client()
+        .capture_wait(&session.name, "\nKEYS-WORK", SHELL_TIMEOUT)
         .expect("the command should run after Esc cleared the garbage");
     assert!(!screen.contains("garbageecho"), "{screen}");
 }
@@ -882,15 +960,14 @@ fn named_keys_reach_a_legacy_console_as_key_records() {
 #[test]
 fn a_legacy_session_can_be_resized_and_refuses_impossible_sizes() {
     let session = start_legacy("legacyresize", &["cmd.exe", "/k"]);
-    wmux::client::capture_wait(&session.name, ">", SHELL_TIMEOUT).expect("cmd should start");
+    client()
+        .capture_wait(&session.name, ">", SHELL_TIMEOUT)
+        .expect("cmd should start");
 
-    assert_eq!(
-        wmux::client::resize(&session.name, 100, 30).unwrap(),
-        (100, 30)
-    );
+    assert_eq!(client().resize(&session.name, 100, 30).unwrap(), (100, 30));
     // No screen is this large; the console keeps its previous size.
     assert_eq!(
-        wmux::client::resize(&session.name, 5000, 3000).unwrap(),
+        client().resize(&session.name, 5000, 3000).unwrap(),
         (100, 30)
     );
 }
@@ -917,14 +994,16 @@ fn attaching_to_a_legacy_session_is_refused_with_an_explanation() {
 fn killing_a_legacy_session_takes_the_program_with_it() {
     let marker = format!("wmuxkill{}", std::process::id());
     let session = start_legacy("legacykill", &["cmd.exe", "/k", "title", &marker]);
-    wmux::client::capture_wait(&session.name, ">", SHELL_TIMEOUT).expect("cmd should start");
+    client()
+        .capture_wait(&session.name, ">", SHELL_TIMEOUT)
+        .expect("cmd should start");
 
     let conn = connect(&session.name);
     ClientMsg::Kill.write_to(&mut &*conn).unwrap();
     drop(conn);
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    while session::session_exists(&session.name).unwrap_or(true) {
+    while server().session_exists(&session.name).unwrap_or(true) {
         assert!(Instant::now() < deadline, "session still listed after kill");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -959,7 +1038,7 @@ fn wait_for_exit_code(name: &str, timeout: Duration) -> i32 {
 fn wait_until_gone(name: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if !session::session_exists(name).expect("list sessions") {
+        if !server().session_exists(name).expect("list sessions") {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1027,7 +1106,9 @@ fn a_failed_program_is_kept_with_its_last_screen_until_killed() {
     );
 
     // Still there after the attach; gone after a kill.
-    assert!(session::session_exists(&session.name).expect("list sessions"));
+    assert!(server()
+        .session_exists(&session.name)
+        .expect("list sessions"));
     ClientMsg::Kill
         .write_to(&mut &*connect(&session.name))
         .expect("send kill");
@@ -1180,11 +1261,8 @@ fn the_server_reports_its_protocol_and_a_mismatch_explains_itself() {
     const RESTART: &str = "kill-server";
     let server = TestServer::named("protocol");
     let name = server.start("protocol", &IDLE_PROGRAM);
-    let scope = session::Scope {
-        socket: Some(server.socket.clone()),
-        ..session::Scope::default()
-    };
-    let reported = session::scoped(&scope, wmux::client::server_protocol);
+    let client = wmux::client::Client::of(session::Server::named(Some(&server.socket)));
+    let reported = client.server_protocol();
     assert_eq!(reported, Some(wmux::protocol::PROTOCOL));
     assert_eq!(wmux::client::protocol_mismatch(reported), None);
     assert_eq!(
@@ -1195,6 +1273,54 @@ fn the_server_reports_its_protocol_and_a_mismatch_explains_itself() {
     let older =
         wmux::client::protocol_mismatch(Some(OLDER)).expect("an older server explains itself");
     assert!(older.contains(RESTART), "{older}");
+    server.wmux(&["kill-session", "-t", &name]);
+}
+
+/// A command line that runs for longer than any test waits.
+#[cfg(windows)]
+const LONG_COMMAND: &str = "ping -n 60 127.0.0.1";
+#[cfg(not(windows))]
+const LONG_COMMAND: &str = "sleep 60";
+
+/// Runs `words` in process on another thread, cancels it after a moment,
+/// and returns what it ended with and how long the cancelling took.
+fn cancelled(context: wmux::exec::Context, words: &[&str]) -> (wmux::commands::Handled, Duration) {
+    const STARTED: Duration = Duration::from_millis(500);
+    let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+    let cancel = context.cancel.clone();
+    let running = std::thread::spawn(move || {
+        wmux::exec::execute(&words, &context, &mut Collected::default())
+    });
+    std::thread::sleep(STARTED);
+    let cancelled_at = Instant::now();
+    cancel.cancel();
+    let ended = running.join().expect("the command's thread");
+    (ended, cancelled_at.elapsed())
+}
+
+#[test]
+fn cancelling_stops_a_wait_and_a_shell_command() {
+    // A cmdlet's Ctrl-C reaches a command the library runs through its
+    // context's Cancel: a read waiting on the server ends, a child is killed.
+    const PROMPTLY: Duration = Duration::from_secs(5);
+    let server = TestServer::named("cancel");
+    let name = server.start("cancel", &IDLE_PROGRAM);
+    let context = || wmux::exec::Context {
+        socket: Some(server.socket.clone()),
+        session: None,
+        pane: None,
+        directory: std::env::temp_dir(),
+        program: wmux_exe(),
+        cancel: wmux::exec::Cancel::default(),
+    };
+
+    let (waited, took) = cancelled(context(), &["wait-for", "never-signalled"]);
+    assert_eq!(waited, Err(wmux::commands::CommandError::Cancelled));
+    assert!(took < PROMPTLY, "wait-for took {took:?} to stop");
+
+    let (ran, took) = cancelled(context(), &["run-shell", LONG_COMMAND]);
+    assert_eq!(ran, Err(wmux::commands::CommandError::Cancelled));
+    assert!(took < PROMPTLY, "run-shell took {took:?} to stop");
     server.wmux(&["kill-session", "-t", &name]);
 }
 

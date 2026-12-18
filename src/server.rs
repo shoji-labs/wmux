@@ -799,8 +799,8 @@ impl Home {
     /// session.
     fn socket(&self, session_name: &str) -> Result<String> {
         match self {
-            Home::Process => session::pipe_path(session_name),
-            Home::Server { .. } => session::server_pipe_path(),
+            Home::Process => session::Server::from_environment().pipe_path(session_name),
+            Home::Server { .. } => session::Server::from_environment().server_pipe_path(),
         }
     }
 
@@ -2344,7 +2344,7 @@ impl Hub {
 /// process exits when its last session ends.
 pub fn run_hub() -> Result<()> {
     let sid = session::current_user_sid()?;
-    let path = session::server_pipe_path_for(&sid);
+    let path = session::Server::from_environment().server_pipe_path_for(&sid);
     let mut listener =
         PipeListener::bind(&path, &sid).context("a wmux server is already running")?;
     log(&format!("server listening on {path}"));
@@ -2521,7 +2521,7 @@ fn foreign_pane(
 pub(crate) fn bind(name: &str) -> Result<PipeListener> {
     session::validate_name(name)?;
     let sid = session::current_user_sid()?;
-    let path = session::pipe_path_for(&sid, name);
+    let path = session::Server::from_environment().pipe_path_for(&sid, name);
     let listener = PipeListener::bind(&path, &sid)
         .with_context(|| format!("session {name:?} is already running"))?;
     log(&format!("listening on {}", listener.path()));

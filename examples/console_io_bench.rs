@@ -225,7 +225,7 @@ fn server_burst(
         burst.to_string(),
     ])?;
     std::env::set_var(wmux::session::SOCKET_ENV, SERVER);
-    let conn = PipeConn::connect(&wmux::session::pipe_path(SESSION)?)?;
+    let conn = PipeConn::connect(&wmux::session::Server::from_environment().pipe_path(SESSION)?)?;
     ClientMsg::Attach {
         cols: COLS,
         rows: ROWS,

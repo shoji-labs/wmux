@@ -403,7 +403,14 @@ fn run() -> Result<()> {
         Command::Ls { format } => in_library(|executor| executor.list_sessions(format)),
         Command::Attach { name, target } => {
             let named = match target {
-                Some(target) => Some(exec::place(Some(target), target::Kind::Session)?.session),
+                Some(target) => Some(
+                    exec::place(
+                        &client::Client::from_environment(),
+                        Some(target),
+                        target::Kind::Session,
+                    )?
+                    .session,
+                ),
                 None => name,
             };
             in_library(|executor| executor.attach(named))
@@ -518,7 +525,7 @@ impl exec::Output for Terminal {
     }
 
     fn attach(&mut self, session: &str) -> Result<()> {
-        finish_attach(session, client::attach(session)?)
+        finish_attach(session, client::Client::from_environment().attach(session)?)
     }
 
     fn input(&mut self) -> Result<String> {
@@ -561,7 +568,7 @@ fn cmd_send(name: &str, keys: &[String], no_enter: bool) -> Result<()> {
         // CR, not LF: that is what a terminal sends for Enter.
         text.push('\r');
     }
-    client::send_keys(name, &text)
+    client::Client::from_environment().send_keys(name, &text)
 }
 
 fn cmd_run(
@@ -591,11 +598,11 @@ fn cmd_key(name: &str, specs: &[String]) -> Result<()> {
         .iter()
         .map(|s| wmux::keys::Key::parse(s).map_err(anyhow::Error::msg))
         .collect::<Result<Vec<_>>>()?;
-    client::send_key_events(name, &keys)
+    client::Client::from_environment().send_key_events(name, &keys)
 }
 
 fn cmd_resize(name: &str, cols: u16, rows: u16) -> Result<()> {
-    let (got_cols, got_rows) = client::resize(name, cols, rows)?;
+    let (got_cols, got_rows) = client::Client::from_environment().resize(name, cols, rows)?;
     if (got_cols, got_rows) != (cols, rows) {
         bail!(
             "session {name:?} is {got_cols}x{got_rows}, not the requested {cols}x{rows} \
@@ -615,7 +622,7 @@ fn cmd_capture(
     scrollback: u32,
 ) -> Result<()> {
     let text = match wait_for {
-        Some(needle) => Some(client::capture_wait(
+        Some(needle) => Some(client::Client::from_environment().capture_wait(
             name,
             needle,
             std::time::Duration::from_secs(timeout_secs),
@@ -626,13 +633,28 @@ fn cmd_capture(
         CaptureFormat::Text if scrollback == 0 => {
             let screen = match text {
                 Some(t) => t,
-                None => client::capture(name)?,
+                None => client::Client::from_environment().capture(name)?,
             };
             println!("{screen}");
         }
-        CaptureFormat::Text => println!("{}", client::snapshot(name, scrollback)?.to_text()),
-        CaptureFormat::Json => println!("{}", client::snapshot(name, scrollback)?.to_json()),
-        CaptureFormat::Ansi => println!("{}", client::snapshot(name, scrollback)?.to_ansi()),
+        CaptureFormat::Text => println!(
+            "{}",
+            client::Client::from_environment()
+                .snapshot(name, scrollback)?
+                .to_text()
+        ),
+        CaptureFormat::Json => println!(
+            "{}",
+            client::Client::from_environment()
+                .snapshot(name, scrollback)?
+                .to_json()
+        ),
+        CaptureFormat::Ansi => println!(
+            "{}",
+            client::Client::from_environment()
+                .snapshot(name, scrollback)?
+                .to_ansi()
+        ),
     }
     Ok(())
 }
