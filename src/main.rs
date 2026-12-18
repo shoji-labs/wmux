@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use wmux::commands::{self, CommandError, Handled, Handler as _};
 use wmux::protocol::{BufferRequest, ServerMsg};
 use wmux::{client, console, default_host, launch, protocol, run, server, session, target, tmux};
 
@@ -54,6 +55,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// A tmux command wmux reads from its spec (src/commands.spec):
+    /// display-message, run-shell, if-shell, wait-for, paste-buffer, ...
+    /// `wmux list-commands` lists them, and `<command> --help` describes one.
+    #[command(external_subcommand)]
+    Tmux(Vec<String>),
+
     /// Create a session and attach to it.
     #[command(alias = "new-session")]
     New {
@@ -663,115 +670,6 @@ enum Command {
         path: String,
     },
 
-    /// Paste a paste buffer into a pane, tmux's paste-buffer: bracketed when
-    /// the pane's program asked for that.
-    #[command(name = "paste-buffer", alias = "pasteb")]
-    PasteBuffer {
-        /// The pane. Defaults to the pane this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        #[arg(short = 'b')]
-        name: Option<String>,
-
-        /// Delete the buffer after pasting it.
-        #[arg(short = 'd')]
-        delete: bool,
-
-        /// Accepted for tmux's sake: wmux brackets whenever the program asked.
-        #[arg(short = 'p')]
-        _bracket: bool,
-
-        /// Accepted for tmux's sake.
-        #[arg(short = 'r')]
-        _raw: bool,
-    },
-
-    /// Wait on a channel until another command signals it, tmux's wait-for:
-    /// how scripts wait for each other.
-    #[command(name = "wait-for", alias = "wait")]
-    WaitFor {
-        /// Wake everyone waiting on the channel.
-        #[arg(short = 'S', group = "step")]
-        signal: bool,
-
-        /// Take the channel's lock, waiting until no one else holds it.
-        #[arg(short = 'L', group = "step")]
-        lock: bool,
-
-        /// Let the channel's lock go.
-        #[arg(short = 'U', group = "step")]
-        unlock: bool,
-
-        channel: String,
-    },
-
-    /// Run a shell command, tmux's run-shell: its formats (#{pane_id})
-    /// expanded for the target pane, its output printed.
-    #[command(name = "run-shell")]
-    RunShell {
-        /// The pane whose formats the command names. Defaults to the pane
-        /// this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Start it and return at once.
-        #[arg(short = 'b')]
-        background: bool,
-
-        /// A tmux command, not a shell command.
-        #[arg(short = 'C')]
-        tmux_command: bool,
-
-        command: String,
-    },
-
-    /// Run one tmux command or another by a shell command's success,
-    /// tmux's if-shell.
-    #[command(name = "if-shell", alias = "if")]
-    IfShell {
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Accepted for tmux's sake: the condition is always waited for.
-        #[arg(short = 'b')]
-        _background: bool,
-
-        /// The condition is a format: true unless it expands to nothing or 0.
-        #[arg(short = 'F')]
-        format: bool,
-
-        condition: String,
-
-        /// The tmux command run when the condition holds.
-        then: String,
-
-        /// The tmux command run when it does not.
-        otherwise: Option<String>,
-    },
-
-    /// Print a message in tmux's format language: #{session_name},
-    /// #{pane_id}, #{?pane_dead,dead,alive} and the rest.
-    #[command(name = "display-message", alias = "display")]
-    DisplayMessage {
-        /// Session name. Defaults to the session this command runs inside.
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Print to stdout. Without it the message shows on the status line
-        /// of the session's clients, and prints when none is attached.
-        #[arg(short = 'p')]
-        print: bool,
-
-        /// How long the status line shows it, in milliseconds; tmux's
-        /// display-time option (750) by default.
-        #[arg(short = 'd')]
-        milliseconds: Option<u32>,
-
-        /// The message. Defaults to the session's name.
-        message: Option<String>,
-    },
-
     /// Press named keys in a session: F1, Alt-F10, C-x, Down, PgUp, Enter, ...
     ///
     /// Modifiers are Ctrl-/C-, Alt-/M- and Shift-/S-. A single character is
@@ -1283,25 +1181,6 @@ fn run() -> Result<()> {
             let place = place(target, target::Kind::Pane)?;
             cmd_capture((&place).into(), None, 0, format, scrollback)
         }
-        Command::DisplayMessage {
-            target,
-            print,
-            milliseconds,
-            message,
-        } => {
-            let place = place(target, target::Kind::Pane)?;
-            let format = message.unwrap_or_else(|| "#S".to_string());
-            if print || place.tree.clients == 0 {
-                print_formatted(&[place], &format);
-                return Ok(());
-            }
-            let mut words = vec!["display-message".to_string()];
-            if let Some(milliseconds) = milliseconds {
-                words.extend(["-d".to_string(), milliseconds.to_string()]);
-            }
-            words.extend(["--".to_string(), format]);
-            client::pane_command(&place.session, place.pane().id, &wmux::config::join(&words))
-        }
         Command::Key { name, keys } => cmd_key(&name, &keys),
         Command::Resize { name, cols, rows } => cmd_resize(&name, cols, rows),
         Command::Ls { format: None } => cmd_ls(),
@@ -1400,68 +1279,6 @@ fn run() -> Result<()> {
         Command::Detach { name, session } => cmd_detach(name.or(session)),
         Command::Keys => cmd_keys(),
         Command::KillServer => cmd_kill_server(),
-        Command::WaitFor {
-            signal,
-            lock,
-            unlock,
-            channel,
-        } => {
-            let step = match (signal, lock, unlock) {
-                (true, _, _) => protocol::WaitStep::Signal,
-                (_, true, _) => protocol::WaitStep::Lock,
-                (_, _, true) => protocol::WaitStep::Unlock,
-                _ => protocol::WaitStep::Wait,
-            };
-            client::wait_for(&channel, step)
-        }
-        Command::RunShell {
-            target,
-            background,
-            tmux_command,
-            command,
-        } => {
-            let command = formatted(target.clone(), &command);
-            if tmux_command {
-                return tmux_commands(target, &command);
-            }
-            let mut shell = launch::shell_command(&command);
-            if background {
-                shell
-                    .spawn()
-                    .with_context(|| format!("can't run {command:?}"))?;
-                return Ok(());
-            }
-            let status = shell
-                .status()
-                .with_context(|| format!("can't run {command:?}"))?;
-            match status.code() {
-                Some(0) => Ok(()),
-                code => bail!("'{command}' returned {}", code.unwrap_or(-1)),
-            }
-        }
-        Command::IfShell {
-            target,
-            format,
-            condition,
-            then,
-            otherwise,
-            ..
-        } => {
-            let condition = formatted(target.clone(), &condition);
-            let holds = match format {
-                true => wmux::format::is_true(&condition),
-                false => launch::shell_command(&condition)
-                    .stdout(std::process::Stdio::null())
-                    .status()
-                    .with_context(|| format!("can't run {condition:?}"))?
-                    .success(),
-            };
-            match (holds, otherwise) {
-                (true, _) => tmux_commands(target, &then),
-                (false, Some(otherwise)) => tmux_commands(target, &otherwise),
-                (false, None) => Ok(()),
-            }
-        }
         Command::SetBuffer { name, append, data } => buffer_done(BufferRequest::Set {
             name,
             text: data,
@@ -1519,19 +1336,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Command::PasteBuffer {
-            target,
-            name,
-            delete,
-            ..
-        } => {
-            let place = place(target, target::Kind::Pane)?;
-            buffer_done(BufferRequest::Paste {
-                pane: place.pane().id,
-                name,
-                delete,
-            })
-        }
+        Command::Tmux(words) => tmux_command_line(words),
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
             DefaultHostAction::Disable => default_host::disable(),
@@ -1659,6 +1464,141 @@ fn formatted(target: Option<String>, text: &str) -> String {
     match place(target, target::Kind::Pane) {
         Ok(place) => wmux::format::expand(text, &tmux::variables(&place)),
         Err(_) => text.to_string(),
+    }
+}
+
+/// A tmux command from the command line, read by its spec: `--help`
+/// describes it, and a command wmux does not run yet says so.
+fn tmux_command_line(words: Vec<String>) -> Result<()> {
+    let spec =
+        commands::find(words.first().map_or("", String::as_str)).map_err(anyhow::Error::msg)?;
+    if words
+        .iter()
+        .skip(1)
+        .take_while(|word| *word != "--")
+        .any(|word| word == "--help")
+    {
+        print!("{}", spec.help());
+        return Ok(());
+    }
+    let command = commands::TmuxCommand::parse(&words).map_err(anyhow::Error::msg)?;
+    CommandLine { words }
+        .handle(command)
+        .map_err(|why| anyhow::anyhow!("{why}"))
+}
+
+/// The tmux commands wmux runs from the command line. A command that acts in
+/// a session goes to its server as the words it was given, which the server
+/// reads as a key binding's.
+struct CommandLine {
+    words: Vec<String>,
+}
+
+impl CommandLine {
+    /// The words to the server, for the pane they name.
+    fn to_server(&self, target: Option<String>) -> Handled {
+        let place = place(target, target::Kind::Pane).map_err(|why| why.to_string())?;
+        client::pane_command(
+            &place.session,
+            place.pane().id,
+            &wmux::config::join(&self.words),
+        )
+        .map_err(|why| CommandError::Failed(format!("{why:#}")))
+    }
+}
+
+fn failed(why: anyhow::Error) -> CommandError {
+    CommandError::Failed(format!("{why:#}"))
+}
+
+impl commands::Handler for CommandLine {
+    fn display_message(&self, command: commands::DisplayMessage) -> Handled {
+        let place = place(command.target_pane.clone(), target::Kind::Pane).map_err(failed)?;
+        let format = command.message.unwrap_or_else(|| "#S".to_string());
+        // With no client to show it, it prints, as before tmux's -p was needed.
+        if command.print || place.tree.clients == 0 {
+            print_formatted(&[place], &format);
+            return Ok(());
+        }
+        self.to_server(command.target_pane)
+    }
+
+    fn paste_buffer(&self, command: commands::PasteBuffer) -> Handled {
+        self.to_server(command.target_pane)
+    }
+
+    fn wait_for(&self, command: commands::WaitFor) -> Handled {
+        let step = match (command.signal, command.lock, command.unlock) {
+            (true, _, _) => protocol::WaitStep::Signal,
+            (_, true, _) => protocol::WaitStep::Lock,
+            (_, _, true) => protocol::WaitStep::Unlock,
+            _ => protocol::WaitStep::Wait,
+        };
+        client::wait_for(&command.name, step).map_err(failed)
+    }
+
+    fn run_shell(&self, command: commands::RunShell) -> Handled {
+        let Some(program) = command.shell_command else {
+            return Err(CommandError::Failed("run-shell needs a command".into()));
+        };
+        let line = std::iter::once(program)
+            .chain(command.argument)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = formatted(command.target_pane.clone(), &line);
+        if command.tmux_command {
+            return tmux_commands(command.target_pane, &line).map_err(failed);
+        }
+        let mut shell = launch::shell_command(&line);
+        if command.background {
+            shell
+                .spawn()
+                .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+            return Ok(());
+        }
+        let status = shell
+            .status()
+            .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+        match status.code() {
+            Some(0) => Ok(()),
+            code => Err(CommandError::Failed(format!(
+                "'{line}' returned {}",
+                code.unwrap_or(-1)
+            ))),
+        }
+    }
+
+    fn if_shell(&self, command: commands::IfShell) -> Handled {
+        let condition = formatted(command.target_pane.clone(), &command.condition);
+        let holds = match command.format {
+            true => wmux::format::is_true(&condition),
+            false => launch::shell_command(&condition)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .map_err(|why| CommandError::Failed(format!("can't run {condition:?}: {why}")))?
+                .success(),
+        };
+        let chosen = match holds {
+            true => Some(command.then),
+            false => command.otherwise,
+        };
+        match chosen {
+            Some(chosen) => tmux_commands(command.target_pane, &chosen).map_err(failed),
+            None => Ok(()),
+        }
+    }
+
+    fn list_commands(&self, command: commands::ListCommands) -> Handled {
+        for spec in commands::SPECS {
+            if command
+                .command
+                .as_deref()
+                .is_none_or(|name| name == spec.name || spec.alias == Some(name))
+            {
+                println!("{}", spec.usage_with_alias());
+            }
+        }
+        Ok(())
     }
 }
 
