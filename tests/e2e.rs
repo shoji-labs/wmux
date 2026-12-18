@@ -2181,7 +2181,12 @@ fn display_message_and_run_shell_output_show_on_the_status_line() {
     .write_to(&mut &*conn)
     .expect("send attach");
     let mut terminal = terminal_model();
-    watch_until(&mut terminal, &rx, |screen| screen.contains('>'), "a prompt");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
 
     let greeting = format!("{GREETING}#{{session_id}}");
     let (shown, _, error) = wmux_command(&[
