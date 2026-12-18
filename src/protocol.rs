@@ -20,6 +20,12 @@ use std::io::{self, Read, Write};
 /// corrupt or hostile length prefix causing a huge allocation.
 pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
+/// The protocol this wmux speaks, which a server reports for [`ClientMsg::Version`].
+/// It goes up with any change to a message's encoding, so a client can tell
+/// a request that failed because the running server is another wmux's.
+/// Servers older than the number answer nothing and count as 0.
+pub const PROTOCOL: u32 = 1;
+
 mod tag {
     // client -> server
     pub const ATTACH: u8 = 0x01;
@@ -49,6 +55,7 @@ mod tag {
     pub const PANE_COMMAND: u8 = 0x19;
     pub const BUFFER: u8 = 0x1a;
     pub const WAIT_FOR: u8 = 0x1b;
+    pub const VERSION: u8 = 0x1c;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -71,6 +78,7 @@ mod tag {
     pub const TREE_REPLY: u8 = 0x8e;
     pub const OPENED: u8 = 0x8f;
     pub const BUFFERS: u8 = 0x90;
+    pub const VERSION_REPLY: u8 = 0x91;
 }
 
 /// A message sent from an attaching client to the session server.
@@ -151,6 +159,9 @@ pub enum ClientMsg {
     /// tmux's wait-for on a channel, a name scripts share through the
     /// server; answered with `Done` once it is done, or `Error`.
     WaitFor { channel: String, step: WaitStep },
+    /// Asks for the protocol the server speaks; answered with `Version`.
+    /// A server older than the question closes the connection instead.
+    Version,
 }
 
 /// What a wait-for does with its channel.
@@ -757,6 +768,8 @@ pub enum ServerMsg {
     ClientsReply(Vec<u32>),
     /// The request was carried out and has nothing to say.
     Done,
+    /// Reply to [`ClientMsg::Version`]: the server's [`PROTOCOL`].
+    Version(u32),
     /// Reply to [`ClientMsg::AdoptSession`]: the name the session was given.
     Adopted(String),
     /// Reply to [`ClientMsg::Tree`].
@@ -980,6 +993,7 @@ impl ClientMsg {
                 put_text(&mut payload, channel);
                 write_frame(w, tag::WAIT_FOR, &payload)
             }
+            ClientMsg::Version => write_frame(w, tag::VERSION, &[]),
         }
     }
 
@@ -1061,6 +1075,7 @@ impl ClientMsg {
                     channel: fields.text()?,
                 })
             }
+            tag::VERSION => Ok(ClientMsg::Version),
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -1114,6 +1129,9 @@ impl ServerMsg {
                     payload.extend_from_slice(&pid.to_le_bytes());
                 }
                 write_frame(w, tag::CLIENTS_REPLY, &payload)
+            }
+            ServerMsg::Version(protocol) => {
+                write_frame(w, tag::VERSION_REPLY, &protocol.to_le_bytes())
             }
         }
     }
@@ -1205,6 +1223,7 @@ impl ServerMsg {
                         .collect(),
                 ))
             }
+            tag::VERSION_REPLY => Fields(&payload).u32().map(ServerMsg::Version),
             other => Err(bad(format!("unknown server frame tag 0x{other:02x}"))),
         }
     }
@@ -1590,6 +1609,22 @@ mod tests {
         assert_eq!(
             ClientMsg::read_from(&mut cursor).unwrap(),
             ClientMsg::Detach
+        );
+    }
+
+    #[test]
+    fn the_protocol_question_and_its_answer_round_trip() {
+        let mut buf = Vec::new();
+        ClientMsg::Version.write_to(&mut buf).unwrap();
+        ServerMsg::Version(PROTOCOL).write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(buf);
+        assert_eq!(
+            ClientMsg::read_from(&mut cursor).unwrap(),
+            ClientMsg::Version
+        );
+        assert_eq!(
+            ServerMsg::read_from(&mut cursor).unwrap(),
+            ServerMsg::Version(PROTOCOL)
         );
     }
 

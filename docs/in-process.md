@@ -89,12 +89,15 @@ again, with the target's session and pane in the context, instead of starting
 
 ## Protocol version
 
-The server answers a `Version` request with its protocol number. A client
-asks once per server and fails with a clear error when the numbers differ
-("the running wmux server speaks protocol 3 and this wmux 4: restart it with
-`wmux kill-server`"). It matters once a library loaded into a long-lived
-PowerShell outlives an upgrade. `PROTOCOL` lives in `protocol.rs` and goes up
-with any change to a message's encoding.
+`protocol::PROTOCOL` goes up with any change to a message's encoding, and a
+server answers `ClientMsg::Version` with it (an older server closes the
+connection, and counts as 0). A mismatch does not refuse a request: wmux
+already reads older servers' replies so that running sessions survive an
+upgrade. When a request fails, the client asks the server's protocol and,
+if it differs, says so: "the running wmux server speaks protocol 0 and this
+wmux 1: `wmux kill-server` restarts it, ending its sessions". A server of
+the same wmux costs nothing extra. `client::server_protocol` is what
+`wmuxcore` reports, so a host can check before it relies on the server.
 
 ## Cancellation
 

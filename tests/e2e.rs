@@ -176,6 +176,7 @@ fn wait_for_screen_text(rx: &Receiver<ServerMsg>, needle: &str, timeout: Duratio
             | Ok(ServerMsg::Tree(_))
             | Ok(ServerMsg::Opened { .. })
             | Ok(ServerMsg::Buffers(_))
+            | Ok(ServerMsg::Version(_))
             | Ok(ServerMsg::Detached) => {}
             Ok(ServerMsg::Error(msg)) => panic!("server refused: {msg}"),
             Err(RecvTimeoutError::Timeout) => {}
@@ -1171,6 +1172,30 @@ impl wmux::exec::Output for Collected {
     fn row(&mut self, _format: &str, variables: &wmux::format::Variables) {
         self.rows.push(variables.clone());
     }
+}
+
+#[test]
+fn the_server_reports_its_protocol_and_a_mismatch_explains_itself() {
+    const OLDER: u32 = 0;
+    const RESTART: &str = "kill-server";
+    let server = TestServer::named("protocol");
+    let name = server.start("protocol", &IDLE_PROGRAM);
+    let scope = session::Scope {
+        socket: Some(server.socket.clone()),
+        ..session::Scope::default()
+    };
+    let reported = session::scoped(&scope, wmux::client::server_protocol);
+    assert_eq!(reported, Some(wmux::protocol::PROTOCOL));
+    assert_eq!(wmux::client::protocol_mismatch(reported), None);
+    assert_eq!(
+        wmux::client::protocol_mismatch(None),
+        None,
+        "no server, nothing to explain"
+    );
+    let older =
+        wmux::client::protocol_mismatch(Some(OLDER)).expect("an older server explains itself");
+    assert!(older.contains(RESTART), "{older}");
+    server.wmux(&["kill-session", "-t", &name]);
 }
 
 #[test]
