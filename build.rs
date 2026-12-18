@@ -12,7 +12,20 @@
 //! This does not replace code signing, which is the real fix. It removes the
 //! easiest thing to hold against the binary.
 
+#[path = "build/commands.rs"]
+mod commands;
+
 fn main() {
+    // tmux's commands, generated from their spec (src/commands.rs).
+    println!("cargo:rerun-if-changed=src/commands.spec");
+    println!("cargo:rerun-if-changed=build/commands.rs");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    if let Err(why) = commands::write(
+        std::path::Path::new("src/commands.spec"),
+        &out.join("commands.rs"),
+    ) {
+        panic!("{why}");
+    }
     println!("cargo:rerun-if-changed=build.rs");
 
     // Only the release workflow sets this: it selects the released wmux's

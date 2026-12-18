@@ -202,120 +202,6 @@ pub fn scrollback_rows(start: &str) -> Result<u32, String> {
     Ok(u32::try_from(-line.min(0)).unwrap_or(FULL_HISTORY_ROWS))
 }
 
-/// run-shell's and if-shell's flags, and the arguments after them.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ShellFlags {
-    /// -b: in the background, not waited for.
-    pub background: bool,
-    /// -C (run-shell): a tmux command, not a shell command.
-    pub tmux_command: bool,
-    /// -F (if-shell): the condition is a format, true unless empty or 0.
-    pub format: bool,
-    pub arguments: Vec<String>,
-}
-
-/// Reads run-shell's or if-shell's words after the command's name; -t, -c
-/// and -d take a value, which wmux leaves (the pane is the binding's).
-pub fn shell_flags(words: &[&str]) -> Result<ShellFlags, String> {
-    let mut flags = ShellFlags::default();
-    let mut words = words.iter();
-    while let Some(word) = words.next() {
-        match *word {
-            "-b" => flags.background = true,
-            "-C" => flags.tmux_command = true,
-            "-F" => flags.format = true,
-            "-E" => {}
-            "-t" | "-c" | "-d" => {
-                words.next();
-            }
-            "--" => {
-                flags
-                    .arguments
-                    .extend(words.by_ref().map(|w| w.to_string()));
-            }
-            flag if flag.starts_with('-') && flag.len() > 1 && flags.arguments.is_empty() => {
-                return Err(format!("unknown flag {flag}"));
-            }
-            argument => flags.arguments.push(argument.to_string()),
-        }
-    }
-    Ok(flags)
-}
-
-/// wait-for's words after its name: what it does, and the channel.
-pub fn wait_for_words(words: &[&str]) -> Result<(crate::protocol::WaitStep, String), String> {
-    use crate::protocol::WaitStep;
-    let (step, channel) = match words {
-        ["-S", channel] => (WaitStep::Signal, channel),
-        ["-L", channel] => (WaitStep::Lock, channel),
-        ["-U", channel] => (WaitStep::Unlock, channel),
-        [channel] if !channel.starts_with('-') => (WaitStep::Wait, channel),
-        _ => return Err("wait-for takes one of -S, -L or -U, and a channel".into()),
-    };
-    Ok((step, channel.to_string()))
-}
-
-/// display-message's words after its name.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct DisplayWords {
-    /// -p: print it rather than show it on the status line.
-    pub print: bool,
-    /// -d: how long the status line shows it; 0 for display-time.
-    pub milliseconds: u32,
-    /// The message, a format; tmux's default when none.
-    pub message: Option<String>,
-}
-
-/// display-message's flags and message. -t (the pane is the binding's or
-/// the command line's) takes its target; -c, -I and -v are not supported.
-pub fn display_words(words: &[&str]) -> Result<DisplayWords, String> {
-    let mut display = DisplayWords::default();
-    let mut words = words.iter();
-    while let Some(word) = words.next() {
-        match *word {
-            "-p" => display.print = true,
-            "-d" => {
-                let given = words.next().ok_or("-d needs a time in milliseconds")?;
-                display.milliseconds = given
-                    .parse()
-                    .map_err(|_| format!("-d {given}: not a time"))?;
-            }
-            "-t" => {
-                words.next();
-            }
-            "--" => {
-                display.message = words.next().map(|word| word.to_string());
-                break;
-            }
-            flag if flag.starts_with('-') && flag.len() > 1 && display.message.is_none() => {
-                return Err(format!("display-message: unknown flag {flag}"));
-            }
-            message => display.message = Some(message.to_string()),
-        }
-    }
-    Ok(display)
-}
-
-/// paste-buffer's flags in a key binding: the buffer -b names, and whether
-/// -d deletes it after. -p, -r and -t (the binding's pane is the active one)
-/// are taken and left; -s takes its separator.
-pub fn paste_buffer_flags(flags: &[&str]) -> Result<(Option<String>, bool), String> {
-    let (mut name, mut delete) = (None, false);
-    let mut flags = flags.iter();
-    while let Some(flag) = flags.next() {
-        match *flag {
-            "-b" => name = Some(flags.next().ok_or("-b needs a buffer name")?.to_string()),
-            "-d" => delete = true,
-            "-p" | "-r" => {}
-            "-s" | "-t" => {
-                flags.next();
-            }
-            other => return Err(format!("paste-buffer: unknown flag {other}")),
-        }
-    }
-    Ok((name, delete))
-}
-
 /// What a program inside a session reads to learn it runs under tmux:
 /// `TMUX` is `socket,server pid,session id`, `TMUX_PANE` the pane id, and
 /// `TERM_PROGRAM` and `TERM_PROGRAM_VERSION` name the multiplexer, as tmux
@@ -339,31 +225,6 @@ mod tests {
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
-    }
-
-    #[test]
-    fn display_message_takes_print_a_time_a_target_and_its_message() {
-        let (message, time) = ("#S: #{pane_id}", 2000);
-        let time_word = time.to_string();
-        let display = display_words(&["-p", "-t", "work:1", "-d", &time_word, message]).unwrap();
-        assert_eq!(
-            display,
-            DisplayWords {
-                print: true,
-                milliseconds: time,
-                message: Some(message.to_string()),
-            }
-        );
-        let flag_like = "-not-a-flag";
-        assert_eq!(
-            display_words(&["--", flag_like])
-                .unwrap()
-                .message
-                .as_deref(),
-            Some(flag_like)
-        );
-        assert_eq!(display_words(&[]).unwrap(), DisplayWords::default());
-        assert!(display_words(&["-z"]).is_err());
     }
 
     #[test]
@@ -426,35 +287,6 @@ mod tests {
             expanded("#{session_attached} #{session_many_attached} #{pane_dead_status}"),
             format!("2 1 {exit_code}")
         );
-    }
-
-    #[test]
-    fn shell_flags_come_before_the_commands() {
-        let (condition, then, otherwise) = ("exit 0", "split-window -h", "kill-pane");
-        assert_eq!(
-            shell_flags(&["-b", "-t", "%1", condition, then, otherwise]),
-            Ok(ShellFlags {
-                background: true,
-                arguments: vec![condition.into(), then.into(), otherwise.into()],
-                ..Default::default()
-            })
-        );
-        assert_eq!(
-            shell_flags(&["-F", "#{pane_dead}", then]).map(|f| f.format),
-            Ok(true)
-        );
-        assert!(shell_flags(&["-x", then]).is_err());
-    }
-
-    #[test]
-    fn paste_buffer_takes_its_buffer_and_whether_to_delete_it() {
-        let named = "mine";
-        assert_eq!(paste_buffer_flags(&[]), Ok((None, false)));
-        assert_eq!(
-            paste_buffer_flags(&["-p", "-b", named, "-d", "-t", "%1"]),
-            Ok((Some(named.to_string()), true))
-        );
-        assert!(paste_buffer_flags(&["-x"]).is_err());
     }
 
     #[test]

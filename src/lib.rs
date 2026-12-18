@@ -24,6 +24,7 @@
 pub mod buffers;
 pub mod client;
 pub mod client_ui;
+pub mod commands;
 pub mod config;
 pub mod console;
 pub mod default_host;

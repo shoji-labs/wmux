@@ -232,7 +232,8 @@ command returns once the session has consumed the keys.
 
 Programs written for tmux call it by its command names. wmux answers to the
 ones it has an equivalent of, and ships as `tmux.exe` beside `wmux.exe`, so
-such a program needs nothing more:
+such a program needs nothing more. `wmux list-commands` lists tmux's commands, and
+`wmux <command> --help` describes one; a command wmux does not run yet says so.
 
 ```powershell
 tmux new-session -d -s build 'pwsh -NoLogo'
