@@ -255,6 +255,47 @@ pub fn wait_for_words(words: &[&str]) -> Result<(crate::protocol::WaitStep, Stri
     Ok((step, channel.to_string()))
 }
 
+/// display-message's words after its name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DisplayWords {
+    /// -p: print it rather than show it on the status line.
+    pub print: bool,
+    /// -d: how long the status line shows it; 0 for display-time.
+    pub milliseconds: u32,
+    /// The message, a format; tmux's default when none.
+    pub message: Option<String>,
+}
+
+/// display-message's flags and message. -t (the pane is the binding's or
+/// the command line's) takes its target; -c, -I and -v are not supported.
+pub fn display_words(words: &[&str]) -> Result<DisplayWords, String> {
+    let mut display = DisplayWords::default();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match *word {
+            "-p" => display.print = true,
+            "-d" => {
+                let given = words.next().ok_or("-d needs a time in milliseconds")?;
+                display.milliseconds = given
+                    .parse()
+                    .map_err(|_| format!("-d {given}: not a time"))?;
+            }
+            "-t" => {
+                words.next();
+            }
+            "--" => {
+                display.message = words.next().map(|word| word.to_string());
+                break;
+            }
+            flag if flag.starts_with('-') && flag.len() > 1 && display.message.is_none() => {
+                return Err(format!("display-message: unknown flag {flag}"));
+            }
+            message => display.message = Some(message.to_string()),
+        }
+    }
+    Ok(display)
+}
+
 /// paste-buffer's flags in a key binding: the buffer -b names, and whether
 /// -d deletes it after. -p, -r and -t (the binding's pane is the active one)
 /// are taken and left; -s takes its separator.
@@ -298,6 +339,31 @@ mod tests {
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn display_message_takes_print_a_time_a_target_and_its_message() {
+        let (message, time) = ("#S: #{pane_id}", 2000);
+        let time_word = time.to_string();
+        let display = display_words(&["-p", "-t", "work:1", "-d", &time_word, message]).unwrap();
+        assert_eq!(
+            display,
+            DisplayWords {
+                print: true,
+                milliseconds: time,
+                message: Some(message.to_string()),
+            }
+        );
+        let flag_like = "-not-a-flag";
+        assert_eq!(
+            display_words(&["--", flag_like])
+                .unwrap()
+                .message
+                .as_deref(),
+            Some(flag_like)
+        );
+        assert_eq!(display_words(&[]).unwrap(), DisplayWords::default());
+        assert!(display_words(&["-z"]).is_err());
     }
 
     #[test]
