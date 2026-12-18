@@ -160,6 +160,7 @@ type Size = unsafe extern "C" fn(u32, i32, i32) -> i32;
 type Read = unsafe extern "C" fn(u32, *mut u8, i32) -> i32;
 type ReadBack = unsafe extern "C" fn(u32, i32, *mut u8, i32) -> i32;
 type Text = unsafe extern "C" fn(*const u8, i32) -> i32;
+type Message = unsafe extern "C" fn(u32, *const u8, i32, i32) -> i32;
 
 /// The started UI: the library's exports (`panes/UiExports.cs`). Every call
 /// only queues work for the UI thread.
@@ -179,6 +180,7 @@ pub struct Ui {
     keys_bound: Text,
     paste: Bytes,
     buffers: Text,
+    message: Message,
 }
 
 static SERVER: OnceLock<Box<dyn Server>> = OnceLock::new();
@@ -245,6 +247,7 @@ impl Ui {
                     keys_bound: std::mem::transmute::<Export, Text>(export("wmux_ui_keys_bound")?),
                     paste: std::mem::transmute::<Export, Bytes>(export("wmux_ui_paste")?),
                     buffers: std::mem::transmute::<Export, Text>(export("wmux_ui_buffers")?),
+                    message: std::mem::transmute::<Export, Message>(export("wmux_ui_message")?),
                 },
             )
         };
@@ -304,6 +307,14 @@ impl Ui {
         }
         // SAFETY: a buffer of the length given, copied before the call returns.
         unsafe { (self.buffers)(listed.as_ptr(), len(listed.as_bytes())) };
+    }
+
+    /// tmux's display-message: `text` on the status line of every client of
+    /// the session, for `milliseconds`, or tmux's display-time when 0.
+    pub fn message(&self, session: u32, text: &str, milliseconds: u32) {
+        let milliseconds = i32::try_from(milliseconds).unwrap_or(i32::MAX);
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.message)(session, text.as_ptr(), len(text.as_bytes()), milliseconds) };
     }
 
     /// The key tables a configuration file or a command set, as

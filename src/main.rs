@@ -760,9 +760,15 @@ enum Command {
         #[arg(short = 't', long = "target")]
         target: Option<String>,
 
-        /// Print to stdout. wmux always does; accepted for tmux's sake.
+        /// Print to stdout. Without it the message shows on the status line
+        /// of the session's clients, and prints when none is attached.
         #[arg(short = 'p')]
-        _print: bool,
+        print: bool,
+
+        /// How long the status line shows it, in milliseconds; tmux's
+        /// display-time option (750) by default.
+        #[arg(short = 'd')]
+        milliseconds: Option<u32>,
 
         /// The message. Defaults to the session's name.
         message: Option<String>,
@@ -1284,12 +1290,23 @@ fn run() -> Result<()> {
             cmd_capture((&place).into(), None, 0, format, scrollback)
         }
         Command::DisplayMessage {
-            target, message, ..
+            target,
+            print,
+            milliseconds,
+            message,
         } => {
             let place = place(target, target::Kind::Pane)?;
             let format = message.unwrap_or_else(|| "#S".to_string());
-            print_formatted(&[place], &format);
-            Ok(())
+            if print || place.tree.clients == 0 {
+                print_formatted(&[place], &format);
+                return Ok(());
+            }
+            let mut words = vec!["display-message".to_string()];
+            if let Some(milliseconds) = milliseconds {
+                words.extend(["-d".to_string(), milliseconds.to_string()]);
+            }
+            words.extend(["--".to_string(), format]);
+            client::pane_command(&place.session, place.pane().id, &wmux::config::join(&words))
         }
         Command::Key { name, keys } => cmd_key(&name, &keys),
         Command::Resize { name, cols, rows } => cmd_resize(&name, cols, rows),

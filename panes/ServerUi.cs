@@ -345,6 +345,30 @@ internal static class ServerUi
         Buffers = [.. Enumerable.Range(0, fields.Length / 2).Select(i => (fields[2 * i], fields[(2 * i) + 1]))];
     });
 
+    /// <summary>tmux's message-style: black on yellow.</summary>
+    private static readonly Style MessageStyle = Style.Colors(Color.Black, Color.Yellow);
+
+    /// <summary>tmux's display-time: how long a message stays on the status line.</summary>
+    private const int DisplayTime = 750;
+
+    /// <summary>
+    /// tmux's display-message: text on the status line of every client of
+    /// the session, for &lt;paramref name="milliseconds"/&gt;, or the display-time
+    /// option when 0.
+    /// </summary>
+    public static void Message(uint session, string text, int milliseconds) => App.Ui.Post(() =>
+    {
+        if (milliseconds <= 0)
+        {
+            milliseconds = int.TryParse(_keys.Option("display-time"), NumberStyles.None, CultureInfo.InvariantCulture, out var given) && given > 0 ? given : DisplayTime;
+        }
+
+        foreach (var client in ClientsOf(session))
+        {
+            client.ShowMessage(text, TimeSpan.FromMilliseconds(milliseconds));
+        }
+    });
+
     /// <summary>tmux's paste-buffer: text into a pane's program, bracketed when it asked for that.</summary>
     public static void Paste(uint pane, string text) => App.Ui.Post(() =>
     {
@@ -616,6 +640,8 @@ internal static class ServerUi
         private Element[] _cells = [];
         private string _division = string.Empty;
         private TaskBar? _status;
+        private Timer? _messageTimer;
+        private int _message;
         private volatile bool _prefixPending;
         private uint _active;
         private SessionShown _shown = new();
@@ -665,6 +691,7 @@ internal static class ServerUi
                 style = style with { Background = TmuxStyle.ColorOf(_keys.Option("status-bg") ?? string.Empty) ?? style.Background };
                 style = style with { Foreground = TmuxStyle.ColorOf(_keys.Option("status-fg") ?? string.Empty) ?? style.Foreground };
                 status.BarStyle = TmuxStyle.Apply(style, _keys.Option("status-style"));
+                status.MessageStyle = TmuxStyle.Apply(MessageStyle, _keys.Option("message-style"));
             }
 
             if (_cells.Length > 0)
@@ -745,6 +772,35 @@ internal static class ServerUi
         public void ShowRight()
         {
             UpdateRight();
+            View?.DrawFrame();
+        }
+
+        // A message on the status line until `shown` has passed; a newer one
+        // replaces it and its time.
+        public void ShowMessage(string text, TimeSpan shown)
+        {
+            if (_status is not { } status)
+            {
+                return;
+            }
+
+            status.Message = text.ReplaceLineEndings(" ");
+            var message = ++_message;
+            _messageTimer?.Dispose();
+            _messageTimer = new Timer(_ => App.Ui.Post(() => ClearMessage(message)), null, shown, Timeout.InfiniteTimeSpan);
+            View?.DrawFrame();
+        }
+
+        private void ClearMessage(int message)
+        {
+            if (message != _message || _status is not { } status)
+            {
+                return;
+            }
+
+            status.Message = null;
+            _messageTimer?.Dispose();
+            _messageTimer = null;
             View?.DrawFrame();
         }
 

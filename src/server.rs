@@ -1389,19 +1389,35 @@ impl Session {
                     _ => Err(format!("can't find window: {target}")),
                 }
             }
+            ["display-message", rest @ ..] => {
+                let display = crate::tmux::display_words(rest)?;
+                let text = self.expand_for(pane.id, display.message.as_deref().unwrap_or("#S"));
+                match display.print {
+                    true => Ok(()),
+                    false => self.display(&text, display.milliseconds),
+                }
+            }
             ["run-shell", rest @ ..] => {
                 let flags = crate::tmux::shell_flags(rest)?;
                 let [command] = flags.arguments.as_slice() else {
                     return Err("run-shell takes one command".into());
                 };
-                let (sess, pane, command) = (self.clone(), pane.clone(), command.clone());
+                let command = self.expand_for(pane.id, command);
+                let (sess, pane) = (self.clone(), pane.clone());
                 let tmux_command = flags.tmux_command;
+                // tmux shows what the command wrote in the pane; wmux shows its
+                // last line on the status line, as a message.
                 let run = move || {
                     let result = match tmux_command {
                         true => sess.pane_command(&pane, &command),
-                        false => run_shell(&command).and_then(|succeeded| match succeeded {
-                            true => Ok(()),
-                            false => Err("returned an error".into()),
+                        false => run_shell(&command).and_then(|(succeeded, written)| {
+                            if let Some(line) = last_line(&written) {
+                                let _ = sess.display(line, 0);
+                            }
+                            match succeeded {
+                                true => Ok(()),
+                                false => Err("returned an error".into()),
+                            }
                         }),
                     };
                     if let Err(why) = result {
@@ -1421,13 +1437,10 @@ impl Session {
                     [condition, then, otherwise] => (condition, then, Some(otherwise)),
                     _ => return Err("if-shell takes a condition and one or two commands".into()),
                 };
-                // A binding's format names nothing here yet: it is taken as written.
+                let condition = self.expand_for(pane.id, condition);
                 let holds = match flags.format {
-                    true => crate::format::is_true(&crate::format::expand(
-                        condition,
-                        &Default::default(),
-                    )),
-                    false => run_shell(condition)?,
+                    true => crate::format::is_true(&condition),
+                    false => run_shell(&condition)?.0,
                 };
                 match (holds, otherwise) {
                     (true, _) => self.pane_command(pane, then),
@@ -1701,6 +1714,33 @@ impl Session {
 
     fn client_count(&self) -> u32 {
         self.clients.lock().unwrap().len() as u32
+    }
+
+    /// A format expanded for one of the session's panes, as tmux expands a
+    /// command's formats for its target; as written when the pane is gone.
+    fn expand_for(&self, pane: u32, format: &str) -> String {
+        let tree = self.tree();
+        let found = tree.windows.iter().enumerate().find_map(|(window, facts)| {
+            let position = facts.panes.iter().position(|facts| facts.id == pane)?;
+            Some((window, position))
+        });
+        let Some((window, position)) = found else {
+            return format.to_string();
+        };
+        let place = crate::target::Place::at(self.name.clone(), tree, window, position);
+        crate::format::expand(format, &crate::tmux::variables(&place))
+    }
+
+    /// tmux's display-message: `text` on the status line of the session's
+    /// clients, for `milliseconds` (display-time when 0).
+    fn display(&self, text: &str, milliseconds: u32) -> std::result::Result<(), String> {
+        match server_ui::running() {
+            Some(ui) if self.client_count() > 0 => {
+                ui.message(self.id, text, milliseconds);
+                Ok(())
+            }
+            _ => Err("no client is attached to show the message".into()),
+        }
     }
 
     /// A status line's format expanded for the session's current window and
@@ -1988,19 +2028,28 @@ fn wait_for(name: &str, step: WaitStep) -> ServerMsg {
 }
 
 /// A shell command a binding runs (run-shell, if-shell's condition), with no
-/// console of its own and its output going nowhere (tmux would show it in
-/// the pane): whether it succeeded.
-fn run_shell(command: &str) -> std::result::Result<bool, String> {
+/// console of its own: whether it succeeded, and what it wrote.
+fn run_shell(command: &str) -> std::result::Result<(bool, String), String> {
     use std::process::Stdio;
     let mut process = crate::launch::shell_command(command);
     crate::platform::process::without_window(&mut process);
     process
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
+        .output()
+        .map(|output| {
+            let mut written = String::from_utf8_lossy(&output.stdout).into_owned();
+            written.push_str(&String::from_utf8_lossy(&output.stderr));
+            (output.status.success(), written)
+        })
         .map_err(|e| format!("{e}"))
+}
+
+/// The last line a command wrote, the one a status line has room for.
+fn last_line(written: &str) -> Option<&str> {
+    written
+        .lines()
+        .map(str::trim_end)
+        .rfind(|line| !line.is_empty())
 }
 
 /// Text into a pane's program as a paste: by the UI, which brackets it when

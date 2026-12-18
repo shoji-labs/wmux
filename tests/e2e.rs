@@ -2158,6 +2158,66 @@ fn status_options_move_the_status_line_to_the_top_and_turn_it_off() {
 }
 
 #[test]
+fn display_message_and_run_shell_output_show_on_the_status_line() {
+    const PREFIX: u8 = 0x02;
+    const RUN: u8 = b'M';
+    const SHOWN_FOR_MILLISECONDS: &str = "60000";
+    const GREETING: &str = "hello-";
+    const RAN: &str = "ran-";
+    let config = std::env::temp_dir().join(format!("wmux-e2e-dmsg-{}.conf", std::process::id()));
+    std::fs::write(
+        &config,
+        format!("bind-key M run-shell \"Write-Output {RAN}#{{pane_id}}\"\n"),
+    )
+    .expect("write the configuration file");
+    let config_path = config.display().to_string();
+    let session = start_session_in("dmsg", &[("WMUX_CONFIG", &config_path)], &[], &IDLE_PROGRAM);
+    let conn = connect(&session.name);
+    let rx = spawn_reader(conn.clone());
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &*conn)
+    .expect("send attach");
+    let mut terminal = terminal_model();
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains('>'),
+        "a prompt",
+    );
+
+    let greeting = format!("{GREETING}#{{session_id}}");
+    let (shown, _, error) = wmux_command(&[
+        "display-message",
+        "-t",
+        &session.name,
+        "-d",
+        SHOWN_FOR_MILLISECONDS,
+        &greeting,
+    ]);
+    assert!(shown, "display-message failed: {error}");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(&format!("{GREETING}$")),
+        "the message on the status line",
+    );
+
+    ClientMsg::Input(vec![PREFIX, RUN])
+        .write_to(&mut &*conn)
+        .expect("type the binding");
+    watch_until(
+        &mut terminal,
+        &rx,
+        |screen| screen.contains(&format!("{RAN}%")),
+        "run-shell's output on the status line",
+    );
+    let _ = std::fs::remove_file(&config);
+}
+
+#[test]
 fn prefix_x_asks_before_it_kills_the_pane() {
     const PREFIX: u8 = 0x02;
     const SPLIT: u8 = b'%';
