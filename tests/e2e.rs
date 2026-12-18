@@ -1130,6 +1130,30 @@ impl Drop for TestServer {
 const IDLE: &str = "cmd.exe";
 #[cfg(not(windows))]
 const IDLE: &str = "sh";
+#[test]
+fn every_test_server_has_a_name_of_its_own() {
+    // Two tests that name the same server share it when they run at once:
+    // one's session names collide with the other's, and the first to end
+    // kills the other's server.
+    const SOURCE: &str = include_str!("e2e.rs");
+    const OPENING: &str = "TestServer::named(\"";
+    let mut names: Vec<&str> = SOURCE
+        .split(OPENING)
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+        .collect();
+    names.sort_unstable();
+    let shared: Vec<&str> = names
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect();
+    assert!(
+        shared.is_empty(),
+        "test servers named more than once: {shared:?}"
+    );
+}
+
 const IDLE_PROGRAM: [&str; 1] = [IDLE];
 /// The name tmux gives IDLE's window, its program's.
 #[cfg(windows)]
@@ -1415,8 +1439,8 @@ fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
     const FAILS: &str = "exit 1";
     const THEN: &str = "set-buffer -b chosen then";
     const OTHERWISE: &str = "set-buffer -b chosen otherwise";
-    let server = TestServer::named("shell");
-    let name = server.start("shell", &IDLE_PROGRAM);
+    let server = TestServer::named("run-shell");
+    let name = server.start("run-shell", &IDLE_PROGRAM);
     let ok = |args: &[&str]| {
         let (done, out, error) = server.wmux(args);
         assert!(done, "{args:?} failed: {error}");
