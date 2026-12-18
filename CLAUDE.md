@@ -640,8 +640,13 @@ there. The e2e tests wait with `wait_for_pwsh`, which runs a probe. The
 e2e tests' idle program is `IDLE` (`cmd.exe` / `sh`); never write
 `cmd.exe` or cmd syntax into a test that is not Windows-only.
 
-Test on the Mac with `ssh mac` (its login shell is pwsh): `scp` the tree to
-`/tmp/wmux-unix` and build with `CARGO_TARGET_DIR=/tmp/wmux-target`.
+Test on the Mac with `ssh mac` (its login shell is pwsh): copy the tree to
+`/tmp/wmux-unix` and build with `CARGO_TARGET_DIR=/tmp/wmux-target`. Copy
+with `tar` over ssh, not `scp`: Windows scp fails on OneDrive's reparse
+points and leaves directories unwritable. Run the tests with
+`$env:SHELL="/bin/zsh"`: CI's runners have bash or zsh, and a pwsh
+`SHELL` hides a test that runs PowerShell through the default shell
+(`run-shell`, `if-shell`); write those with `echo`, which every shell has.
 
 ## ARM64
 

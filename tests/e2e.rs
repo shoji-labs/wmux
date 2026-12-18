@@ -2296,7 +2296,8 @@ fn display_message_and_run_shell_output_show_on_the_status_line() {
     let config = std::env::temp_dir().join(format!("wmux-e2e-dmsg-{}.conf", std::process::id()));
     std::fs::write(
         &config,
-        format!("bind-key M run-shell \"Write-Output {RAN}#{{pane_id}}\"\n"),
+        // echo, which every default shell has: pwsh, cmd, sh.
+        format!("bind-key M run-shell \"echo {RAN}#{{pane_id}}\"\n"),
     )
     .expect("write the configuration file");
     let config_path = config.display().to_string();
