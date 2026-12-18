@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.1.0](https://github.com/shoji-labs/wmux/compare/v1.0.0...v1.1.0) (2026-12-18)
+
+
+### Features
+
+* a spec of tmux's commands that generates their parsers and handlers ([#113](https://github.com/shoji-labs/wmux/issues/113)) ([c21cbfc](https://github.com/shoji-labs/wmux/commit/c21cbfc5a5b09f92240af94904d5f923b915ec8c))
+* apply tmux's status line options (status, position, style, left, right) ([#109](https://github.com/shoji-labs/wmux/issues/109)) ([1aed8f1](https://github.com/shoji-labs/wmux/commit/1aed8f1cba4cd74ca0682fcd409acb6c1a714543))
+* copy mode from the keyboard with prefix [ ([#102](https://github.com/shoji-labs/wmux/issues/102)) ([84a7e14](https://github.com/shoji-labs/wmux/commit/84a7e145852ae331eea4af905e2486c5ebfbb3ba))
+* Ctrl-B shows what the next key does, and a right click opens tmux's pane menu ([#96](https://github.com/shoji-labs/wmux/issues/96)) ([78c21e7](https://github.com/shoji-labs/wmux/commit/78c21e788534c0e34a28dee6afb289febb1e149e))
+* Ctrl-B z zooms the active pane to the whole window ([#91](https://github.com/shoji-labs/wmux/issues/91)) ([7bbd300](https://github.com/shoji-labs/wmux/commit/7bbd3000a2c0ebae133e22e40e9d25a594dad21e))
+* number the panes with prefix q (display-panes) ([#101](https://github.com/shoji-labs/wmux/issues/101)) ([8bb0468](https://github.com/shoji-labs/wmux/commit/8bb046829639f4083fb541bc221dfcb4137709b6))
+* paste buffers, Ctrl-B ] and Ctrl-B = ([#104](https://github.com/shoji-labs/wmux/issues/104)) ([096769e](https://github.com/shoji-labs/wmux/commit/096769e93cefd8e863ef7316079716cea8779c06))
+* prefix x and & ask before they kill the pane or the window, as tmux's do ([#99](https://github.com/shoji-labs/wmux/issues/99)) ([44d1e56](https://github.com/shoji-labs/wmux/commit/44d1e56dd5281fa4ba052e338b77b6323d343a47))
+* run-shell and if-shell, from the command line and key bindings ([#107](https://github.com/shoji-labs/wmux/issues/107)) ([0ea1088](https://github.com/shoji-labs/wmux/commit/0ea108862f7d143244d5a9d7c233fd172acf3ba9))
+* set TERM_PROGRAM in panes and take the default shell from SHELL, as tmux does ([#103](https://github.com/shoji-labs/wmux/issues/103)) ([3d133aa](https://github.com/shoji-labs/wmux/commit/3d133aac668a8c587e34050c80b7f18049288165))
+* show display-message and run-shell output on the status line ([#111](https://github.com/shoji-labs/wmux/issues/111)) ([f6faba6](https://github.com/shoji-labs/wmux/commit/f6faba643ddc9bf80d0545285f30462798cd80bc))
+* swap-pane, rotate-window and resize-pane, from the keys and the command line ([#92](https://github.com/shoji-labs/wmux/issues/92)) ([89338e2](https://github.com/shoji-labs/wmux/commit/89338e204e7e3fb5275a20f724bcf2da0cef640c))
+* tmux's buffer commands, the buffers held by the server ([#105](https://github.com/shoji-labs/wmux/issues/105)) ([62abd7d](https://github.com/shoji-labs/wmux/commit/62abd7d178782f58741e28606c7ea5272ff54c4f))
+* tmux's five preset layouts, from Ctrl-B Space, Alt-1..5 and select-layout ([#94](https://github.com/shoji-labs/wmux/issues/94)) ([1fd495d](https://github.com/shoji-labs/wmux/commit/1fd495d009d738566226bce1161af8c6cafaaead))
+* wait-for channels and locks ([#108](https://github.com/shoji-labs/wmux/issues/108)) ([de8c20f](https://github.com/shoji-labs/wmux/commit/de8c20fcc28a11aba14429a8d90c782f367d94d5))
+* wmux on macOS and Linux ([#112](https://github.com/shoji-labs/wmux/issues/112)) ([416c753](https://github.com/shoji-labs/wmux/commit/416c7531a0af3fcd63339d1e07f123dab03edc32))
+* wmux reads your .tmux.conf: prefix, bind-key, unbind-key, source-file ([#98](https://github.com/shoji-labs/wmux/issues/98)) ([363ae2e](https://github.com/shoji-labs/wmux/commit/363ae2e5968dc6e03b317b3d9c9671314e22a60a))
+
+
+### Bug Fixes
+
+* start PowerShell, not the bash SHELL names, in new sessions ([#106](https://github.com/shoji-labs/wmux/issues/106)) ([1f158c0](https://github.com/shoji-labs/wmux/commit/1f158c0c85c1e1dd4817922be9771b187abc83d2))
+* **test:** give each e2e test server a name of its own ([#115](https://github.com/shoji-labs/wmux/issues/115)) ([34d681a](https://github.com/shoji-labs/wmux/commit/34d681a1bef884e22ec0d12086981b88b74fecf1))
+
+
+### Performance Improvements
+
+* README speed numbers with bursts drawn once a frame, and the benchmark that measured them ([#97](https://github.com/shoji-labs/wmux/issues/97)) ([11d37fb](https://github.com/shoji-labs/wmux/commit/11d37fbc2988a6c8415acd077f9b051081a2a4e1))
+
 ## [1.0.0](https://github.com/shoji-labs/wmux/compare/v0.20.0...v1.0.0) (2026-12-17)
 
 
