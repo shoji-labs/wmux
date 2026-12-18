@@ -37,6 +37,14 @@ internal static unsafe class UiExports
         return Run(() => ServerUi.BuffersChanged(text));
     }
 
+    /// <summary>tmux's display-message: text on the status line of a session's clients, for a time in milliseconds (0: display-time).</summary>
+    [UnmanagedCallersOnly(EntryPoint = "wmux_ui_message")]
+    public static int Message(uint session, byte* bytes, int length, int milliseconds)
+    {
+        var text = Encoding.UTF8.GetString(bytes, length);
+        return Run(() => ServerUi.Message(session, text, milliseconds));
+    }
+
     /// <summary>tmux's paste-buffer: text into a pane's program.</summary>
     [UnmanagedCallersOnly(EntryPoint = "wmux_ui_paste")]
     public static int Paste(uint pane, byte* bytes, int length)

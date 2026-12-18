@@ -202,6 +202,7 @@ holds tmux's commands:
 | `set -g status off` | No status line; the window takes its row |
 | `set -g status-position top` | The status line at the top |
 | `set -g status-left '[#S] '`, `set -g status-right '#{=21:pane_title} %H:%M'` | The status line's ends, with tmux's formats and `strftime` codes, cut to `status-left-length` (10) and `status-right-length` (40); `#[...]` style markers are left out for now |
+| `set -g message-style "fg=white,bg=red"`, `set -g display-time 2000` | The colours of a message on the status line (`display-message`, `run-shell` in a binding), and how long it stays |
 | `set -g status-style "fg=white,bg=colour235,bold"` | The status line's colours, as tmux writes them (`status-bg` and `status-fg` too): names, `brightred`, `colour123`, `#1e90ff` |
 | `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
 
@@ -255,7 +256,7 @@ tmux kill-session -t build
 | `has-session -t` | exit code 0 when the session is running |
 | `send-keys -t [-l]` | key names are pressed, anything else is typed |
 | `capture-pane -p -t [-e] [-S]` | `capture` |
-| `display-message -p [-t] <format>` | prints the format, expanded |
+| `display-message [-p] [-d ms] [-t] <format>` | shows the format, expanded, on the status line of the session's clients for `display-time` (750 ms) or `-d`; prints it with `-p`, or when no client is attached |
 | `new-window [-t] [-n] [-d] [-c] [-P] [-F]` | another window in the session |
 | `select-window -t` | makes a window the current one |
 | `next-window`, `previous-window`, `last-window` | step through the session's windows |
@@ -273,7 +274,7 @@ tmux kill-session -t build
 | `load-buffer [-b] <path or ->` | sets a buffer from a file or standard input |
 | `list-buffers [-F]` | the buffers, the newest first (`#{buffer_name}`, `#{buffer_size}`, `#{buffer_sample}`) |
 | `delete-buffer [-b]` | deletes the newest buffer, or the one `-b` names |
-| `run-shell [-b] [-C] [-t] <command>` | runs a command in PowerShell (or `WMUX_SHELL`) with its `#{...}` formats expanded for the pane, and prints its output; `-C` runs a tmux command instead |
+| `run-shell [-b] [-C] [-t] <command>` | runs a command in PowerShell (or `WMUX_SHELL`) with its `#{...}` formats expanded for the pane, and prints its output; `-C` runs a tmux command instead. In a key binding, the last line it writes shows on the status line |
 | `if-shell [-F] [-t] <condition> <command> [<command>]` | runs the first tmux command when the condition succeeds (with `-F`, when the format is not empty or 0), the other when it fails |
 | `wait-for [-S] [-L] [-U] <channel>` | waits until another command signals the channel (`-S`); `-L` and `-U` take and let go of its lock. A signal no one waited for wakes the next wait at once |
 | `paste-buffer [-t] [-b] [-d]` | pastes a buffer into a pane, bracketed when its program asked for that; `-d` deletes it after |
