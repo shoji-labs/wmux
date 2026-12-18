@@ -1439,8 +1439,8 @@ fn run_shell_expands_formats_and_if_shell_picks_a_command_by_the_result() {
     const FAILS: &str = "exit 1";
     const THEN: &str = "set-buffer -b chosen then";
     const OTHERWISE: &str = "set-buffer -b chosen otherwise";
-    let server = TestServer::named("shell");
-    let name = server.start("shell", &IDLE_PROGRAM);
+    let server = TestServer::named("run-shell");
+    let name = server.start("run-shell", &IDLE_PROGRAM);
     let ok = |args: &[&str]| {
         let (done, out, error) = server.wmux(args);
         assert!(done, "{args:?} failed: {error}");
