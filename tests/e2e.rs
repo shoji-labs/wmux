@@ -1314,7 +1314,19 @@ fn a_program_that_cannot_start_is_reported_by_the_command_that_asked() {
 fn a_legacy_session_lives_in_the_server_with_ids_of_its_own() {
     let server = TestServer::named("legacy");
     let filler = server.start("filler", &IDLE_PROGRAM);
-    let name = server.start("legacy", &["--legacy", "cmd.exe", "/k", "prompt LEGACY$G"]);
+    // --legacy is wmux's own: `new` takes it, tmux's new-session does not.
+    let name = format!("legacy-{}", std::process::id());
+    let (started, _, error) = server.wmux(&[
+        "new",
+        "-d",
+        "-s",
+        &name,
+        "--legacy",
+        "cmd.exe",
+        "/k",
+        "prompt LEGACY$G",
+    ]);
+    assert!(started, "could not start {name}: {error}");
     let wait_for = |text: &str| {
         let (appeared, screen, error) = server.wmux(&[
             "capture",

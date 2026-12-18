@@ -175,8 +175,15 @@ nothing else parses its words. To support one:
 3. Do not add a clap variant for it: `Command::Tmux` takes every command
    clap does not know.
 
-The commands still in clap or in `pane_command`'s word matching move to the
-spec's handlers one at a time.
+Every tmux command wmux runs is read by the spec. clap keeps only wmux's
+own commands (`new`, `attach`, `ls`, `kill`, `detach`, `send`, `capture`,
+`key`, `keys`, `resize`, `run`, `default-host`, `server`), which may take
+options tmux's commands do not (`new --legacy`, `capture --wait-for`); the
+tmux names (`new-session`, `kill-session`, ...) are the spec's and take only
+tmux's flags. The configuration file's commands (set-option, bind-key,
+unbind-key, source-file) are `config::run`'s, for a file, a binding and the
+command line alike. A generated struct's `to_words()` gives the command back
+as words, which is how the command line forwards one to the server.
 
 The crate is deliberately split into a lib and a thin bin so integration tests
 can drive the protocol without a console.

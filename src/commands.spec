@@ -10,6 +10,7 @@
 #       -x                  a flag
 #       -x field            a flag, named for wmux's code
 #       -x <value>          a flag with a value
+#       -x <value> field    a flag with a value, its field named for wmux's code
 #       -x <value>...       a flag given any number of times
 #       -x [value]          a flag whose value may be left out
 #       first [second [rest ...]]
@@ -28,8 +29,8 @@ attach-session (attach): Attach to an existing session.
 
 bind-key (bind): Bind a key to one or more commands.
     -N <note>
-    -n
-    -r
+    -n root
+    -r repeat
     -T <key-table>
     key [command [argument ...]]
 
@@ -53,16 +54,16 @@ capture-pane (capturep): Capture pane content.
     -b <buffer-name>
     -C
     -E <end-line>
-    -e
+    -e escapes
     -F
     -H
     -I
-    -J
+    -J join
     -L
     -M
     -N
     -P
-    -p
+    -p print
     -q
     -R
     -S <start-line>
@@ -278,7 +279,7 @@ join-pane (joinp): Move a pane into another window.
     -y <height>
 
 kill-pane (killp): Destroy one or more panes.
-    -a
+    -a all
     -f <filter>
     -t <target-pane>
 
@@ -292,7 +293,7 @@ kill-session: Destroy one or more sessions.
     -t <target-session>
 
 kill-window (killw): Destroy one or more windows.
-    -a
+    -a all
     -f <filter>
     -t <target-window>
 
@@ -343,12 +344,12 @@ list-keys (lsk): List key bindings.
     [key]
 
 list-panes (lsp): List panes and their state.
-    -a
+    -a all
     -F <format>
     -f <filter>
     -O <order>
     -r
-    -s
+    -s session
     -t <target-window>
 
 list-sessions (ls): List sessions and their state.
@@ -358,7 +359,7 @@ list-sessions (ls): List sessions and their state.
     -r
 
 list-windows (lsw): List windows and their state.
-    -a
+    -a all
     -F <format>
     -f <filter>
     -O <order>
@@ -452,13 +453,13 @@ new-session (new): Create a new session.
     -A
     -c <start-directory>
     -D
-    -d
+    -d detached
     -E
     -e <environment>...
     -F <format>
     -f <flags>
     -n <window-name>
-    -P
+    -P print
     -s <session-name>
     -t <target-session>
     -X
@@ -470,13 +471,13 @@ new-window (neww): Create a window.
     -a
     -b
     -c <start-directory>
-    -d
+    -d detached
     -E
     -e <environment>...
     -F <format>
     -k
     -n <window-name>
-    -P
+    -P print
     -S
     -t <target-window>
     [shell-command [argument ...]]
@@ -540,16 +541,16 @@ rename-window (renamew): Rename a window.
     new-name
 
 resize-pane (resizep): Resize or zoom a pane.
-    -D [lines]
-    -L [columns]
+    -D [lines] down
+    -L [columns] left
     -M
-    -R [columns]
+    -R [columns] right
     -T
     -t <target-pane>
-    -U [lines]
+    -U [lines] up
     -x <width>
     -y <height>
-    -Z
+    -Z zoom
     [adjustment]
 
 resize-window (resizew): Resize a window.
@@ -581,9 +582,9 @@ respawn-window (respawnw): Restart every pane in a window.
     [shell-command [argument ...]]
 
 rotate-window (rotatew): Rotate panes in a window.
-    -D
+    -D down
     -t <target-window>
-    -U
+    -U up
     -Z
 
 run-shell (run): Run a shell command.
@@ -598,39 +599,39 @@ run-shell (run): Run a shell command.
     [shell-command [argument ...]] -- Its #{...} formats are expanded for the target pane.
 
 save-buffer (saveb): Save a paste buffer to a file.
-    -a
+    -a append
     -b <buffer-name>
     path
 
 select-layout (selectl): Choose or apply a layout.
     -E
-    -n
+    -n next
     -o
-    -p
+    -p previous
     -t <target-pane>
     [layout-name]
 
 select-pane (selectp): Select or mark a pane.
-    -D
+    -D down
     -d
     -e
     -g
-    -L
-    -l
+    -L left
+    -l last
     -M
     -m
     -n
     -P <value>
-    -R
+    -R right
     -T <title>
     -t <target-pane>
-    -U
+    -U up
     -Z
 
 select-window (selectw): Select a window.
-    -l
-    -n
-    -p
+    -l last
+    -n next
+    -p previous
     -T
     -t <target-window>
 
@@ -639,7 +640,7 @@ send-keys (send): Send keys to a pane or client.
     -F
     -H
     -K
-    -l
+    -l literal
     -M
     -N <repeat-count>
     -R
@@ -661,7 +662,7 @@ server-access: Manage access to the tmux server.
     [user|group]
 
 set-buffer (setb): Create or modify a paste buffer.
-    -a
+    -a append
     -b <buffer-name>
     -n <new-buffer-name>
     -t <target-client>
@@ -693,25 +694,25 @@ set-hook: Set or remove a hook.
 set-option (set): Set a server, session, or pane option.
     -a
     -F
-    -g
+    -g global
     -o
     -p
-    -q
+    -q quiet
     -s
     -t <target-pane>
     -U
-    -u
-    -w
+    -u unset
+    -w window
     option [value]
 
 set-window-option (setw): Set a window option.
     -a
     -F
-    -g
+    -g global
     -o
-    -q
+    -q quiet
     -t <target-window>
-    -u
+    -u unset
     option [value]
 
 show-buffer (showb): Print a paste buffer.
@@ -764,33 +765,33 @@ show-window-options (showw): Show window options.
 source-file (source): Load commands from a configuration file.
     -F
     -n
-    -q
+    -q quiet
     -t <target-pane>
     -v
     path ...
 
 split-window (splitw): Create a new pane by splitting a window.
     -B <border-lines>
-    -b
+    -b before
     -c <start-directory>
-    -d
+    -d detached
     -E
     -e <environment>...
     -F <format>
     -f
-    -h
+    -h horizontal
     -I
     -k
     -l <size>
     -m <message>
-    -P
+    -P print
     -p <percentage>
     -R <inactive-border-style>
     -S <active-border-style>
     -s <style>
     -T <title>
     -t <target-pane>
-    -v
+    -v vertical
     -W
     -Z
     [shell-command [argument ...]]
@@ -801,11 +802,11 @@ suspend-client (suspendc): Suspend a client.
     -t <target-client>
 
 swap-pane (swapp): Swap two panes.
-    -D
+    -D down
     -d
     -s <src-pane>
     -t <dst-pane>
-    -U
+    -U up
     -Z
 
 swap-window (swapw): Swap two windows.
@@ -839,9 +840,9 @@ switch-mode: Switch the active pane mode.
     [command]
 
 unbind-key (unbind): Remove key bindings.
-    -a
-    -n
-    -q
+    -a all
+    -n root
+    -q quiet
     -T <key-table>
     [key]
 

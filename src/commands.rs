@@ -277,7 +277,8 @@ pub fn find(word: &str) -> Result<&'static Spec, String> {
     }
 }
 
-#[allow(clippy::doc_markdown, non_snake_case)]
+// Generated code: one shape for every command, not the tidiest for each.
+#[allow(clippy::doc_markdown, clippy::iter_cloned_collect, non_snake_case)]
 mod generated {
     use super::{find, parse_words, CommandError, Flag, FlagValue, Handled, Parsed, Spec};
     include!(concat!(env!("OUT_DIR"), "/commands.rs"));
@@ -336,7 +337,7 @@ mod tests {
 
         let program = ["pwsh", "-NoLogo"];
         let split = SplitWindow::parse(&words(&format!("-h {}", program.join(" ")))).unwrap();
-        assert!(split.flag_h);
+        assert!(split.horizontal);
         assert_eq!(split.shell_command.as_deref(), Some(program[0]));
         assert_eq!(split.argument, program[1..]);
     }
@@ -355,14 +356,11 @@ mod tests {
         assert_eq!(
             ResizePane::parse(&words(&format!("-D {lines}")))
                 .unwrap()
-                .lines,
+                .down,
             Some(Some(lines.to_string()))
         );
-        assert_eq!(
-            ResizePane::parse(&words("-D -Z")).unwrap().lines,
-            Some(None)
-        );
-        assert_eq!(ResizePane::parse(&[]).unwrap().lines, None);
+        assert_eq!(ResizePane::parse(&words("-D -Z")).unwrap().down, Some(None));
+        assert_eq!(ResizePane::parse(&[]).unwrap().down, None);
     }
 
     #[test]
@@ -382,6 +380,30 @@ mod tests {
         assert_eq!(SPECS.len(), TMUX_COMMANDS);
         for spec in SPECS {
             assert_eq!(find(spec.name).unwrap().name, spec.name);
+        }
+    }
+
+    #[test]
+    fn a_command_s_words_parse_back_to_it() {
+        let lines = [
+            "split-window -h -l 30% -t %3 pwsh -NoLogo",
+            "resize-pane -D -Z",
+            "resize-pane -U 4",
+            "new-session -d -e A=1 -e B=2 -s work",
+            "display-message -- -dashed",
+            "if-shell -F '#{pane_dead}' kill-pane",
+        ];
+        for line in lines {
+            let parsed = TmuxCommand::parse(&crate::tmux::split_command(line)).unwrap();
+            let words = match &parsed {
+                TmuxCommand::SplitWindow(command) => command.to_words(),
+                TmuxCommand::ResizePane(command) => command.to_words(),
+                TmuxCommand::NewSession(command) => command.to_words(),
+                TmuxCommand::DisplayMessage(command) => command.to_words(),
+                TmuxCommand::IfShell(command) => command.to_words(),
+                other => panic!("not in the list: {other:?}"),
+            };
+            assert_eq!(TmuxCommand::parse(&words).unwrap(), parsed, "{line}");
         }
     }
 
