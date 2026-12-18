@@ -541,10 +541,6 @@ fn run_reports_a_failing_command_without_killing_the_session() {
 }
 
 #[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
-)]
 fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
     // A session's ConPTY *is* a real console, so wmux can host its own client
     // and exercise the whole key path: input bytes -> conhost key records ->
@@ -558,8 +554,8 @@ fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
     let inner = start_session("kbinner");
     let outer = start_session("kbouter");
 
-    wmux::client::capture_wait(&inner.name, "PS ", SHELL_TIMEOUT).expect("inner shell");
-    wmux::client::capture_wait(&outer.name, "PS ", SHELL_TIMEOUT).expect("outer shell");
+    wait_for_pwsh(&inner.name);
+    wait_for_pwsh(&outer.name);
 
     // Split at the source so the marker only ever appears in *output*, never
     // in the echoed command.
@@ -602,10 +598,6 @@ fn ctrl_b_then_d_is_intercepted_by_the_client_not_the_session() {
 }
 
 #[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
-)]
 fn a_lone_prefix_is_swallowed_rather_than_reaching_the_shell() {
     // If the prefix leaked through, PSReadLine would act on it. Sending the
     // prefix followed by Enter must leave the command line untouched, so the
@@ -613,8 +605,8 @@ fn a_lone_prefix_is_swallowed_rather_than_reaching_the_shell() {
     let inner = start_session("kbsolo");
     let outer = start_session("kbsoloout");
 
-    wmux::client::capture_wait(&inner.name, "PS ", SHELL_TIMEOUT).expect("inner shell");
-    wmux::client::capture_wait(&outer.name, "PS ", SHELL_TIMEOUT).expect("outer shell");
+    wait_for_pwsh(&inner.name);
+    wait_for_pwsh(&outer.name);
 
     // Mark inner so we can tell its screen from outer's. Waiting on "PS "
     // would match outer's *own* prompt and race ahead of the attach.
@@ -648,18 +640,14 @@ fn a_lone_prefix_is_swallowed_rather_than_reaching_the_shell() {
 }
 
 #[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
-)]
 fn detach_from_outside_works_without_any_keyboard() {
     // The escape hatch: if the prefix key cannot be delivered at all, a second
     // terminal can still free the attached client.
     let inner = start_session("extinner");
     let outer = start_session("extouter");
 
-    wmux::client::capture_wait(&inner.name, "PS ", SHELL_TIMEOUT).expect("inner shell");
-    wmux::client::capture_wait(&outer.name, "PS ", SHELL_TIMEOUT).expect("outer shell");
+    wait_for_pwsh(&inner.name);
+    wait_for_pwsh(&outer.name);
 
     let marker = format!("EXTMARK{}", std::process::id());
     let (head, tail) = marker.split_at(7);
@@ -690,10 +678,6 @@ fn detach_from_outside_works_without_any_keyboard() {
 }
 
 #[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "attach needs a ShojiTty release with shoji-labs/ShojiTty#82"
-)]
 fn bare_wmux_detach_inside_a_session_detaches_it() {
     // Typing `wmux detach` at a session's own prompt should do what the prefix
     // key does. The session server exports WMUX_SESSION, so the command can
@@ -701,8 +685,8 @@ fn bare_wmux_detach_inside_a_session_detaches_it() {
     let inner = start_session("selfinner");
     let outer = start_session("selfouter");
 
-    wmux::client::capture_wait(&inner.name, "PS ", SHELL_TIMEOUT).expect("inner shell");
-    wmux::client::capture_wait(&outer.name, "PS ", SHELL_TIMEOUT).expect("outer shell");
+    wait_for_pwsh(&inner.name);
+    wait_for_pwsh(&outer.name);
 
     let marker = format!("SELFMARK{}", std::process::id());
     let (head, tail) = marker.split_at(8);

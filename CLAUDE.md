@@ -599,9 +599,8 @@ needs a government photo ID and a matching selfie.
 
 wmux builds and runs its server on macOS and Linux (started 2026-12-17,
 branch `feat/unix-support`). Sessions, `ls`, `send-keys`, `capture-pane`,
-`kill-*` and `attach` work on a Mac. `attach` needs ShojiTty's
-`ConsoleRelay` on Unix (shoji-labs/ShojiTty#82); until a release has it,
-`panes/Directory.Packages.props` names one without. ShojiTty has no
+`kill-*` and `attach` work on a Mac. `attach` uses ShojiTty's
+`ConsoleRelay`, on Unix since ShojiTty 0.24.0. ShojiTty has no
 Windows-only API: what wmux needs from the terminal is added there for
 every system, never worked around in wmux.
 

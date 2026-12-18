@@ -252,7 +252,8 @@ impl Pane {
     fn screens() -> Result<&'static server_ui::Ui> {
         server_ui::running().ok_or_else(|| {
             anyhow::anyhow!(
-                "the screen is kept by wmux-panes.dll, which is not running: {}",
+                "the screen is kept by {}, which is not running: {}",
+                crate::platform::library::PANES,
                 server_ui::failure().unwrap_or("it was not started")
             )
         })

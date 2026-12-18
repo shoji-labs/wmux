@@ -265,7 +265,7 @@ impl Ui {
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
             0 => Ok(ui),
-            _ => Err("the UI in wmux-panes.dll did not start".to_string()),
+            _ => Err(format!("the UI in {LIBRARY} did not start")),
         }
     }
 
