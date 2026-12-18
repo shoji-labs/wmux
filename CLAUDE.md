@@ -137,7 +137,7 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | File | Responsibility |
 |---|---|
 | `src/protocol.rs` | Length-prefixed frame codec. Hand-rolled; no serde. |
-| `src/pipe.rs` | Named pipe listener and connection, overlapped I/O. |
+| `src/pipe.rs` | The transport's one API over `pipe/windows.rs` (named pipes, overlapped I/O) and `pipe/unix.rs` (Unix domain sockets). |
 | `src/session.rs` | Name validation, pipe paths, discovery, user SID. |
 | `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY; its screen is the UI's) or `Backend::Legacy`, client fanout. |
 | `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
@@ -573,6 +573,38 @@ report at https://www.microsoft.com/en-us/wdsi/filesubmission.
 Individual developers are eligible for Artifact Signing; the old requirement
 for three years of company trading history was dropped. Identity validation
 needs a government photo ID and a matching selfie.
+
+## macOS and Linux
+
+wmux builds and runs its server on macOS and Linux (started 2026-12-17,
+branch `feat/unix-support`). Sessions, `ls`, `send-keys`, `capture-pane`
+and `kill-*` work on a Mac; `attach` does not yet, because ShojiTty's
+`ConsoleRelay` (the client's terminal side) is Windows-only. Its Unix
+half belongs in ShojiTty, beside `UnixConsoleTakeover`, which already
+puts a terminal in raw mode; not in Rust.
+
+- **Transport.** `pipe/unix.rs` gives named pipes' API over Unix domain
+  sockets in `$TMUX_TMPDIR` (or `/tmp`) `/wmux-<uid>/`, a directory only
+  the user can enter; a name owned by another user is refused. The uid
+  plays the SID's part in every name. Not `$TMPDIR`: on macOS it is too
+  long for the 104 bytes a socket address holds.
+- **A socket's file outlives its server**, where a pipe goes with its
+  last handle. Discovery (`session::answers`) counts a name only when a
+  connection to it succeeds, and `bind` takes over a name nobody answers
+  on. Connecting is harmless here: the Windows rule against probing a
+  pipe does not apply to a socket.
+- **The server is started with `setsid`**, as tmux's is: no controlling
+  terminal, so closing the terminal sends it no `SIGHUP`.
+- **The default shell is tmux's**: `WMUX_SHELL`, `SHELL`, `/bin/sh`.
+  `run` still assumes PowerShell.
+- **`--legacy` and the default-terminal handoff are Windows-only.**
+  `legacy_unsupported.rs` stands in for `legacy.rs`: its `Legacy` has no
+  values, so the server's `Backend::Legacy` arms compile and never run.
+- **`build.rs` publishes `wmux-panes.dylib` / `.so`** with NativeAOT for
+  `osx-*` / `linux-*`; `server_ui.rs` loads it with `dlopen`.
+
+Test on the Mac with `ssh mac`; its login shell is pwsh. Keep its
+`CARGO_TARGET_DIR` out of any synced folder.
 
 ## ARM64
 

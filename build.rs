@@ -35,10 +35,23 @@ fn main() {
 
     // Only meaningful on Windows targets; the resource compiler does not exist
     // elsewhere.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_windows_resources();
     }
 
+    if let Err(error) = publish_panes() {
+        // CI sets this: a release without the library cannot draw a terminal.
+        if std::env::var_os("WMUX_REQUIRE_PANES").is_some() {
+            panic!("could not build wmux-panes: {error}");
+        }
+        println!("cargo:warning=could not build wmux-panes: {error}");
+        println!("cargo:warning=wmux will build, but cannot attach a terminal");
+    }
+}
+
+/// The version resource and the application manifest, and the stack size
+/// Windows gives the main thread.
+fn embed_windows_resources() {
     // The command line parser builds every subcommand's arguments in one
     // frame, which unoptimised no longer fits the megabyte Windows gives a
     // main thread. Eight is what Linux gives one.
@@ -96,15 +109,6 @@ fn main() {
         println!("cargo:warning=could not embed the version resource: {error}");
         println!("cargo:warning=the binary will build, but without version metadata");
     }
-
-    if let Err(error) = publish_panes() {
-        // CI sets this: a release without the library cannot draw a terminal.
-        if std::env::var_os("WMUX_REQUIRE_PANES").is_some() {
-            panic!("could not build wmux-panes.dll: {error}");
-        }
-        println!("cargo:warning=could not build wmux-panes.dll: {error}");
-        println!("cargo:warning=wmux will build, but cannot attach a terminal");
-    }
 }
 
 /// What an unpublished build adds to its version: the commit, the machine
@@ -143,13 +147,22 @@ fn build_tag() -> String {
     format!("{commit}-{arch}{profile}")
 }
 
-/// Compiles `panes/` (the server's ShojiTty UI, .NET) ahead of time into
-/// `wmux-panes.dll` and puts it beside the executable, where the server
-/// looks for it (`src/server_ui.rs`).
+/// Compiles `panes/` (the server's ShojiTty UI, .NET) ahead of time into a
+/// shared library (`wmux-panes.dll`, `.dylib` or `.so`) and puts it beside
+/// the executable, where the server looks for it (`src/server_ui.rs`).
 fn publish_panes() -> Result<(), String> {
     use std::path::{Path, PathBuf};
 
-    const LIBRARY: &str = "wmux-panes.dll";
+    let variable = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
+    // .NET's name for the system, and NativeAOT's suffix for a shared
+    // library there (it adds no `lib` prefix).
+    let (system, suffix) = match variable("CARGO_CFG_TARGET_OS")?.as_str() {
+        "windows" => ("win", "dll"),
+        "macos" => ("osx", "dylib"),
+        "linux" => ("linux", "so"),
+        other => return Err(format!("no .NET runtime is named for {other}")),
+    };
+    let library = format!("wmux-panes.{suffix}");
     // The project's own files, not its bin and obj, which every publish
     // changes.
     let sources = std::fs::read_dir("panes")
@@ -162,10 +175,9 @@ fn publish_panes() -> Result<(), String> {
     }
     println!("cargo:rerun-if-env-changed=WMUX_REQUIRE_PANES");
 
-    let variable = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
     let runtime = match variable("CARGO_CFG_TARGET_ARCH")?.as_str() {
-        "x86_64" => "win-x64",
-        "aarch64" => "win-arm64",
+        "x86_64" => format!("{system}-x64"),
+        "aarch64" => format!("{system}-arm64"),
         other => return Err(format!("no .NET runtime is named for {other}")),
     };
     let out = PathBuf::from(variable("OUT_DIR")?);
@@ -181,7 +193,7 @@ fn publish_panes() -> Result<(), String> {
             "--nologo",
             "-nr:false",
         ])
-        .args(["-c", "Release", "-r", runtime])
+        .args(["-c", "Release", "-r", &runtime])
         .arg("--artifacts-path")
         .arg(out.join("panes-artifacts"))
         .arg("-o")
@@ -219,13 +231,13 @@ fn publish_panes() -> Result<(), String> {
         .find(|above| above.file_name().is_some_and(|name| name == "build"))
         .and_then(std::path::Path::parent)
         .ok_or("OUT_DIR is not where cargo puts it")?;
-    std::fs::copy(published.join(LIBRARY), beside_the_exe.join(LIBRARY))
-        .map_err(|e| format!("{LIBRARY} could not be copied: {e}"))?;
+    std::fs::copy(published.join(&library), beside_the_exe.join(&library))
+        .map_err(|e| format!("{library} could not be copied: {e}"))?;
     // A test binary is not beside the executable; where, again, depends on
     // cargo's version. The unit tests load the library from here.
     println!(
         "cargo:rustc-env=WMUX_PANES_BUILT={}",
-        published.join(LIBRARY).display()
+        published.join(&library).display()
     );
     Ok(())
 }

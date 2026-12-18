@@ -5,8 +5,10 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(windows)]
+use wmux::default_host;
 use wmux::protocol::{BufferRequest, ServerMsg};
-use wmux::{client, console, default_host, launch, protocol, run, server, session, target, tmux};
+use wmux::{client, console, launch, protocol, run, server, session, target, tmux};
 
 /// Default screen for `wmux new -d`. A legacy console that cannot be this
 /// large (the limit depends on the monitor and console font) is clamped to
@@ -894,6 +896,7 @@ enum Command {
     /// that exits with a non-zero code stays in `wmux ls` until you attach to
     /// it or kill it, so its output is never lost.
     #[command(name = "default-host")]
+    #[cfg(windows)]
     DefaultHost {
         #[command(subcommand)]
         action: DefaultHostAction,
@@ -926,6 +929,7 @@ enum Command {
 
     /// Internal: the COM server Windows starts for a default-terminal handoff.
     #[command(hide = true)]
+    #[cfg(windows)]
     ComServer {
         /// COM appends -Embedding.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -934,6 +938,7 @@ enum Command {
 
     /// Internal: the trampoline inside a legacy session's hidden console.
     #[command(hide = true)]
+    #[cfg(windows)]
     ConsoleHost {
         /// The pipe the server asks this process to read and drive the
         /// console over.
@@ -951,6 +956,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[cfg(windows)]
 enum DefaultHostAction {
     /// Register wmux as the default terminal. Needs Windows Terminal or
     /// Windows Terminal Preview installed, for its OpenConsole.
@@ -1515,6 +1521,7 @@ fn run() -> Result<()> {
                 delete,
             })
         }
+        #[cfg(windows)]
         Command::DefaultHost { action } => match action {
             DefaultHostAction::Enable { visible } => default_host::enable(visible),
             DefaultHostAction::Disable => default_host::disable(),
@@ -1546,7 +1553,9 @@ fn run() -> Result<()> {
                 server::ExitPolicy { keep_failed },
             )
         }
+        #[cfg(windows)]
         Command::ComServer { .. } => wmux::handoff::com_server_main(),
+        #[cfg(windows)]
         Command::ConsoleHost {
             control,
             cols,

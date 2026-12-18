@@ -82,3 +82,35 @@ jobs:
 
       - name: Release build
         run: cargo build --release
+
+  # macOS and Linux: the build, the panes library (NativeAOT, .dylib/.so)
+  # and the unit tests. Not the end-to-end suite yet: attach needs ShojiTty's
+  # terminal relay on Unix first.
+  check-unix:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --lib --bins
+
+      - name: Release build
+        run: cargo build --release

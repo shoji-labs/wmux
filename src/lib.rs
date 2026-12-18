@@ -26,12 +26,15 @@ pub mod client;
 pub mod client_ui;
 pub mod config;
 pub mod console;
+#[cfg(windows)]
 pub mod default_host;
 pub mod format;
+#[cfg(windows)]
 pub mod handoff;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+#[cfg_attr(not(windows), path = "legacy_unsupported.rs")]
 pub mod legacy;
 pub mod pipe;
 pub mod protocol;

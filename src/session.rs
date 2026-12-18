@@ -11,7 +11,26 @@ use anyhow::{bail, Context, Result};
 const PIPE_PREFIX: &str = "wmux";
 
 /// Directory that Windows exposes the named pipe filesystem under.
-const PIPE_DIR: &str = r"\\.\pipe\";
+#[cfg(windows)]
+fn pipe_dir() -> String {
+    r"\\.\pipe\".to_string()
+}
+
+/// The directory a Unix user's sockets live in, as tmux's do:
+/// `$TMUX_TMPDIR` or `/tmp`, then `wmux-<uid>`. Not `$TMPDIR`: on macOS that
+/// is a path long enough that a socket in it passes the 104 bytes a socket
+/// address holds. [`crate::pipe::PipeListener::bind`] makes it, private to
+/// the user.
+#[cfg(unix)]
+fn pipe_dir() -> String {
+    let base = std::env::var("TMUX_TMPDIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    format!("{}/wmux-{uid}/", base.trim_end_matches('/'))
+}
 
 /// Longest session name we accept. Pipe names may be up to 256 characters
 /// total and the SID eats a chunk of that, so we stay well clear.
@@ -43,7 +62,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 /// Builds the full pipe path for a session belonging to the given user SID.
 pub fn pipe_path_for(sid: &str, name: &str) -> String {
-    format!("{PIPE_DIR}{}", pipe_leaf_for(sid, name))
+    format!("{}{}", pipe_dir(), pipe_leaf_for(sid, name))
 }
 
 /// Builds the full pipe path for a session belonging to the current user.
@@ -103,7 +122,43 @@ fn server_pipe_leaf_for(sid: &str) -> String {
 
 /// The full path of the server's own pipe, for the given user SID.
 pub fn server_pipe_path_for(sid: &str) -> String {
-    format!("{PIPE_DIR}{}", server_pipe_leaf_for(sid))
+    format!("{}{}", pipe_dir(), server_pipe_leaf_for(sid))
+}
+
+/// The names in the pipe directory. On Unix the directory does not exist
+/// until a server has made it, which means nothing is running.
+fn pipe_directory_names() -> Result<Vec<String>> {
+    let dir = pipe_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if cfg!(unix) && e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to enumerate named pipes at {dir}"))
+        }
+    };
+    Ok(entries
+        .flatten()
+        // Pipe names are almost always ASCII; skip anything that is not
+        // valid UTF-16-to-UTF-8 rather than failing the whole listing.
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|leaf| answers(&dir, leaf))
+        .collect())
+}
+
+/// Whether a server is behind this name. A named pipe exists only while its
+/// server holds it, so on Windows every listed name has one; and asking
+/// would take the instance the server waits on (see [`session_exists`]).
+#[cfg(windows)]
+fn answers(_dir: &str, _leaf: &str) -> bool {
+    true
+}
+
+/// Whether a server is behind this name. A socket's file stays when its
+/// server dies or exits without removing it, so only a connection tells, as
+/// tmux finds out; the server reads the end of it as a client that left.
+#[cfg(unix)]
+fn answers(dir: &str, leaf: &str) -> bool {
+    std::os::unix::net::UnixStream::connect(format!("{dir}{leaf}")).is_ok()
 }
 
 /// The full path of the current user's server's own pipe.
@@ -115,11 +170,7 @@ pub fn server_pipe_path() -> Result<String> {
 /// [`session_exists`] gives.
 pub fn server_running() -> Result<bool> {
     let leaf = server_pipe_leaf_for(&current_user_sid()?);
-    let entries = std::fs::read_dir(PIPE_DIR)
-        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
-    Ok(entries
-        .flatten()
-        .any(|entry| entry.file_name().to_str() == Some(leaf.as_str())))
+    Ok(pipe_directory_names()?.contains(&leaf))
 }
 
 /// Recovers a session name from a pipe leaf name, if it belongs to `sid`.
@@ -138,22 +189,10 @@ pub fn session_name_from_leaf(sid: &str, leaf: &str) -> Option<String> {
 /// pipe disappears and it stops showing up here.
 pub fn list_sessions() -> Result<Vec<String>> {
     let sid = current_user_sid()?;
-    let entries = std::fs::read_dir(PIPE_DIR)
-        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
-
-    let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let leaf = entry.file_name();
-        let leaf = match leaf.to_str() {
-            Some(s) => s,
-            // Pipe names are almost always ASCII; skip anything that is not
-            // valid UTF-16-to-UTF-8 rather than failing the whole listing.
-            None => continue,
-        };
-        if let Some(name) = session_name_from_leaf(&sid, leaf) {
-            names.push(name);
-        }
-    }
+    let mut names: Vec<String> = pipe_directory_names()?
+        .iter()
+        .filter_map(|leaf| session_name_from_leaf(&sid, leaf))
+        .collect();
     names.sort();
     names.dedup();
     Ok(names)
@@ -268,9 +307,13 @@ pub fn current_user_sid() -> Result<String> {
     }
 }
 
-#[cfg(not(windows))]
+/// The user's uid, which plays the SID's part in every path: the directory
+/// of sockets is already the user's alone, so this only keeps one shape of
+/// name on every system.
+#[cfg(unix)]
 pub fn current_user_sid() -> Result<String> {
-    bail!("wmux only runs on Windows")
+    // SAFETY: getuid cannot fail.
+    Ok(unsafe { libc::getuid() }.to_string())
 }
 
 #[cfg(test)]
@@ -323,7 +366,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             pipe_path_for(SID, SESSION),
-            format!(r"\\.\pipe\wmux.{SID}.{server}{SESSION}")
+            format!(r"{}wmux.{SID}.{server}{SESSION}", pipe_dir())
         );
     }
 

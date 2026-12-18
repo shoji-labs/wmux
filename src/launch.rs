@@ -10,10 +10,13 @@ use crate::{console, session};
 /// `DETACHED_PROCESS` is the whole trick: the server gets no console at all,
 /// so when the terminal window that launched it is closed, the `CTRL_CLOSE_EVENT`
 /// conhost sends to that console never reaches the server.
+#[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// Escapes a job object that would otherwise kill the server when the parent
 /// terminal exits. Not every job permits breakaway, so this is best-effort.
+#[cfg(windows)]
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 /// How long `wmux new` waits for the server to publish its pipe.
@@ -56,9 +59,6 @@ pub fn is_wmux(path: &std::path::Path) -> bool {
 
 /// Launches `wmux` with these arguments as a console-less background process.
 pub fn spawn_detached(arguments: &[String]) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
     let exe = std::env::current_exe().context("could not locate the wmux executable")?;
     // The program started is the one running. A test binary that came here
     // would start itself with these arguments, and that copy another.
@@ -69,9 +69,48 @@ pub fn spawn_detached(arguments: &[String]) -> Result<()> {
         );
     }
     console::keep_std_handles_from_children();
+    spawn_detached_process(&exe, arguments)
+}
+
+/// Starts `exe` in a session of its own (`setsid`), as tmux starts its
+/// server: no controlling terminal, so closing the terminal that ran
+/// `wmux new` sends it no `SIGHUP`, and not in the shell's process group, so
+/// the shell's job control never stops or kills it.
+#[cfg(unix)]
+fn spawn_detached_process(exe: &std::path::Path, arguments: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(exe);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe, which is all a pre_exec hook may
+    // call between fork and exec.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let mut child = command
+        .spawn()
+        .context("failed to start the wmux session server")?;
+    // The server never exits while this process waits on it; reap it from a
+    // thread so it does not stay a zombie should this process outlive it.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_detached_process(exe: &std::path::Path, arguments: &[String]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
 
     let build = |flags: u32| {
-        let mut c = Command::new(&exe);
+        let mut c = Command::new(exe);
         c.args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -102,16 +141,18 @@ pub fn spawn_detached(arguments: &[String]) -> Result<()> {
     }
 }
 
+/// The value of a variable naming a shell, when it names one.
+fn shell_variable(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.trim().is_empty())
+}
+
 /// Picks the shell to run when the user does not name one: `WMUX_SHELL`,
 /// then PowerShell. Not tmux's `SHELL`: on Windows Git Bash and Claude Code
 /// set it to bash, and wmux's sessions (`run` among them) are PowerShell's.
+#[cfg(windows)]
 pub fn default_shell() -> String {
-    if let Some(shell) = std::env::var_os("WMUX_SHELL") {
-        if let Ok(s) = shell.into_string() {
-            if !s.trim().is_empty() {
-                return s;
-            }
-        }
+    if let Some(shell) = shell_variable("WMUX_SHELL") {
+        return shell;
     }
     // Prefer PowerShell 7 when it is installed, fall back to Windows PowerShell.
     if which("pwsh.exe") {
@@ -119,6 +160,15 @@ pub fn default_shell() -> String {
     } else {
         "powershell.exe".to_string()
     }
+}
+
+/// Picks the shell to run when the user does not name one, as tmux does
+/// there: `WMUX_SHELL`, then the login shell `SHELL` names, then `/bin/sh`.
+#[cfg(unix)]
+pub fn default_shell() -> String {
+    shell_variable("WMUX_SHELL")
+        .or_else(|| shell_variable("SHELL"))
+        .unwrap_or_else(|| "/bin/sh".to_string())
 }
 
 /// A shell command line, as tmux's run-shell and if-shell run it: by the
@@ -144,6 +194,7 @@ pub fn shell_command(command: &str) -> std::process::Command {
         "pwsh" | "powershell" => {
             process.args(["-NoProfile", "-NonInteractive", "-Command", command]);
         }
+        #[cfg(windows)]
         "cmd" => {
             use std::os::windows::process::CommandExt;
             // cmd reads its own command line, not argv: given as it is.
@@ -157,6 +208,7 @@ pub fn shell_command(command: &str) -> std::process::Command {
 }
 
 /// Cheap PATH lookup; avoids pulling in a crate for one call.
+#[cfg(windows)]
 fn which(exe: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;

@@ -4,6 +4,7 @@
 //!
 //! In a test binary of its own: the handoff reaches the server this process
 //! is pointed at, and that is set for the whole process.
+#![cfg(windows)]
 
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::CommandExt;

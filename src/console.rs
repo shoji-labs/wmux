@@ -107,10 +107,28 @@ pub fn ensure_console() {
 #[cfg(not(windows))]
 pub fn ensure_console() {}
 
-#[cfg(not(windows))]
+/// The terminal's size, from whichever of the standard streams is one.
+#[cfg(unix)]
 pub fn console_size() -> Size {
+    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: TIOCGWINSZ writes one `winsize`.
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
+            return Size {
+                cols: size.ws_col,
+                rows: size.ws_row,
+            }
+            .sanitized();
+        }
+    }
     Size::default()
 }
+
+/// Nothing to do on Unix: [`crate::launch::spawn_detached`] gives the
+/// server `/dev/null` for each stream, and a Unix child inherits nothing
+/// else that a caller would wait on.
+#[cfg(unix)]
+pub fn keep_std_handles_from_children() {}
 
 /// Stops the processes this one starts from inheriting its standard handles.
 ///

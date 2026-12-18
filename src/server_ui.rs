@@ -10,7 +10,14 @@ use std::sync::OnceLock;
 
 use crate::layout::{Rect, Shape, Split};
 
+/// The library's file name, as NativeAOT names a shared library on each
+/// system: the assembly's name and the system's suffix, with no `lib` prefix.
+#[cfg(windows)]
 const LIBRARY: &str = "wmux-panes.dll";
+#[cfg(target_os = "macos")]
+const LIBRARY: &str = "wmux-panes.dylib";
+#[cfg(all(unix, not(target_os = "macos")))]
+const LIBRARY: &str = "wmux-panes.so";
 
 /// An export before it is known for what it is.
 pub(crate) type Export = unsafe extern "system" fn() -> isize;
@@ -20,7 +27,11 @@ pub(crate) type Export = unsafe extern "system" fn() -> isize;
 /// process, by the server for its UI and by the attach client for its
 /// terminal ([`crate::client_ui`]).
 pub(crate) struct Module {
+    #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HMODULE,
+    /// What `dlopen` returned.
+    #[cfg(unix)]
+    handle: *mut std::ffi::c_void,
     path: std::path::PathBuf,
 }
 
@@ -38,6 +49,28 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 impl Module {
+    #[cfg(unix)]
+    fn load() -> Result<Module, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Module::path()?;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("{} has a NUL in its path", path.display()))?;
+        // SAFETY: a NUL-terminated path; the library stays loaded for the
+        // life of the process, so the functions found in it stay valid.
+        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            // SAFETY: dlerror returns a NUL-terminated message, or null.
+            let reason = unsafe { libc::dlerror() };
+            let reason = match reason.is_null() {
+                true => "no reason given".into(),
+                false => unsafe { std::ffi::CStr::from_ptr(reason) }.to_string_lossy(),
+            };
+            return Err(format!("{} could not be loaded: {reason}", path.display()));
+        }
+        Ok(Module { handle, path })
+    }
+
+    #[cfg(windows)]
     fn load() -> Result<Module, String> {
         let path = Module::path()?;
         let wide: Vec<u16> = path
@@ -81,6 +114,20 @@ impl Module {
     }
 
     /// An export, to be transmuted to its signature by the caller.
+    #[cfg(unix)]
+    pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
+        let symbol = format!("{name}\0");
+        // SAFETY: a loaded library and a NUL-terminated name.
+        let address = unsafe { libc::dlsym(self.handle, symbol.as_ptr().cast()) };
+        match address.is_null() {
+            true => Err(format!("{} has no export {name}", self.path.display())),
+            // SAFETY: a function's address, as every export of the library is.
+            false => Ok(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Export>(address) }),
+        }
+    }
+
+    /// An export, to be transmuted to its signature by the caller.
+    #[cfg(windows)]
     pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
         let symbol = format!("{name}\0");
         // SAFETY: a loaded module and a NUL-terminated name.
