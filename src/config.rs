@@ -11,6 +11,7 @@
 //! What a binding does is a command line, run as a key binding's is; the UI
 //! is told the tables whenever they change ([`described`]).
 
+use crate::commands::{self, TmuxCommand};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -45,27 +46,13 @@ pub struct Settings {
 
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 
-/// Whether `name` is a command this module runs.
-pub fn runs(name: &str) -> bool {
-    matches!(
-        name,
-        "set"
-            | "set-option"
-            | "bind"
-            | "bind-key"
-            | "unbind"
-            | "unbind-key"
-            | "source"
-            | "source-file"
-    )
-}
-
-/// Runs one of this module's commands against the server's settings.
-pub fn run(words: &[String]) -> Result<(), String> {
+/// Runs `command` against the server's settings when it is one of theirs
+/// (set-option, bind-key, unbind-key, source-file); None when it is not.
+pub fn run(command: &TmuxCommand) -> Option<Result<(), String>> {
     let mut settings = SETTINGS.lock().unwrap();
     settings
         .get_or_insert_with(Settings::default)
-        .apply(words, 0)
+        .run(command, 0)
 }
 
 /// Reads the server's file, if there is one: the problems found, each with
@@ -171,18 +158,32 @@ impl Settings {
     }
 
     fn apply(&mut self, words: &[String], depth: usize) -> Result<(), String> {
-        let Some((name, arguments)) = words.split_first() else {
+        if words.is_empty() {
             return Ok(());
-        };
-        match name.as_str() {
-            "set" | "set-option" => self.set(arguments),
-            "bind" | "bind-key" => self.bind(arguments),
-            "unbind" | "unbind-key" => self.unbind(arguments),
-            "source" | "source-file" => {
-                let (flags, paths) = flags(arguments, "")?;
+        }
+        let command = TmuxCommand::parse(words)?;
+        match self.run(&command, depth) {
+            Some(done) => done,
+            None => Err(format!(
+                "{} is not a command wmux runs from a file yet",
+                command.spec().name
+            )),
+        }
+    }
+
+    /// Runs `command` when it is one of the settings', None when it is not.
+    fn run(&mut self, command: &TmuxCommand, depth: usize) -> Option<Result<(), String>> {
+        Some(match command {
+            TmuxCommand::SetOption(set) => self.set(&set.option, set.value.as_deref(), set.unset),
+            TmuxCommand::SetWindowOption(set) => {
+                self.set(&set.option, set.value.as_deref(), set.unset)
+            }
+            TmuxCommand::BindKey(bind) => self.bind(bind),
+            TmuxCommand::UnbindKey(unbind) => self.unbind(unbind),
+            TmuxCommand::SourceFile(source) => {
                 let mut problems = Vec::new();
-                for path in paths {
-                    match self.source(&expand(path), flags.contains('q'), depth + 1) {
+                for path in &source.path {
+                    match self.source(&expand(path), source.quiet, depth + 1) {
                         Ok(found) => problems.extend(found),
                         Err(problem) => problems.push(problem),
                     }
@@ -192,23 +193,14 @@ impl Settings {
                     false => Err(problems.join("; ")),
                 }
             }
-            other => Err(format!(
-                "{other} is not a command wmux runs from a file yet"
-            )),
-        }
+            _ => return None,
+        })
     }
 
     /// `set [-gsuwq] option [value]`. The prefix is applied; every other
     /// option is kept, so a tmux file sets what wmux has no use for yet
     /// without complaint.
-    fn set(&mut self, arguments: &[String]) -> Result<(), String> {
-        let (flags, rest) = flags(arguments, "t")?;
-        let (option, value) = match rest {
-            [option] => (option.as_str(), None),
-            [option, value] => (option.as_str(), Some(value.as_str())),
-            _ => return Err("set needs an option and a value".into()),
-        };
-        let unset = flags.contains('u');
+    fn set(&mut self, option: &str, value: Option<&str>, unset: bool) -> Result<(), String> {
         match option {
             "prefix" if unset => self.prefix = None,
             "prefix" => {
@@ -227,30 +219,32 @@ impl Settings {
     }
 
     /// `bind [-nr] [-T table] [-N note] key command...`.
-    fn bind(&mut self, arguments: &[String]) -> Result<(), String> {
-        let (flags, rest, table) = table_flags(arguments, "TN")?;
-        let _ = flags;
-        let (key, command) = rest.split_first().ok_or("bind needs a key and a command")?;
-        if command.is_empty() {
-            return Err(format!("bind {key} needs a command"));
-        }
-        let key = Key::parse(key)?;
-        self.bound(&table, key, Some(join(command)));
+    fn bind(&mut self, bind: &commands::BindKey) -> Result<(), String> {
+        let Some(command) = &bind.command else {
+            return Err(format!("bind {} needs a command", bind.key));
+        };
+        let words: Vec<String> = std::iter::once(command.clone())
+            .chain(bind.argument.iter().cloned())
+            .collect();
+        let key = Key::parse(&bind.key)?;
+        self.bound(
+            &table(bind.key_table.as_deref(), bind.root),
+            key,
+            Some(join(&words)),
+        );
         Ok(())
     }
 
     /// `unbind [-anq] [-T table] key`.
-    fn unbind(&mut self, arguments: &[String]) -> Result<(), String> {
-        let (flags, rest, table) = table_flags(arguments, "T")?;
-        if flags.contains('a') {
+    fn unbind(&mut self, unbind: &commands::UnbindKey) -> Result<(), String> {
+        let table = table(unbind.key_table.as_deref(), unbind.root);
+        if unbind.all {
             let table = self.tables.entry(table).or_default();
             table.cleared = true;
             table.keys.clear();
             return Ok(());
         }
-        let [key] = rest else {
-            return Err("unbind needs a key".into());
-        };
+        let key = unbind.key.as_deref().ok_or("unbind needs a key")?;
         let key = Key::parse(key)?;
         self.bound(&table, key, None);
         Ok(())
@@ -263,63 +257,14 @@ impl Settings {
     }
 }
 
-/// A command's leading flags (`-gq`, `-T root`), those in `taking` with the
-/// word after them, and the words after the flags.
-fn flags<'a>(arguments: &'a [String], taking: &str) -> Result<(String, &'a [String]), String> {
-    let (flags, _, rest) = flags_with_values(arguments, taking)?;
-    Ok((flags, rest))
-}
-
-type Flags<'a> = (String, BTreeMap<char, String>, &'a [String]);
-
-fn flags_with_values<'a>(arguments: &'a [String], taking: &str) -> Result<Flags<'a>, String> {
-    let mut flags = String::new();
-    let mut values = BTreeMap::new();
-    let mut at = 0;
-    while let Some(word) = arguments.get(at) {
-        let Some(letters) = word.strip_prefix('-').filter(|l| !l.is_empty()) else {
-            break;
-        };
-        if letters == "-" {
-            at += 1;
-            break;
-        }
-        at += 1;
-        for (i, letter) in letters.char_indices() {
-            if taking.contains(letter) {
-                let attached = &letters[i + letter.len_utf8()..];
-                let value = match attached.is_empty() {
-                    true => {
-                        let value = arguments
-                            .get(at)
-                            .ok_or(format!("-{letter} needs a value"))?;
-                        at += 1;
-                        value.clone()
-                    }
-                    false => attached.to_string(),
-                };
-                values.insert(letter, value);
-                break;
-            }
-            flags.push(letter);
-        }
-    }
-    Ok((flags, values, &arguments[at..]))
-}
-
-/// A binding command's flags and the table it names: `-n` is the root
-/// table, `-T` names one, and the prefix table is the default.
-fn table_flags<'a>(
-    arguments: &'a [String],
-    taking: &str,
-) -> Result<(String, &'a [String], String), String> {
-    let (flags, values, rest) = flags_with_values(arguments, taking)?;
-    let table = match (values.get(&'T'), flags.contains('n')) {
-        (Some(table), _) => table.clone(),
+/// The table a binding command names: -T's, the root table for -n, else
+/// the prefix table.
+fn table(named: Option<&str>, root: bool) -> String {
+    match (named, root) {
+        (Some(table), _) => table.to_string(),
         (None, true) => ROOT_TABLE.to_string(),
         (None, false) => PREFIX_TABLE.to_string(),
-    };
-    Ok((flags, rest, table))
+    }
 }
 
 /// Words as one command line that [`crate::tmux::split_command`] splits back
