@@ -67,7 +67,10 @@ fn a_handed_off_console_becomes_a_session_of_the_server() {
             .expect("start the server"),
     );
     let listening = Instant::now() + Duration::from_secs(30);
-    while !session::server_running().expect("list the pipes") {
+    while !session::Server::from_environment()
+        .running()
+        .expect("list the pipes")
+    {
         assert!(Instant::now() < listening, "the server never listened");
         std::thread::sleep(Duration::from_millis(25));
     }

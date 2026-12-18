@@ -179,7 +179,8 @@ pub fn run(
     let artifacts = Artifacts::new();
     let line = wrapper(command, &artifacts.out, &artifacts.done, format, depth);
 
-    client::send_keys(session_name, &format!("{line}\r"))
+    client::Client::from_environment()
+        .send_keys(session_name, &format!("{line}\r"))
         .context("failed to deliver the command to the session")?;
 
     let result = wait_for_result(&artifacts, timeout);
@@ -198,7 +199,7 @@ pub fn run(
 /// on Windows only. The program may have started PowerShell since, so this
 /// only explains a run that did not finish.
 fn started_without_powershell(session_name: &str) -> Option<String> {
-    let tree = client::tree(session_name).ok()?;
+    let tree = client::Client::from_environment().tree(session_name).ok()?;
     let window = tree.windows.iter().find(|window| window.current)?;
     let pane = window.panes.iter().find(|pane| pane.active)?;
     (!is_powershell(&pane.command)).then(|| pane.command.clone())

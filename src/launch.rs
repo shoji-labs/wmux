@@ -23,23 +23,23 @@ pub const LOG_FILE: &str = "wmux.log";
 
 /// Starts the server from `program` (the wmux executable) unless it is
 /// running, and waits for it to listen.
-pub fn ensure_server(program: &std::path::Path) -> Result<()> {
-    if session::server_running()? {
+pub fn ensure_server(server: &session::Server, program: &std::path::Path) -> Result<()> {
+    if server.running()? {
         return Ok(());
     }
     // Two commands can both find no server; the second one's server finds
     // the pipe taken and exits, and both commands use the first.
     // The server serves the socket this command uses, which a command run
-    // in process has in its scope rather than in the environment.
-    let mut arguments: Vec<String> = match session::socket() {
-        Some(socket) => vec!["-L".to_string(), socket],
+    // in process names in its context rather than in the environment.
+    let mut arguments: Vec<String> = match server.socket() {
+        Some(socket) => vec!["-L".to_string(), socket.to_string()],
         None => Vec::new(),
     };
     arguments.push("server".to_string());
     spawn(program, &arguments)?;
     let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
     while std::time::Instant::now() < deadline {
-        if session::server_running()? {
+        if server.running()? {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(25));

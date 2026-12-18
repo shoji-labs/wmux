@@ -52,9 +52,9 @@ wmux crate (rlib) ── exec::execute(words, &Context, &mut dyn Output), attach
 
 ```rust
 pub struct Context {
-    pub socket: Option<String>,   // -L; None: WMUX_SOCKET, then the build's default
-    pub session: Option<String>,  // the session a command with no -t acts on (WMUX_SESSION)
-    pub pane: Option<u32>,        // the pane it runs in (TMUX_PANE)
+    pub socket: Option<String>,   // -L; None: the build's default
+    pub session: Option<String>,  // the session a command with no -t acts on
+    pub pane: Option<u32>,        // the pane it runs in
     pub directory: PathBuf,       // where new programs start: the caller's location
     pub program: PathBuf,         // the wmux executable that starts servers
     pub cancel: Cancel,
@@ -70,10 +70,10 @@ pub trait Output {
 pub fn execute(words: &[String], context: &Context, output: &mut dyn Output) -> Handled;
 ```
 
-The socket, session and pane reach the client code through a thread-local
-scope today; passing the context to `client` explicitly replaces it before
-the library ships (a thread started underneath would otherwise fall back to
-the environment).
+The context reaches the requests explicitly: `Context::client()` is a
+`client::Client` (a `session::Server`, the session and pane, the `Cancel`),
+and every request is one of its methods. Nothing below `execute` reads the
+environment; `Client::from_environment()` is what the executable uses.
 
 `execute` never prints, exits, changes the current directory, sets an
 environment variable or reads stdin: inside PowerShell each of those belongs
@@ -106,7 +106,8 @@ a cmdlet's `StopProcessing`, a `CancellationToken`. Cancelling:
 
 - interrupts a blocking pipe or socket read (`CancelIoEx` on Windows,
   `shutdown` on Unix): `wait-for`, waiting for a session to start;
-- kills a foreground child (`run-shell`, `if-shell`);
+- kills a foreground child (`run-shell`, `if-shell`), whose output is the
+  command's output rather than the console's;
 - stops before the next command of a `;` list.
 
 A cancelled call returns `CommandError::Cancelled`.
