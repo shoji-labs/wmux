@@ -14,7 +14,7 @@ commands.spec ──build/commands.rs──┬─> Rust: each command's struct, 
 wmux crate (rlib) ── exec::execute(words, &Context, &mut dyn Output)
    ├── wmux.exe     links it; prints what Output receives, attaches, exits
    └── wmuxcore     (cdylib, crate ffi/) wraps it in a C ABI
-         └── ShojiLabs.Wmux.PowerShell (NuGet, built by an MSBuild project)
+         └── ShojiLabs.Wmux (NuGet, built by an MSBuild project)
                cmdlets + TmuxCmdlet base class + attributes + typed results
                └── PwrTmux
 ```
@@ -143,7 +143,8 @@ public sealed partial class SplitTmuxWindowCommand : TmuxCmdlet
 - **Names:** each spec entry gets a `cmdlet:` line, because tmux names do not
   map to PowerShell's approved verbs mechanically (`list-panes` is
   `Get-TmuxPane`, `kill-pane` is `Remove-TmuxPane`). Only commands wmux
-  runs get a cmdlet; the spec marks them `supported`.
+  runs get a cmdlet; the spec marks them `supported`. Each cmdlet also has
+  its tmux name as an alias (`list-panes`, `split-window`).
 - **Results:** `TmuxSession`, `TmuxWindow`, `TmuxPane` and `TmuxBuffer`, built
   from a row's variables, carry the ids the next cmdlet binds by property
   name (`Get-TmuxPane | Remove-TmuxPane`). The spec's `output:` line names
@@ -151,7 +152,7 @@ public sealed partial class SplitTmuxWindowCommand : TmuxCmdlet
 - **Packaging:** `dotnet pack` on the SDK-style project, no nuspec. The
   project packs `wmuxcore` and the `wmux` executable of each runtime CI built
   under `runtimes/<rid>/native/` (win-x64, win-arm64, linux-x64, linux-arm64,
-  osx-arm64, osx-x64). It targets net8.0, PowerShell 7.4's runtime, with
+  osx-arm64, osx-x64). It targets net10.0, PowerShell 7.6's runtime, with
   `System.Management.Automation` as a private reference; versions live in
   `Directory.Packages.props`.
 
