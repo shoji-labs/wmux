@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/shoji-labs/wmux/compare/v1.2.0...v1.2.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* cancelling a shell command also ends what Store pwsh started ([#123](https://github.com/shoji-labs/wmux/issues/123)) ([82f8375](https://github.com/shoji-labs/wmux/commit/82f8375a3f5fe7388048d576cd0abf1b0858ff45))
+
 ## [1.2.0](https://github.com/shoji-labs/wmux/compare/v1.1.0...v1.2.0) (2026-12-19)
 
 
