@@ -50,10 +50,56 @@ well: a process can be attached to one console only, so the `console-host`
 process inside each hidden console reads and drives it for the server, over a
 pipe (`src/legacy.rs`).
 
-Where it is going, in order: the rest of the pane commands (`resize-pane`,
-layouts, zoom, `swap-pane`, `confirm-before` for `prefix x`); the status
-line, options and `.tmux.conf`, at which point every window is drawn; copy
-mode.
+The keys after the prefix are one table of ShojiTty `RoutedCommand`s
+(`Bindings` in `panes/ServerUi.cs`), labelled as VTree's commands are
+(`&Create window`, `{Space} Next layout`): the key handler runs the binding
+whose command takes the key, and the menu Ctrl-B opens by the cursor (what
+tmux does not have) is drawn from the same table, keys that come in a set
+(Alt-1 to Alt-5, the arrows) as one entry that expands. Esc is that table's
+Close command. Never compare a key or a byte by hand in `panes/`; add a
+binding. A right click opens tmux's pane menu (`RelayedProgram.MenuItems`),
+after ShojiTty's Paste when the clipboard holds text.
+
+The configuration file (`src/config.rs`) is read once, when the UI starts:
+tmux's `set`, `bind`, `unbind` and `source-file`, which also run as
+commands (`pane_command`, the CLI). The server keeps the tables and tells
+the UI them whole (`wmux_ui_keys_bound`, `panes/KeyTables.cs`); `Bindings`
+puts the user's prefix-table keys first and leaves out wmux's binding of
+any key the user bound or unbound, and a root-table key (`bind -n`) runs
+before the prefix is looked for. A command line of several commands
+separated by `;` runs each in turn.
+
+`prefix x` and `prefix &` ask before they kill, as tmux's `confirm-before`
+does, in a `ContextMenu` by the cursor (Yes, No); `confirm-before` and
+`send-prefix` in a binding are the UI's, every other command the server's.
+
+`prefix q` (`display-panes`) puts a ShojiTty `Badge` over each pane for
+`display-panes-time`; the next key is the UI's: a number focuses its pane
+as a click does (so the keys after it are already that pane's), any other
+key puts the numbers away. Options reach the UI as `option` lines.
+
+`prefix [` (`copy-mode`) is ShojiTty's `RelayedProgram.CopyMode`: the keys
+are its `CopyModeCommands`, the copy goes to the terminal's clipboard
+(OSC 52).
+
+Paste buffers are the server's, as tmux's are (src/buffers.rs, one list
+for every session, at most tmux's buffer-limit of 50 automatic ones). A
+copy in a pane (ShojiTty's `RelayedProgram.Copied`) reaches the server
+through the UI's `Copied` callback; every change is posted back to the
+UI (`wmux_ui_buffers`) for the `prefix =` menu. `paste-buffer`, from a
+key or the command line, runs in the server and has the UI paste
+(`wmux_ui_paste`, ShojiTty's `RelayedProgram.Paste(text)`, which brackets
+it when the program asked for that).
+
+`run-shell` and `if-shell` run their shell commands through
+`launch::shell_command` (the default shell: `-Command` for PowerShell,
+`/c` for cmd, `-c` for sh). From the command line they run in the client,
+with formats expanded for the target, and run tmux commands as `wmux`
+child processes. A key binding's run in the server, with no console and no
+output shown yet (tmux shows it in the pane), and its formats not expanded.
+
+Where it is going, in order: the status line and the options a `.tmux.conf` sets
+beyond the prefix, at which point every window is drawn.
 
 Differences from tmux that are deliberate:
 
@@ -91,12 +137,12 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | File | Responsibility |
 |---|---|
 | `src/protocol.rs` | Length-prefixed frame codec. Hand-rolled; no serde. |
-| `src/pipe.rs` | Named pipe listener and connection, overlapped I/O. |
+| `src/windows/`, `src/unix/` | What each system does its own way, as `crate::platform`: `console`, `library` (loading the panes library), `pipe` (named pipes / Unix sockets), `process` (the detached server, the default shell, the log directory), `user`, `legacy`. A module of one name in each; Windows alone has `handoff` and `default_host`. Shared code holds no platform logic. |
 | `src/session.rs` | Name validation, pipe paths, discovery, user SID. |
 | `src/server.rs` | The server (`Hub`: sessions, ids, its own pipe) and the session host: `Backend::Pty` (ConPTY; its screen is the UI's) or `Backend::Legacy`, client fanout. |
-| `src/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
-| `src/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
-| `src/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
+| `src/windows/handoff.rs` | Default-terminal handoff: hand-rolled COM local server for `ITerminalHandoff3`, relay for `--visible`. |
+| `src/windows/default_host.rs` | `wmux default-host`: per-user registry for the delegation pair, COM classes and proxy. |
+| `src/windows/legacy.rs` | `--legacy` backend: hidden real conhost; the `console-host` inside it sizes it, starts the program and answers the server's requests (`ReadConsoleOutput` / `WriteConsoleInput`) over a pipe. |
 | `src/layout.rs` | tmux's layout cells: how a window is divided among its panes and the pane beside another. |
 | `src/server_ui.rs` | Loads `wmux-panes.dll`; the calls into the UI and the `Server` callbacks it makes back. |
 | `panes/` | `wmux-panes.dll`: the server's ShojiTty application (NuGet `ShojiTty.*`), compiled ahead of time with C exports. One view per attached client: panes, borders, status line, prefix keys. Also the attach client's terminal (`ClientExports.cs`: ShojiTty's `ConsoleRelay`). `build.rs` publishes it beside the exe. |
@@ -104,12 +150,41 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/snapshot.rs` | Screen + per-cell console attributes + scrollback; wire codec and JSON. |
 | `src/format.rs` | tmux's format language (`#{...}`): variables, conditionals, comparisons, modifiers. |
 | `src/target.rs` | tmux's targets (`session:window.pane`, `=name`, patterns, ids), resolved against the running sessions. |
+| `src/commands.spec` | Every tmux command (92, seeded from tmux's `cmd_entry` tables): name, alias, description, flags, arguments, in tmux's usage syntax. The single source for a command's words. |
+| `src/commands.rs` | What `build/commands.rs` generates from the spec (a struct per command, `TmuxCommand`, the `Handler` trait with a method per command that refuses it as unsupported) and the tmux argument parser they share. |
 | `src/tmux.rs` | The rest of tmux's vocabulary: command strings, `send-keys` arguments, the format variables of a session. |
 | `src/client.rs` | The client's requests; `attach` carries bytes between the session's pipe and the terminal relay. |
 | `src/client_ui.rs` | Loads the attach client's terminal relay from `wmux-panes.dll` (ShojiTty's `ConsoleRelay`: console modes, VT input, size, alternate screen, clipboard answers) and gives it the session as a `Peer`. |
 | `src/run.rs` | PowerShell command execution with structured results. |
 | `src/console.rs` | The console's size, getting a console, keeping std handles from children. No reading or writing it: that is the relay's. |
-| `src/main.rs` | CLI only. Keep logic in the library. |
+| `src/exec.rs` | `execute`: runs a tmux command for a `Context` (socket, session, pane, directory, the wmux executable, `Cancel`) and sends its results to an `Output`. Shared by the executable and the in-process library (`docs/in-process.md`); it never prints, exits, changes the directory, sets an environment variable or reads stdin. |
+| `src/main.rs` | CLI only: clap, and `Terminal`, the `Output` that prints and attaches. Keep logic in the library. |
+
+### Adding a tmux command
+
+A command's flags and arguments are written once, in `src/commands.spec`;
+nothing else parses its words. To support one:
+
+1. Check its entry in the spec. Name a flag for wmux's code (`-p print`) or
+   an argument (`shell-command=condition`), and add ` -- ` docs: `--help`
+   prints them.
+2. Override its method in the `Handler` impls: `Binding` in
+   `src/server.rs` (key bindings, and a command the command line hands to
+   the server) and `CommandLine` in `src/main.rs`. A command that acts in
+   a session usually needs only `Binding`: the command line forwards its
+   words (`CommandLine::to_server`).
+3. Do not add a clap variant for it: `Command::Tmux` takes every command
+   clap does not know.
+
+Every tmux command wmux runs is read by the spec. clap keeps only wmux's
+own commands (`new`, `attach`, `ls`, `kill`, `detach`, `send`, `capture`,
+`key`, `keys`, `resize`, `run`, `default-host`, `server`), which may take
+options tmux's commands do not (`new --legacy`, `capture --wait-for`); the
+tmux names (`new-session`, `kill-session`, ...) are the spec's and take only
+tmux's flags. The configuration file's commands (set-option, bind-key,
+unbind-key, source-file) are `config::run`'s, for a file, a binding and the
+command line alike. A generated struct's `to_words()` gives the command back
+as words, which is how the command line forwards one to the server.
 
 The crate is deliberately split into a lib and a thin bin so integration tests
 can drive the protocol without a console.
@@ -187,6 +262,14 @@ survive its launching window: with no console, the `CTRL_CLOSE_EVENT` conhost
 sends when the window closes never reaches it. `CREATE_BREAKAWAY_FROM_JOB` is
 also attempted so it escapes an SSH session's job object; when breakaway is
 refused we warn on stderr rather than silently downgrading.
+
+**A job object does not hold a packaged program's children.** pwsh from
+the Microsoft Store (the `WindowsApps` alias `pwsh.exe` resolves to) starts
+what it runs outside the job its parent put it in, so cancelling
+`run-shell` ended the job and the grandchild ran on. `process::Tree::kill`
+also ends the shell's descendants found by parent id (a snapshot taken
+before anything ends). CI's runners have no Store pwsh, so only a local run
+catches this.
 
 **ShojiTty's `ScreenModel` takes `(rows, columns)`, ConPTY's `PtySize` is a
 struct.** Easy to transpose. The wire protocol carries `(cols, rows)`.
@@ -527,6 +610,64 @@ report at https://www.microsoft.com/en-us/wdsi/filesubmission.
 Individual developers are eligible for Artifact Signing; the old requirement
 for three years of company trading history was dropped. Identity validation
 needs a government photo ID and a matching selfie.
+
+## macOS and Linux
+
+wmux builds and runs its server on macOS and Linux (started 2026-12-17,
+branch `feat/unix-support`). Sessions, `ls`, `send-keys`, `capture-pane`,
+`kill-*` and `attach` work on a Mac. `attach` uses ShojiTty's
+`ConsoleRelay`, on Unix since ShojiTty 0.24.0. ShojiTty has no
+Windows-only API: what wmux needs from the terminal is added there for
+every system, never worked around in wmux.
+
+**Never assume Windows.** A default, a path, a help text or a guard such
+as `OperatingSystem.IsWindows()` that holds only there is a bug.
+
+- **Layout.** Platform code lives in `src/windows/` and `src/unix/`,
+  as `crate::platform`; never inline in shared code.
+- **Transport.** `unix/pipe.rs` gives named pipes' API over Unix domain
+  sockets in `$TMUX_TMPDIR` (or `/tmp`) `/wmux-<uid>/`, a directory only
+  the user can enter; a name owned by another user is refused. The uid
+  plays the SID's part in every name. Not `$TMPDIR`: on macOS it is too
+  long for the 104 bytes a socket address holds.
+- **A socket's file outlives its server**, where a pipe goes with its
+  last handle. Discovery (`platform::user::answers`) counts a name only when a
+  connection to it succeeds, and `bind` takes over a name nobody answers
+  on. Connecting is harmless here: the Windows rule against probing a
+  pipe does not apply to a socket.
+- **The server is started with `setsid`**, as tmux's is: no controlling
+  terminal, so closing the terminal sends it no `SIGHUP`.
+- **The default shell is tmux's**: `WMUX_SHELL`, `SHELL`, `/bin/sh`.
+  The log (`WMUX_LOG`) is `~/Library/Logs/wmux` on macOS,
+  `/wmux` on Linux. `run` types PowerShell, so it needs
+  pwsh in the pane; when it times out in a pane started with another
+  shell, its error says so (`run::started_without_powershell`).
+- **Releases** attach `wmux-<ver>-{macos,linux}-{x64,arm64}.tar.gz`:
+  `wmux` and the panes library, no `tmux` program (these systems have
+  tmux's own). Intel macOS is cross-compiled on the Apple Silicon runner;
+  each Linux architecture builds on its own runner (NativeAOT needs the
+  target's system libraries). CI builds all four.
+- **`--legacy` and the default-terminal handoff are Windows-only.**
+  `unix/legacy.rs` stands in for `windows/legacy.rs`: its `Legacy` has no
+  values, so the server's `Backend::Legacy` arms compile and never run.
+- **`build.rs` publishes `wmux-panes.dylib` / `.so`** with NativeAOT for
+  `osx-*` / `linux-*`; `unix/library.rs` loads it with `dlopen`.
+
+**pwsh's prompt is not readiness on Unix.** Keys that arrive before
+PSReadLine puts the terminal in raw mode have their Enter turned into a
+line feed (`ICRNL`), which PSReadLine takes as a second line of the same
+command: it never runs. Windows queues keys as records, so it never shows
+there. The e2e tests wait with `wait_for_pwsh`, which runs a probe. The
+e2e tests' idle program is `IDLE` (`cmd.exe` / `sh`); never write
+`cmd.exe` or cmd syntax into a test that is not Windows-only.
+
+Test on the Mac with `ssh mac` (its login shell is pwsh): copy the tree to
+`/tmp/wmux-unix` and build with `CARGO_TARGET_DIR=/tmp/wmux-target`. Copy
+with `tar` over ssh, not `scp`: Windows scp fails on OneDrive's reparse
+points and leaves directories unwritable. Run the tests with
+`$env:SHELL="/bin/zsh"`: CI's runners have bash or zsh, and a pwsh
+`SHELL` hides a test that runs PowerShell through the default shell
+(`run-shell`, `if-shell`); write those with `echo`, which every shell has.
 
 ## ARM64
 

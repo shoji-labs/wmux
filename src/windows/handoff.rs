@@ -644,7 +644,13 @@ pub fn com_server_main() -> Result<()> {
 /// in this process when the server cannot be reached. A program Windows has
 /// already started must not be lost to that.
 fn host(handoff: Handoff) -> Result<()> {
-    match crate::launch::ensure_server().and_then(|()| handoff.lend_to_server()) {
+    match std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|program| {
+            crate::launch::ensure_server(&crate::session::Server::from_environment(), &program)
+        })
+        .and_then(|()| handoff.lend_to_server())
+    {
         Ok(name) => {
             server::log(&format!("the server hosts {:?} as {name}", handoff.image));
             // The server holds its own copies of the handles now.
@@ -737,7 +743,8 @@ impl Handoff {
     /// session's name. The server gets copies of the handles; these stay
     /// valid, so a refusal leaves the handoff whole.
     pub fn lend_to_server(&self) -> Result<String> {
-        let conn = PipeConn::connect(&crate::session::server_pipe_path()?)?;
+        let conn =
+            PipeConn::connect(&crate::session::Server::from_environment().server_pipe_path()?)?;
         let server_pid = conn
             .server_process_id()
             .context("could not tell which process the server is")?;

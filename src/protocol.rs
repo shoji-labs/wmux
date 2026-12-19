@@ -20,6 +20,12 @@ use std::io::{self, Read, Write};
 /// corrupt or hostile length prefix causing a huge allocation.
 pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
+/// The protocol this wmux speaks, which a server reports for [`ClientMsg::Version`].
+/// It goes up with any change to a message's encoding, so a client can tell
+/// a request that failed because the running server is another wmux's.
+/// Servers older than the number answer nothing and count as 0.
+pub const PROTOCOL: u32 = 1;
+
 mod tag {
     // client -> server
     pub const ATTACH: u8 = 0x01;
@@ -47,6 +53,9 @@ mod tag {
     pub const STEP_PANE: u8 = 0x17;
     pub const KILL_PANE: u8 = 0x18;
     pub const PANE_COMMAND: u8 = 0x19;
+    pub const BUFFER: u8 = 0x1a;
+    pub const WAIT_FOR: u8 = 0x1b;
+    pub const VERSION: u8 = 0x1c;
 
     // server -> client
     pub const REPAINT: u8 = 0x81;
@@ -68,6 +77,8 @@ mod tag {
     pub const ADOPTED: u8 = 0x8d;
     pub const TREE_REPLY: u8 = 0x8e;
     pub const OPENED: u8 = 0x8f;
+    pub const BUFFERS: u8 = 0x90;
+    pub const VERSION_REPLY: u8 = 0x91;
 }
 
 /// A message sent from an attaching client to the session server.
@@ -142,6 +153,145 @@ pub enum ClientMsg {
     /// runs it for the active pane (`swap-pane -D`, `rotate-window`,
     /// `resize-pane -Z`); answered with `Done` or `Error`.
     PaneCommand { pane: u32, command: String },
+    /// A tmux buffer command. The buffers are the server's, the same from
+    /// every session.
+    Buffer(BufferRequest),
+    /// tmux's wait-for on a channel, a name scripts share through the
+    /// server; answered with `Done` once it is done, or `Error`.
+    WaitFor { channel: String, step: WaitStep },
+    /// Asks for the protocol the server speaks; answered with `Version`.
+    /// A server older than the question closes the connection instead.
+    Version,
+}
+
+/// What a wait-for does with its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStep {
+    /// Waits until the channel is signalled, or returns at once when it
+    /// was signalled with no one waiting.
+    Wait,
+    /// -S: wakes everyone waiting.
+    Signal,
+    /// -L: waits until no one holds the channel's lock, then holds it.
+    Lock,
+    /// -U: lets the lock go.
+    Unlock,
+}
+
+impl WaitStep {
+    fn to_wire(self) -> u8 {
+        match self {
+            WaitStep::Wait => 0,
+            WaitStep::Signal => 1,
+            WaitStep::Lock => 2,
+            WaitStep::Unlock => 3,
+        }
+    }
+
+    fn from_wire(byte: u8) -> io::Result<Self> {
+        match byte {
+            0 => Ok(WaitStep::Wait),
+            1 => Ok(WaitStep::Signal),
+            2 => Ok(WaitStep::Lock),
+            3 => Ok(WaitStep::Unlock),
+            other => Err(bad(format!("unknown wait-for step {other}"))),
+        }
+    }
+}
+
+/// tmux's buffer commands, as the server carries them out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferRequest {
+    /// set-buffer: `text` as a new buffer, or the named one; with `append`,
+    /// added to its end. Answered with `Done` or `Error`.
+    Set {
+        name: Option<String>,
+        text: String,
+        append: bool,
+    },
+    /// show-buffer: answered with `Buffers` holding the one buffer, or `Error`.
+    Show { name: Option<String> },
+    /// list-buffers: answered with `Buffers`, the newest first.
+    List,
+    /// delete-buffer: answered with `Done` or `Error`.
+    Delete { name: Option<String> },
+    /// paste-buffer: the buffer into the pane's program, bracketed when it
+    /// asked for that; with `delete`, the buffer goes after. Answered with
+    /// `Done` or `Error`.
+    Paste {
+        pane: u32,
+        name: Option<String>,
+        delete: bool,
+    },
+}
+
+impl BufferRequest {
+    const SET: u8 = 0;
+    const SHOW: u8 = 1;
+    const LIST: u8 = 2;
+    const DELETE: u8 = 3;
+    const PASTE: u8 = 4;
+
+    fn encode(&self) -> Vec<u8> {
+        let put_name = |out: &mut Vec<u8>, name: &Option<String>| {
+            out.push(u8::from(name.is_some()));
+            put_text(out, name.as_deref().unwrap_or_default());
+        };
+        let mut out = Vec::new();
+        match self {
+            BufferRequest::Set { name, text, append } => {
+                out.push(Self::SET);
+                put_name(&mut out, name);
+                put_text(&mut out, text);
+                out.push(u8::from(*append));
+            }
+            BufferRequest::Show { name } => {
+                out.push(Self::SHOW);
+                put_name(&mut out, name);
+            }
+            BufferRequest::List => out.push(Self::LIST),
+            BufferRequest::Delete { name } => {
+                out.push(Self::DELETE);
+                put_name(&mut out, name);
+            }
+            BufferRequest::Paste { pane, name, delete } => {
+                out.push(Self::PASTE);
+                put_name(&mut out, name);
+                out.extend_from_slice(&pane.to_le_bytes());
+                out.push(u8::from(*delete));
+            }
+        }
+        out
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        let mut fields = Fields(payload);
+        let name = |fields: &mut Fields| -> io::Result<Option<String>> {
+            let named = fields.flag()?;
+            let name = fields.text()?;
+            Ok(named.then_some(name))
+        };
+        match fields.bytes(1)?[0] {
+            Self::SET => Ok(BufferRequest::Set {
+                name: name(&mut fields)?,
+                text: fields.text()?,
+                append: fields.flag()?,
+            }),
+            Self::SHOW => Ok(BufferRequest::Show {
+                name: name(&mut fields)?,
+            }),
+            Self::LIST => Ok(BufferRequest::List),
+            Self::DELETE => Ok(BufferRequest::Delete {
+                name: name(&mut fields)?,
+            }),
+            Self::PASTE => Ok(BufferRequest::Paste {
+                name: name(&mut fields)?,
+                pane: fields.u32()?,
+                delete: fields.flag()?,
+            }),
+            other => Err(bad(format!("unknown buffer request {other}"))),
+        }
+    }
 }
 
 /// What a session needs to divide a pane in two.
@@ -618,12 +768,17 @@ pub enum ServerMsg {
     ClientsReply(Vec<u32>),
     /// The request was carried out and has nothing to say.
     Done,
+    /// Reply to [`ClientMsg::Version`]: the server's [`PROTOCOL`].
+    Version(u32),
     /// Reply to [`ClientMsg::AdoptSession`]: the name the session was given.
     Adopted(String),
     /// Reply to [`ClientMsg::Tree`].
     Tree(Tree),
     /// Reply to [`ClientMsg::NewWindow`]: the ids of the window and its pane.
     Opened { window: u32, pane: u32 },
+    /// Reply to a [`BufferRequest`] that shows or lists: each buffer's name
+    /// and text, the newest first.
+    Buffers(Vec<(String, String)>),
 }
 
 fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
@@ -832,6 +987,13 @@ impl ClientMsg {
                 put_text(&mut payload, command);
                 write_frame(w, tag::PANE_COMMAND, &payload)
             }
+            ClientMsg::Buffer(request) => write_frame(w, tag::BUFFER, &request.encode()),
+            ClientMsg::WaitFor { channel, step } => {
+                let mut payload = vec![step.to_wire()];
+                put_text(&mut payload, channel);
+                write_frame(w, tag::WAIT_FOR, &payload)
+            }
+            ClientMsg::Version => write_frame(w, tag::VERSION, &[]),
         }
     }
 
@@ -905,6 +1067,15 @@ impl ClientMsg {
                     command: fields.text()?,
                 })
             }
+            tag::BUFFER => BufferRequest::decode(&payload).map(ClientMsg::Buffer),
+            tag::WAIT_FOR => {
+                let mut fields = Fields(&payload);
+                Ok(ClientMsg::WaitFor {
+                    step: WaitStep::from_wire(fields.bytes(1)?[0])?,
+                    channel: fields.text()?,
+                })
+            }
+            tag::VERSION => Ok(ClientMsg::Version),
             other => Err(bad(format!("unknown client frame tag 0x{other:02x}"))),
         }
     }
@@ -940,6 +1111,14 @@ impl ServerMsg {
                 payload.extend_from_slice(&pane.to_le_bytes());
                 write_frame(w, tag::OPENED, &payload)
             }
+            ServerMsg::Buffers(buffers) => {
+                let mut payload = (buffers.len() as u32).to_le_bytes().to_vec();
+                for (name, text) in buffers {
+                    put_text(&mut payload, name);
+                    put_text(&mut payload, text);
+                }
+                write_frame(w, tag::BUFFERS, &payload)
+            }
             ServerMsg::CaptureReply(text) => write_frame(w, tag::CAPTURE_REPLY, text.as_bytes()),
             ServerMsg::Detached => write_frame(w, tag::DETACHED, &[]),
             ServerMsg::Snapshot(snap) => write_frame(w, tag::SNAPSHOT_REPLY, &snap.encode()),
@@ -950,6 +1129,9 @@ impl ServerMsg {
                     payload.extend_from_slice(&pid.to_le_bytes());
                 }
                 write_frame(w, tag::CLIENTS_REPLY, &payload)
+            }
+            ServerMsg::Version(protocol) => {
+                write_frame(w, tag::VERSION_REPLY, &protocol.to_le_bytes())
             }
         }
     }
@@ -1009,6 +1191,14 @@ impl ServerMsg {
                     pane: fields.u32()?,
                 })
             }
+            tag::BUFFERS => {
+                let mut fields = Fields(&payload);
+                let count = fields.u32()?;
+                (0..count)
+                    .map(|_| Ok((fields.text()?, fields.text()?)))
+                    .collect::<io::Result<_>>()
+                    .map(ServerMsg::Buffers)
+            }
             tag::ADOPTED => Ok(ServerMsg::Adopted(
                 String::from_utf8_lossy(&payload).into_owned(),
             )),
@@ -1033,6 +1223,7 @@ impl ServerMsg {
                         .collect(),
                 ))
             }
+            tag::VERSION_REPLY => Fields(&payload).u32().map(ServerMsg::Version),
             other => Err(bad(format!("unknown server frame tag 0x{other:02x}"))),
         }
     }
@@ -1235,6 +1426,63 @@ mod tests {
             ],
         }));
         roundtrip_server(ServerMsg::Opened { window: 6, pane: 9 });
+        roundtrip_server(ServerMsg::Buffers(vec![
+            ("buffer1".into(), "two\nlines".into()),
+            ("mine".into(), String::new()),
+        ]));
+    }
+
+    #[test]
+    fn wait_for_roundtrips() {
+        for step in [
+            WaitStep::Wait,
+            WaitStep::Signal,
+            WaitStep::Lock,
+            WaitStep::Unlock,
+        ] {
+            let request = ClientMsg::WaitFor {
+                channel: "build-done".into(),
+                step,
+            };
+            let mut wire = Vec::new();
+            request.write_to(&mut wire).unwrap();
+            assert_eq!(ClientMsg::read_from(&mut wire.as_slice()).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn buffer_requests_roundtrip() {
+        for request in [
+            BufferRequest::Set {
+                name: Some("mine".into()),
+                text: "text".into(),
+                append: true,
+            },
+            BufferRequest::Set {
+                name: None,
+                text: "text".into(),
+                append: false,
+            },
+            BufferRequest::Show { name: None },
+            BufferRequest::List,
+            BufferRequest::Delete {
+                name: Some("buffer0".into()),
+            },
+            BufferRequest::Paste {
+                pane: 7,
+                name: None,
+                delete: true,
+            },
+        ] {
+            let mut wire = Vec::new();
+            ClientMsg::Buffer(request.clone())
+                .write_to(&mut wire)
+                .unwrap();
+            assert_eq!(
+                ClientMsg::read_from(&mut wire.as_slice()).unwrap(),
+                ClientMsg::Buffer(request)
+            );
+        }
     }
 
     #[test]
@@ -1361,6 +1609,22 @@ mod tests {
         assert_eq!(
             ClientMsg::read_from(&mut cursor).unwrap(),
             ClientMsg::Detach
+        );
+    }
+
+    #[test]
+    fn the_protocol_question_and_its_answer_round_trip() {
+        let mut buf = Vec::new();
+        ClientMsg::Version.write_to(&mut buf).unwrap();
+        ServerMsg::Version(PROTOCOL).write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(buf);
+        assert_eq!(
+            ClientMsg::read_from(&mut cursor).unwrap(),
+            ClientMsg::Version
+        );
+        assert_eq!(
+            ServerMsg::read_from(&mut cursor).unwrap(),
+            ServerMsg::Version(PROTOCOL)
         );
     }
 

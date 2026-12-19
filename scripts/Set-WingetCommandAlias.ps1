@@ -55,6 +55,13 @@ if ($PSCmdlet.ShouldProcess("$fork $($head.headRefName) $path", 'list wmux.exe a
         sha     = $file.sha
         branch  = $head.headRefName
     } | ConvertTo-Json -Compress
-    $body | Invoke-WingetGh api -X PUT "repos/$fork/contents/$path" --input - | Out-Null
+    # Invoke-WingetGh is an advanced function with no pipeline parameter, so
+    # the body goes to gh through a file rather than stdin.
+    $bodyFile = New-TemporaryFile
+    try {
+        Set-Content -LiteralPath $bodyFile -Value $body -NoNewline
+        Invoke-WingetGh api -X PUT "repos/$fork/contents/$path" --input $bodyFile.FullName | Out-Null
+    }
+    finally { Remove-Item -LiteralPath $bodyFile }
 }
 [pscustomobject]@{ PullRequest = $PullRequestUrl; Manifest = $path; Commands = @($commands.Values) }

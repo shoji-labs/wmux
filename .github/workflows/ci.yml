@@ -14,6 +14,11 @@ env:
   # A build without wmux-panes.dll is a failure here, not a warning.
   WMUX_REQUIRE_PANES: 1
 
+# Every step is pwsh, on Windows, Linux and macOS alike.
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   check:
     name: Build and test
@@ -41,6 +46,8 @@ jobs:
       # tmux.exe is its own crate (tmux/Cargo.toml says why).
       - name: tmux.exe
         run: |
+          # Stop at the first command that fails, not only the last.
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path tmux/Cargo.toml -- --check
           cargo clippy --manifest-path tmux/Cargo.toml --all-targets --target-dir target -- -D warnings
           cargo test --manifest-path tmux/Cargo.toml --target-dir target
@@ -82,3 +89,71 @@ jobs:
 
       - name: Release build
         run: cargo build --release
+
+  # macOS and Linux: the build, the panes library (NativeAOT, .dylib/.so),
+  # the unit and end-to-end tests, on every architecture a release ships.
+  check-unix:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --lib --bins
+
+      # Real servers, sessions, pwsh and attach.
+      - name: End-to-end tests
+        run: cargo test --test e2e -- --test-threads=2
+
+      - name: Release build
+        run: cargo build --release
+
+  # The release's Intel Mac build, cross-compiled on the Apple Silicon
+  # runner as release.yml does it.
+  cross-macos-x64:
+    name: Release build (macos-x64)
+    runs-on: macos-latest
+    env:
+      TARGET: x86_64-apple-darwin
+      WMUX_REQUIRE_PANES: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Release build
+        run: cargo build --release --target $env:TARGET
+
+      - name: Verify architecture
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($path in "target/$env:TARGET/release/wmux", "target/$env:TARGET/release/wmux-panes.dylib") {
+            $kind = file -b $path
+            "${path}: $kind"
+            if ($kind -notmatch 'x86_64') { throw "expected x86_64 in $path" }
+          }

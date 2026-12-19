@@ -1,4 +1,4 @@
-//! The server's UI: one ShojiTty application in `wmux-panes.dll`
+//! The server's UI: one ShojiTty application in the panes library
 //! (`panes/ServerUi.cs`), on a thread of its own, that draws every attached
 //! client's terminal and decides what its keys do (#57), as tmux's server
 //! does for all its sessions and clients.
@@ -9,18 +9,17 @@
 use std::sync::OnceLock;
 
 use crate::layout::{Rect, Shape, Split};
-
-const LIBRARY: &str = "wmux-panes.dll";
+use crate::platform::library::{Library, PANES as LIBRARY};
 
 /// An export before it is known for what it is.
 pub(crate) type Export = unsafe extern "system" fn() -> isize;
 
-/// `wmux-panes.dll` (`panes/`), compiled ahead of time from .NET and
-/// published beside `wmux.exe` by `build.rs`; loaded for the life of the
-/// process, by the server for its UI and by the attach client for its
-/// terminal ([`crate::client_ui`]).
+/// The panes library (`panes/`: `wmux-panes.dll`, `.dylib` or `.so`),
+/// compiled ahead of time from .NET and published beside the executable by
+/// `build.rs`; loaded for the life of the process, by the server for its UI
+/// and by the attach client for its terminal ([`crate::client_ui`]).
 pub(crate) struct Module {
-    handle: windows_sys::Win32::Foundation::HMODULE,
+    library: Library,
     path: std::path::PathBuf,
 }
 
@@ -33,31 +32,11 @@ pub(crate) fn library() -> Result<&'static Module, &'static str> {
         .map_err(String::as_str)
 }
 
-// SAFETY: a module handle is valid on any thread, for the life of the process.
-unsafe impl Send for Module {}
-unsafe impl Sync for Module {}
-
 impl Module {
     fn load() -> Result<Module, String> {
         let path = Module::path()?;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        // SAFETY: a NUL-terminated path; the module stays loaded for the
-        // life of the process, so the functions found in it stay valid.
-        let handle =
-            unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
-        if handle.is_null() {
-            return Err(format!(
-                "{} could not be loaded: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Module { handle, path })
+        let library = Library::open(&path)?;
+        Ok(Module { library, path })
     }
 
     /// Beside the executable: the real one, when it was started through a
@@ -65,7 +44,7 @@ impl Module {
     fn path() -> Result<std::path::PathBuf, String> {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
-            .map_err(|e| format!("could not tell where wmux.exe is: {e}"))?;
+            .map_err(|e| format!("could not tell where wmux is: {e}"))?;
         let beside = exe.parent().unwrap_or(std::path::Path::new("."));
         // A test binary is not beside the executable: the build says where
         // it published the library.
@@ -82,12 +61,12 @@ impl Module {
 
     /// An export, to be transmuted to its signature by the caller.
     pub(crate) fn export(&self, name: &str) -> Result<Export, String> {
-        let symbol = format!("{name}\0");
-        // SAFETY: a loaded module and a NUL-terminated name.
-        unsafe {
-            windows_sys::Win32::System::LibraryLoader::GetProcAddress(self.handle, symbol.as_ptr())
-        }
-        .ok_or_else(|| format!("{} has no export {name}", self.path.display()))
+        let address = self
+            .library
+            .symbol(name)
+            .ok_or_else(|| format!("{} has no export {name}", self.path.display()))?;
+        // SAFETY: a function's address, as every export of the library is.
+        Ok(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Export>(address.as_ptr()) })
     }
 }
 
@@ -109,6 +88,11 @@ pub trait Server: Send + Sync + 'static {
     fn window_area(&self, client: u32, cols: u16, rows: u16);
     /// A tmux command for the client's session, a key binding's.
     fn command(&self, client: u32, command: &str);
+    /// A pane copied `text` (copy mode, a mouse selection): tmux's new buffer.
+    fn copied(&self, pane: u32, text: &str);
+    /// A format (a status line's) expanded for the client's session, its
+    /// current window and that window's active pane.
+    fn expand(&self, client: u32, format: &str) -> String;
 }
 
 /// What the library is given to reach the server (`UiCallbacks` in
@@ -122,6 +106,8 @@ struct Callbacks {
     window_area: extern "C" fn(u32, i32, i32),
     command: extern "C" fn(u32, *const u8, i32),
     pane_titled: extern "C" fn(u32, *const u8, i32),
+    copied: extern "C" fn(u32, *const u8, i32),
+    expand: extern "C" fn(u32, *const u8, i32, *mut u8, i32) -> i32,
 }
 
 /// A cell of a window's layout (`LayoutCell` in `panes/ServerUi.cs`): a
@@ -173,6 +159,8 @@ type ClientAttach = unsafe extern "C" fn(u32, u32, i32, i32) -> i32;
 type Size = unsafe extern "C" fn(u32, i32, i32) -> i32;
 type Read = unsafe extern "C" fn(u32, *mut u8, i32) -> i32;
 type ReadBack = unsafe extern "C" fn(u32, i32, *mut u8, i32) -> i32;
+type Text = unsafe extern "C" fn(*const u8, i32) -> i32;
+type Message = unsafe extern "C" fn(u32, *const u8, i32, i32) -> i32;
 
 /// The started UI: the library's exports (`panes/UiExports.cs`). Every call
 /// only queues work for the UI thread.
@@ -189,6 +177,10 @@ pub struct Ui {
     pane_text: Read,
     pane_screen: Read,
     pane_snapshot: ReadBack,
+    keys_bound: Text,
+    paste: Bytes,
+    buffers: Text,
+    message: Message,
 }
 
 static SERVER: OnceLock<Box<dyn Server>> = OnceLock::new();
@@ -252,6 +244,10 @@ impl Ui {
                     pane_snapshot: std::mem::transmute::<Export, ReadBack>(export(
                         "wmux_ui_pane_snapshot",
                     )?),
+                    keys_bound: std::mem::transmute::<Export, Text>(export("wmux_ui_keys_bound")?),
+                    paste: std::mem::transmute::<Export, Bytes>(export("wmux_ui_paste")?),
+                    buffers: std::mem::transmute::<Export, Text>(export("wmux_ui_buffers")?),
+                    message: std::mem::transmute::<Export, Message>(export("wmux_ui_message")?),
                 },
             )
         };
@@ -263,11 +259,13 @@ impl Ui {
             window_area,
             command,
             pane_titled,
+            copied,
+            expand,
         };
         // SAFETY: the library copies the callbacks before returning.
         match unsafe { start(&callbacks, prefix) } {
             0 => Ok(ui),
-            _ => Err("the UI in wmux-panes.dll did not start".to_string()),
+            _ => Err(format!("the UI in {LIBRARY} did not start")),
         }
     }
 
@@ -288,6 +286,42 @@ impl Ui {
     pub fn pane_end(&self, pane: u32) {
         // SAFETY: an integer only.
         unsafe { (self.pane_end)(pane) };
+    }
+
+    /// Pastes `text` into a pane's program, bracketed when it asked for
+    /// that (tmux's paste-buffer). False when the UI failed to take it.
+    pub fn paste(&self, pane: u32, text: &str) -> bool {
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.paste)(pane, text.as_ptr(), len(text.as_bytes())) == 0 }
+    }
+
+    /// The server's paste buffers, the newest first, for the menu that
+    /// chooses one (tmux's choose-buffer): each name and text ended by NUL.
+    pub fn buffers(&self, buffers: &[(String, String)]) {
+        let mut listed = String::new();
+        for (name, text) in buffers {
+            listed.push_str(name);
+            listed.push('\0');
+            listed.push_str(&text.replace('\0', ""));
+            listed.push('\0');
+        }
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.buffers)(listed.as_ptr(), len(listed.as_bytes())) };
+    }
+
+    /// tmux's display-message: `text` on the status line of every client of
+    /// the session, for `milliseconds`, or tmux's display-time when 0.
+    pub fn message(&self, session: u32, text: &str, milliseconds: u32) {
+        let milliseconds = i32::try_from(milliseconds).unwrap_or(i32::MAX);
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.message)(session, text.as_ptr(), len(text.as_bytes()), milliseconds) };
+    }
+
+    /// The key tables a configuration file or a command set, as
+    /// [`crate::config::described`] writes them.
+    pub fn keys_bound(&self, described: &str) {
+        // SAFETY: a buffer of the length given, copied before the call returns.
+        unsafe { (self.keys_bound)(described.as_ptr(), len(described.as_bytes())) };
     }
 
     /// A session's name, and its windows as its status line lists them.
@@ -431,6 +465,28 @@ extern "C" fn pane_titled(pane: u32, start: *const u8, length: i32) {
     server().pane_titled(pane, &String::from_utf8_lossy(bytes(start, length)));
 }
 
+extern "C" fn copied(pane: u32, start: *const u8, length: i32) {
+    server().copied(pane, &String::from_utf8_lossy(bytes(start, length)));
+}
+
+/// The expanded format into the caller's buffer when it fits; its length
+/// either way, so a longer one is asked for again with room for it.
+extern "C" fn expand(
+    client: u32,
+    start: *const u8,
+    length: i32,
+    out: *mut u8,
+    capacity: i32,
+) -> i32 {
+    let expanded = server().expand(client, &String::from_utf8_lossy(bytes(start, length)));
+    let expanded = expanded.as_bytes();
+    if !out.is_null() && usize::try_from(capacity).is_ok_and(|room| expanded.len() <= room) {
+        // SAFETY: the caller's buffer holds `capacity` bytes, and the text fits.
+        unsafe { std::ptr::copy_nonoverlapping(expanded.as_ptr(), out, expanded.len()) };
+    }
+    len(expanded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +532,10 @@ mod tests {
         }
         fn command(&self, client: u32, command: &str) {
             record(Asked::Command(client, command.to_string()));
+        }
+        fn copied(&self, _pane: u32, _text: &str) {}
+        fn expand(&self, _client: u32, format: &str) -> String {
+            format.to_string()
         }
     }
 
@@ -788,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn the_right_button_pastes_the_clipboard_the_client_answers_with() {
+    fn the_right_button_s_menu_pastes_the_clipboard_the_client_answers_with() {
         const SESSION: u32 = 12;
         const PANE: u32 = 114;
         const CLIENT: u32 = 212;
@@ -806,6 +866,11 @@ mod tests {
         let request = CLIPBOARD_REQUEST.to_string();
         until(shown(CLIENT, &request), "asked for the clipboard");
         ui.client_input(CLIENT, format!("\x1b]52;c;{COPIED_ENCODED}\x07").as_bytes());
+        /// tmux's pane menu opens with Paste first, its P marked: the rest is drawn after it.
+        const PASTE_SHOWN: &str = "aste";
+        until(shown(CLIENT, PASTE_SHOWN), "the pane menu with Paste");
+        const PASTE_KEY: &[u8] = b"p";
+        ui.client_input(CLIENT, PASTE_KEY);
         until(
             |asked| matches!(asked, Asked::ToPane(p, bytes) if *p == PANE && bytes == COPIED.as_bytes()),
             "pasted the clipboard",

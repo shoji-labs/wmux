@@ -10,8 +10,8 @@ use anyhow::{bail, Context, Result};
 /// Prefix shared by every wmux pipe, before the SID.
 const PIPE_PREFIX: &str = "wmux";
 
-/// Directory that Windows exposes the named pipe filesystem under.
-const PIPE_DIR: &str = r"\\.\pipe\";
+pub use crate::platform::user::current_user_sid;
+use crate::platform::user::{answers, pipe_dir};
 
 /// Longest session name we accept. Pipe names may be up to 256 characters
 /// total and the SID eats a chunk of that, so we stay well clear.
@@ -41,17 +41,6 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Builds the full pipe path for a session belonging to the given user SID.
-pub fn pipe_path_for(sid: &str, name: &str) -> String {
-    format!("{PIPE_DIR}{}", pipe_leaf_for(sid, name))
-}
-
-/// Builds the full pipe path for a session belonging to the current user.
-pub fn pipe_path(name: &str) -> Result<String> {
-    validate_name(name)?;
-    Ok(pipe_path_for(&current_user_sid()?, name))
-}
-
 /// Environment variable naming the server to talk to, as tmux's `-L` does.
 /// Sessions of one socket are invisible to another.
 pub const SOCKET_ENV: &str = "WMUX_SOCKET";
@@ -68,107 +57,156 @@ pub const BUILD_SOCKET: &str = DEFAULT_SOCKET;
 #[cfg(not(wmux_release))]
 pub const BUILD_SOCKET: &str = "development";
 
-/// The socket this process uses, when it is not the default.
-pub fn socket() -> Option<String> {
-    let named = std::env::var(SOCKET_ENV).ok();
-    let socket = match named.as_deref().map(str::trim) {
-        Some(named) if !named.is_empty() => named,
-        _ => BUILD_SOCKET,
-    };
-    (socket != DEFAULT_SOCKET && validate_name(socket).is_ok()).then(|| socket.to_string())
-}
-
-/// What every session pipe of this user and socket starts with. Names hold
-/// no `.`, so a socket's sessions never read as the default socket's.
-fn leaf_prefix(sid: &str) -> String {
-    match socket() {
-        Some(socket) => format!("{PIPE_PREFIX}.{sid}.{socket}."),
-        None => format!("{PIPE_PREFIX}.{sid}."),
-    }
-}
-
-/// The pipe *name* (no `\\.\pipe\` prefix) that a session occupies.
-pub fn pipe_leaf_for(sid: &str, name: &str) -> String {
-    format!("{}{name}", leaf_prefix(sid))
-}
-
 /// Prefix of the pipe a server takes requests on that concern no one
 /// session, such as starting one.
 const SERVER_PIPE_PREFIX: &str = "wmux-server";
 
-fn server_pipe_leaf_for(sid: &str) -> String {
-    let socket = socket().unwrap_or_else(|| DEFAULT_SOCKET.to_string());
-    format!("{SERVER_PIPE_PREFIX}.{sid}.{socket}")
+/// A wmux server, by its socket (tmux's `-L`): where its pipes are, and the
+/// sessions it holds. Sessions of one socket are invisible to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    /// None for the default socket.
+    socket: Option<String>,
 }
 
-/// The full path of the server's own pipe, for the given user SID.
-pub fn server_pipe_path_for(sid: &str) -> String {
-    format!("{PIPE_DIR}{}", server_pipe_leaf_for(sid))
-}
-
-/// The full path of the current user's server's own pipe.
-pub fn server_pipe_path() -> Result<String> {
-    Ok(server_pipe_path_for(&current_user_sid()?))
-}
-
-/// Whether the server is running. A directory listing, for the reason
-/// [`session_exists`] gives.
-pub fn server_running() -> Result<bool> {
-    let leaf = server_pipe_leaf_for(&current_user_sid()?);
-    let entries = std::fs::read_dir(PIPE_DIR)
-        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
-    Ok(entries
-        .flatten()
-        .any(|entry| entry.file_name().to_str() == Some(leaf.as_str())))
-}
-
-/// Recovers a session name from a pipe leaf name, if it belongs to `sid`.
-pub fn session_name_from_leaf(sid: &str, leaf: &str) -> Option<String> {
-    let prefix = leaf_prefix(sid);
-    leaf.strip_prefix(&prefix)
-        .filter(|rest| !rest.is_empty() && validate_name(rest).is_ok())
-        .map(|rest| rest.to_string())
-}
-
-/// Lists the names of every live session owned by the current user.
-///
-/// Windows exposes named pipes as a directory listing, so discovery is a
-/// filtered `read_dir`. A pipe only exists while its server process holds it
-/// open, which makes this listing self-cleaning: if a session server dies, its
-/// pipe disappears and it stops showing up here.
-pub fn list_sessions() -> Result<Vec<String>> {
-    let sid = current_user_sid()?;
-    let entries = std::fs::read_dir(PIPE_DIR)
-        .with_context(|| format!("failed to enumerate named pipes at {PIPE_DIR}"))?;
-
-    let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let leaf = entry.file_name();
-        let leaf = match leaf.to_str() {
-            Some(s) => s,
-            // Pipe names are almost always ASCII; skip anything that is not
-            // valid UTF-16-to-UTF-8 rather than failing the whole listing.
-            None => continue,
+impl Server {
+    /// The server `socket` names; none, or a blank one, is the build's
+    /// (`BUILD_SOCKET`). A name that could not be part of a pipe's is the
+    /// default socket's.
+    pub fn named(socket: Option<&str>) -> Server {
+        let socket = match socket.map(str::trim) {
+            Some(named) if !named.is_empty() => named,
+            _ => BUILD_SOCKET,
         };
-        if let Some(name) = session_name_from_leaf(&sid, leaf) {
-            names.push(name);
+        Server {
+            socket: (socket != DEFAULT_SOCKET && validate_name(socket).is_ok())
+                .then(|| socket.to_string()),
         }
     }
-    names.sort();
-    names.dedup();
-    Ok(names)
+
+    /// The server `WMUX_SOCKET` names.
+    pub fn from_environment() -> Server {
+        Server::named(std::env::var(SOCKET_ENV).ok().as_deref())
+    }
+
+    /// Its socket, when it is not the default.
+    pub fn socket(&self) -> Option<&str> {
+        self.socket.as_deref()
+    }
+
+    /// What every session pipe of this user and socket starts with. Names
+    /// hold no `.`, so a socket's sessions never read as the default's.
+    fn leaf_prefix(&self, sid: &str) -> String {
+        match &self.socket {
+            Some(socket) => format!("{PIPE_PREFIX}.{sid}.{socket}."),
+            None => format!("{PIPE_PREFIX}.{sid}."),
+        }
+    }
+
+    /// The pipe *name* (no `\\.\pipe\` prefix) that a session occupies.
+    pub fn pipe_leaf_for(&self, sid: &str, name: &str) -> String {
+        format!("{}{name}", self.leaf_prefix(sid))
+    }
+
+    /// The full pipe path of a session belonging to the given user SID.
+    pub fn pipe_path_for(&self, sid: &str, name: &str) -> String {
+        format!("{}{}", pipe_dir(), self.pipe_leaf_for(sid, name))
+    }
+
+    /// The full pipe path of a session belonging to the current user.
+    pub fn pipe_path(&self, name: &str) -> Result<String> {
+        validate_name(name)?;
+        Ok(self.pipe_path_for(&current_user_sid()?, name))
+    }
+
+    fn server_pipe_leaf_for(&self, sid: &str) -> String {
+        let socket = self.socket.as_deref().unwrap_or(DEFAULT_SOCKET);
+        format!("{SERVER_PIPE_PREFIX}.{sid}.{socket}")
+    }
+
+    /// The full path of the server's own pipe, for the given user SID.
+    pub fn server_pipe_path_for(&self, sid: &str) -> String {
+        format!("{}{}", pipe_dir(), self.server_pipe_leaf_for(sid))
+    }
+
+    /// The full path of the current user's server's own pipe.
+    pub fn server_pipe_path(&self) -> Result<String> {
+        Ok(self.server_pipe_path_for(&current_user_sid()?))
+    }
+
+    /// Whether the server is running. A directory listing, for the reason
+    /// [`Server::session_exists`] gives.
+    pub fn running(&self) -> Result<bool> {
+        let leaf = self.server_pipe_leaf_for(&current_user_sid()?);
+        Ok(pipe_directory_names()?.contains(&leaf))
+    }
+
+    /// Recovers a session name from a pipe leaf name, if it belongs to `sid`.
+    pub fn session_name_from_leaf(&self, sid: &str, leaf: &str) -> Option<String> {
+        let prefix = self.leaf_prefix(sid);
+        leaf.strip_prefix(&prefix)
+            .filter(|rest| !rest.is_empty() && validate_name(rest).is_ok())
+            .map(|rest| rest.to_string())
+    }
+
+    /// The names of every live session of the current user.
+    ///
+    /// Windows exposes named pipes as a directory listing, so discovery is a
+    /// filtered `read_dir`. A pipe only exists while its server process holds
+    /// it open, which makes this listing self-cleaning: if a session server
+    /// dies, its pipe disappears and it stops showing up here.
+    pub fn list_sessions(&self) -> Result<Vec<String>> {
+        let sid = current_user_sid()?;
+        let mut names: Vec<String> = pipe_directory_names()?
+            .iter()
+            .filter_map(|leaf| self.session_name_from_leaf(&sid, leaf))
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Whether a session with this name is live.
+    ///
+    /// Deliberately a directory listing rather than a `Path::exists` on the
+    /// pipe path. Probing a named pipe with the ordinary filesystem APIs
+    /// opens a *client* connection to it, which consumes the instance the
+    /// server is waiting on and breaks the session. Enumerating the pipe
+    /// directory is a read-only operation with no such side effect.
+    pub fn session_exists(&self, name: &str) -> Result<bool> {
+        validate_name(name)?;
+        Ok(self.list_sessions()?.iter().any(|n| n == name))
+    }
+
+    /// The next free `wmux-N` style name.
+    pub fn next_free_name(&self) -> Result<String> {
+        let existing = self.list_sessions().unwrap_or_default();
+        for n in 0.. {
+            let candidate = format!("wmux-{n}");
+            if !existing.contains(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        unreachable!("the loop above returns for some n")
+    }
 }
 
-/// Returns true if a session with this name is currently live.
-///
-/// Deliberately implemented as a directory listing rather than a
-/// `Path::exists` on the pipe path. Probing a named pipe with the ordinary
-/// filesystem APIs opens a *client* connection to it, which consumes the
-/// instance the server is waiting on and breaks the session. Enumerating the
-/// pipe directory is a read-only operation with no such side effect.
-pub fn session_exists(name: &str) -> Result<bool> {
-    validate_name(name)?;
-    Ok(list_sessions()?.iter().any(|n| n == name))
+/// The names in the pipe directory. A directory that does not exist (no
+/// server has made it yet) holds none.
+fn pipe_directory_names() -> Result<Vec<String>> {
+    let dir = pipe_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("failed to list {dir}")),
+    };
+    Ok(entries
+        .flatten()
+        // Pipe names are almost always ASCII; skip anything that is not
+        // valid UTF-16-to-UTF-8 rather than failing the whole listing.
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|leaf| answers(&dir, leaf))
+        .collect())
 }
 
 /// Environment variable the server sets inside every session, naming it.
@@ -200,77 +238,19 @@ pub fn resolve_target(explicit: Option<String>, from_env: Option<String>) -> Res
     }
 }
 
-/// Generates the next free `wmux-N` style name.
-pub fn next_free_name() -> Result<String> {
-    let existing = list_sessions().unwrap_or_default();
-    for n in 0.. {
-        let candidate = format!("wmux-{n}");
-        if !existing.contains(&candidate) {
-            return Ok(candidate);
-        }
-    }
-    unreachable!("the loop above returns for some n")
+/// The session named by `WMUX_SESSION`, which the server sets inside every
+/// session.
+pub fn session_from_environment() -> Option<String> {
+    let name = std::env::var(SESSION_ENV).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
-/// The string form of the current process token's user SID, e.g. `S-1-5-21-...`.
-#[cfg(windows)]
-pub fn current_user_sid() -> Result<String> {
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            bail!(
-                "OpenProcessToken failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        // First call sizes the buffer, second call fills it.
-        let mut needed: u32 = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut buf = vec![0u8; needed as usize];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
-        CloseHandle(token);
-        if ok == 0 {
-            bail!(
-                "GetTokenInformation(TokenUser) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut wide: *mut u16 = ptr::null_mut();
-        if ConvertSidToStringSidW(token_user.User.Sid, &mut wide) == 0 {
-            bail!(
-                "ConvertSidToStringSidW failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let mut len = 0usize;
-        while *wide.add(len) != 0 {
-            len += 1;
-        }
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
-        LocalFree(wide.cast());
-        Ok(sid)
-    }
-}
-
-#[cfg(not(windows))]
-pub fn current_user_sid() -> Result<String> {
-    bail!("wmux only runs on Windows")
+/// The pane named by `TMUX_PANE` (`%N`), which the server sets inside every
+/// pane.
+pub fn pane_from_environment() -> Option<u32> {
+    let pane = std::env::var("TMUX_PANE").ok()?;
+    pane.trim().strip_prefix('%')?.parse().ok()
 }
 
 #[cfg(test)]
@@ -318,25 +298,32 @@ mod tests {
     #[test]
     fn pipe_path_embeds_sid_and_name() {
         const SESSION: &str = "build";
-        let server = socket()
-            .map(|socket| format!("{socket}."))
-            .unwrap_or_default();
+        const SOCKET: &str = "tests";
         assert_eq!(
-            pipe_path_for(SID, SESSION),
-            format!(r"\\.\pipe\wmux.{SID}.{server}{SESSION}")
+            Server::named(Some(SOCKET)).pipe_path_for(SID, SESSION),
+            format!(r"{}wmux.{SID}.{SOCKET}.{SESSION}", pipe_dir())
+        );
+        assert_eq!(
+            Server::named(Some(DEFAULT_SOCKET)).pipe_path_for(SID, SESSION),
+            format!(r"{}wmux.{SID}.{SESSION}", pipe_dir())
         );
     }
 
     #[test]
     fn leaf_roundtrips_through_session_name() {
-        let leaf = pipe_leaf_for(SID, "build");
-        assert_eq!(session_name_from_leaf(SID, &leaf).as_deref(), Some("build"));
+        let server = Server::from_environment();
+        let leaf = server.pipe_leaf_for(SID, "build");
+        assert_eq!(
+            server.session_name_from_leaf(SID, &leaf).as_deref(),
+            Some("build")
+        );
     }
 
     #[test]
     fn leaf_from_another_user_is_ignored() {
-        let leaf = pipe_leaf_for("S-1-5-21-9-9-9-500", "build");
-        assert_eq!(session_name_from_leaf(SID, &leaf), None);
+        let server = Server::from_environment();
+        let leaf = server.pipe_leaf_for("S-1-5-21-9-9-9-500", "build");
+        assert_eq!(server.session_name_from_leaf(SID, &leaf), None);
     }
 
     #[test]
@@ -377,7 +364,11 @@ mod tests {
     #[test]
     fn unrelated_pipes_are_ignored() {
         for leaf in ["chrome.sync", "wmux", "wmuxfoo", "wmux..build"] {
-            assert_eq!(session_name_from_leaf(SID, leaf), None, "{leaf}");
+            assert_eq!(
+                Server::from_environment().session_name_from_leaf(SID, leaf),
+                None,
+                "{leaf}"
+            );
         }
     }
 }

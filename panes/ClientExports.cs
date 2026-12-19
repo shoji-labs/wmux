@@ -54,11 +54,6 @@ internal static unsafe class ClientExports
     {
         try
         {
-            if (!OperatingSystem.IsWindows())
-            {
-                return Failed;
-            }
-
             ConsoleRelay.Run(new Peer(*callbacks), new ConsoleRelayOptions
             {
                 AlternateScreen = (options & AlternateScreen) != 0,

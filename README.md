@@ -1,7 +1,8 @@
 # wmux
 
-Terminal session persistence for Windows. Start a session, detach, close the
-window, reattach later — the shell and everything running in it keep going.
+Terminal session persistence for Windows, macOS and Linux. Start a session,
+detach, close the window, reattach later — the shell and everything running
+in it keep going.
 
 ```powershell
 wmux new -s build          # create a session and attach
@@ -49,10 +50,12 @@ that layer. wmux is native:
 | Commands as PowerShell objects | `wmux run` | no | no |
 | The terminal Windows opens a console in | `wmux default-host` | no | no |
 | Screen as JSON with colours | `capture --format json` | no | no |
+| What the key after the prefix does | a menu by the cursor, as you type, your own bindings first | `Ctrl-B ?`: a list of every binding | the same |
+| Your `.tmux.conf` | read as it is: prefix, `bind`, `unbind`, `source-file` | yes | yes |
 
-What wmux does not have yet, and is next: `display-panes`, copy mode
-from the keyboard, and `.tmux.conf` (`set-option`, `bind-key`). The mouse
-already selects, copies, pastes, scrolls back and drags borders.
+What wmux does not have yet, and is next: the options beyond the prefix and `display-panes-time` (`status-*`,
+`base-index`), which a `.tmux.conf` may set but wmux does not apply yet.
+The mouse already selects, copies, pastes, scrolls back and drags borders.
 
 ### Speed
 
@@ -66,20 +69,21 @@ cargo build --release
 cargo run --release --example console_io_bench -- --keys 300 --burst-lines 50000
 ```
 
-On a 120x40 terminal, release builds, three runs (2026-12-16):
+On a 120x40 terminal, release builds, three runs (2026-12-17):
 
 | | Attach | A key back on screen, median | 95th percentile | 5 MB of output |
 |---|---|---|---|---|
-| The program, no multiplexer | 10-15 ms | 5.6 ms | 6 ms | 25-27 MB/s |
-| wmux | 26-32 ms | 5.9-6.8 ms | 21 ms | 12-14 MB/s |
-| tmux in WSL, a Windows program | about 100 ms | 5.8 ms | 21 ms | 18 MB/s |
-| tmux in WSL, a Linux program | about 110 ms | 5.6 ms | 6 ms | 18-19 MB/s |
+| The program, no multiplexer | 12-14 ms | 6.2-6.5 ms | 8 ms | 19-26 MB/s |
+| wmux | 30-36 ms | 7.0-7.1 ms | 24 ms | 22-24 MB/s |
+| tmux in WSL, a Windows program | 84-90 ms | 6.6 ms | 23 ms | 17-18 MB/s |
+| tmux in WSL, a Linux program | 105-112 ms | 6.2-6.5 ms | 8 ms | 19-21 MB/s |
 
-wmux attaches three to four times faster, and a keystroke comes back as fast
-as under tmux. The slow 5% of keystrokes take 21 ms whenever the program is a
-Windows one, in tmux too: that is the pseudoconsole's, not the multiplexer's.
-A burst of output is where wmux is behind, by about a third; that is being
-worked on.
+wmux attaches about three times faster than tmux, and a burst of output gets
+through a quarter faster: like tmux, it draws what scrolls past within a
+frame from its copy of the screen, once a frame, rather than line by line. A
+keystroke comes back within half a millisecond of tmux's. The slow 5% of
+keystrokes take about 23 ms whenever the program is a Windows one, in tmux
+too: that is the pseudoconsole's, not the multiplexer's.
 
 ## Install
 
@@ -91,7 +95,28 @@ Native builds exist for x64 and ARM64 Windows; winget picks the right one.
 They are also attached to each [GitHub release](https://github.com/shoji-labs/wmux/releases)
 as `wmux-<version>-x64.zip` and `wmux-<version>-arm64.zip`.
 
-Or build from source (requires Rust 1.77+):
+### macOS and Linux
+
+Each [GitHub release](https://github.com/shoji-labs/wmux/releases) has
+`wmux-<version>-macos-arm64.tar.gz`, `-macos-x64`, `-linux-x64` and
+`-linux-arm64`: `wmux` and the library that draws its panes
+(`wmux-panes.dylib` or `.so`), which must stay beside it.
+
+```sh
+tar -xzf wmux-<version>-macos-arm64.tar.gz
+sudo mv wmux-<version>-macos-arm64 /opt/wmux && sudo ln -s /opt/wmux/wmux /usr/local/bin/wmux
+# macOS: the builds are not notarised, so clear the download's quarantine
+xattr -dr com.apple.quarantine /opt/wmux
+```
+
+The Linux builds need glibc 2.39 or later (Ubuntu 24.04, Debian 13,
+Fedora 40). A session runs `$SHELL`, as tmux's do; `wmux run` needs
+PowerShell in the session (`wmux new -s ps pwsh`). `--legacy` and
+`default-host` are Windows' alone.
+
+### From source
+
+Rust 1.77+ and the .NET 10 SDK, which compiles the panes library:
 
 ```powershell
 cargo build --release
@@ -122,7 +147,12 @@ cargo build --release --target aarch64-pc-windows-msvc
 
 ### Keys
 
-tmux bindings, so muscle memory carries over:
+tmux bindings, so muscle memory carries over. And what tmux does not have:
+after `Ctrl-B`, a menu opens by the cursor listing what the next key does,
+each command's key marked in its name (`Create window`, `Space Next
+layout`), those that would do nothing here dimmed. Press the key as usual,
+or click the entry; keys that come in a set (`Alt-1` to `Alt-5`, the
+arrows) are one entry that opens to list them. `Esc` puts the menu away.
 
 | Keys | Action |
 |---|---|
@@ -134,6 +164,10 @@ tmux bindings, so muscle memory carries over:
 | `Ctrl-B` `0`–`9` | The window with that index |
 | `Ctrl-B` `%` / `"` | Split the pane: a new one beside it / below it |
 | `Ctrl-B` `o` / `;` | The next pane / the pane that was active before |
+| `Ctrl-B` `[` | Copy mode: arrows or `hjkl`, `w`/`b`/`e` by words, `PgUp`/`PgDn`, `g`/`G`, `0`/`$`; `/` and `?` search down and up, `n`/`N` again; `Space` or `v` selects, `r` a rectangle; `Enter` or `y` copies to the clipboard; `q` or `Esc` leaves |
+| `Ctrl-B` `]` | Paste the text copied last (copy mode or a mouse selection) into the pane |
+| `Ctrl-B` `=` | Choose one of the last 50 copies from a menu and paste it |
+| `Ctrl-B` `q` | Number the panes; a number makes its pane active (`display-panes`) |
 | `Ctrl-B` arrow | The pane in that direction |
 | `Ctrl-B` `Ctrl`-arrow / `Alt`-arrow | Resize the pane by 1 / 5 cells |
 | `Ctrl-B` `z` | Zoom: the pane has the whole window, until `z` again or another pane is chosen (`Z` on the status line) |
@@ -141,11 +175,14 @@ tmux bindings, so muscle memory carries over:
 | `Ctrl-B` `Ctrl-O` / `Alt-O` | Rotate the window's panes one place up / down |
 | `Ctrl-B` `Space` | Lay the panes out as the next preset layout |
 | `Ctrl-B` `Alt-1` ... `Alt-5` | even-horizontal, even-vertical, main-horizontal, main-vertical, tiled |
+| `Ctrl-B` `x` / `&` | Kill the pane / the window, after asking: `y`, or `n` and `Esc` to keep it |
 
 The mouse works as in tmux with `mouse on`: a click makes a pane active or,
 on the status line, a window current; dragging a border resizes; the wheel
 scrolls back through the pane's history (`[rows back/history]` at its top
-right); dragging selects text and copies it; the right button pastes.
+right); dragging selects text and copies it. The right button opens tmux's pane
+menu (split, swap, zoom, next layout, kill), with Paste first when the
+clipboard holds text.
 
 Or, without touching the keyboard at all:
 
@@ -155,11 +192,48 @@ wmux detach build    # from any other terminal
 ```
 
 PSReadLine binds `Ctrl-B` to backward-char, which is the same tradeoff tmux
-users already live with. To rebind:
+users already live with. To rebind, as in tmux:
 
-```powershell
-$env:WMUX_PREFIX = '^A'    # or any ^X form, or a literal control byte
+```tmux
+# ~/.tmux.conf, or ~/.wmux.conf to keep wmux's apart
+set -g prefix C-a
+unbind C-b
+bind C-a send-prefix
+bind | split-window -h
+bind - split-window -v
+bind -n M-z resize-pane -Z          # Alt-Z alone, no prefix
+bind r source-file ~/.tmux.conf     # reload
 ```
+
+### Configuration
+
+A server reads one file when it starts, as tmux's does: `wmux -f FILE` (or
+`WMUX_CONFIG`), else the first of `~/.wmux.conf`, `~/.tmux.conf` and
+`~/.config/tmux/tmux.conf`. It is written as tmux's is (comments, quotes,
+`\\` at the end of a line, `\\;` between the commands of one binding) and
+holds tmux's commands:
+
+| Command | Effect |
+|---|---|
+| `set -g prefix KEY` | The prefix key: `C-a`, `C-Space`, `M-a`, `F12` |
+| `bind [-n] [-T table] KEY COMMAND` | The key after the prefix, or on its own with `-n`, runs the command; it replaces wmux's binding of the key |
+| `unbind [-a] [-n] KEY` | The key no longer does anything; `-a` unbinds every key of the table |
+| `source-file [-q] FILE` | Reads another file, or the same one again into a running server |
+| `bind x confirm-before -p "kill-pane #P? (y/n)" kill-pane` | A binding that asks first, in a menu by the cursor |
+| `set -g display-panes-time MS` | How long `Ctrl-B q` shows the pane numbers (1000) |
+| `set -g status off` | No status line; the window takes its row |
+| `set -g status-position top` | The status line at the top |
+| `set -g status-left '[#S] '`, `set -g status-right '#{=21:pane_title} %H:%M'` | The status line's ends, with tmux's formats and `strftime` codes, cut to `status-left-length` (10) and `status-right-length` (40); `#[...]` style markers are left out for now |
+| `set -g message-style "fg=white,bg=red"`, `set -g display-time 2000` | The colours of a message on the status line (`display-message`, `run-shell` in a binding), and how long it stays |
+| `set -g status-style "fg=white,bg=colour235,bold"` | The status line's colours, as tmux writes them (`status-bg` and `status-fg` too): names, `brightred`, `colour123`, `#1e90ff` |
+| `set -g OPTION VALUE` | Any other option: kept, not applied yet, and no complaint |
+
+Your bindings come first in the `Ctrl-B` menu, with the command they run.
+The same commands run from the command line against the running server
+(`wmux bind-key | split-window -h`, `wmux source-file ~/.tmux.conf`) and
+from a binding. A line wmux cannot run is logged (`WMUX_LOG`) and the rest
+of the file still applies. `WMUX_PREFIX` (`^A`) still sets the prefix
+when no file does.
 
 ### Named keys
 
@@ -180,7 +254,8 @@ command returns once the session has consumed the keys.
 
 Programs written for tmux call it by its command names. wmux answers to the
 ones it has an equivalent of, and ships as `tmux.exe` beside `wmux.exe`, so
-such a program needs nothing more:
+such a program needs nothing more. `wmux list-commands` lists tmux's commands, and
+`wmux <command> --help` describes one; a command wmux does not run yet says so.
 
 ```powershell
 tmux new-session -d -s build 'pwsh -NoLogo'
@@ -204,7 +279,7 @@ tmux kill-session -t build
 | `has-session -t` | exit code 0 when the session is running |
 | `send-keys -t [-l]` | key names are pressed, anything else is typed |
 | `capture-pane -p -t [-e] [-S]` | `capture` |
-| `display-message -p [-t] <format>` | prints the format, expanded |
+| `display-message [-p] [-d ms] [-t] <format>` | shows the format, expanded, on the status line of the session's clients for `display-time` (750 ms) or `-d`; prints it with `-p`, or when no client is attached |
 | `new-window [-t] [-n] [-d] [-c] [-P] [-F]` | another window in the session |
 | `select-window -t` | makes a window the current one |
 | `next-window`, `previous-window`, `last-window` | step through the session's windows |
@@ -217,8 +292,18 @@ tmux kill-session -t build
 | `swap-pane [-t] [-U] [-D]` | trades the pane's place with the one before or after it |
 | `rotate-window [-t] [-U] [-D]` | moves every pane of the window one place |
 | `select-layout [-t] [-n] [-p] [layout]`, `next-layout`, `previous-layout` | lays the panes out as one of tmux's five presets |
+| `set-buffer [-b] [-a] <data>` | sets a paste buffer: a new one (`buffer0`, `buffer1`, ...) or the one `-b` names |
+| `show-buffer [-b]`, `save-buffer [-a] [-b] <path or ->` | prints a buffer, or writes it to a file |
+| `load-buffer [-b] <path or ->` | sets a buffer from a file or standard input |
+| `list-buffers [-F]` | the buffers, the newest first (`#{buffer_name}`, `#{buffer_size}`, `#{buffer_sample}`) |
+| `delete-buffer [-b]` | deletes the newest buffer, or the one `-b` names |
+| `run-shell [-b] [-C] [-t] <command>` | runs a command in the default shell (`WMUX_SHELL`, else PowerShell on Windows and `SHELL` elsewhere) with its `#{...}` formats expanded for the pane, and prints its output; `-C` runs a tmux command instead. In a key binding, the last line it writes shows on the status line |
+| `if-shell [-F] [-t] <condition> <command> [<command>]` | runs the first tmux command when the condition succeeds (with `-F`, when the format is not empty or 0), the other when it fails |
+| `wait-for [-S] [-L] [-U] <channel>` | waits until another command signals the channel (`-S`); `-L` and `-U` take and let go of its lock. A signal no one waited for wakes the next wait at once |
+| `paste-buffer [-t] [-b] [-d]` | pastes a buffer into a pane, bracketed when its program asked for that; `-d` deletes it after |
 
-A session sets `TMUX` and `TMUX_PANE` for the program it runs, which is how
+A session sets `TMUX`, `TMUX_PANE`, `TERM_PROGRAM=tmux` and
+`TERM_PROGRAM_VERSION` for the program it runs, as tmux does, which is how
 tools decide they are inside tmux.
 
 **One server** holds every session, as in tmux. The first `new` starts it and
@@ -357,9 +442,11 @@ Everything is registered under `HKCU`, so no administrator rights are needed.
 
 | Variable | Effect |
 |---|---|
-| `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. |
-| `WMUX_SHELL` | Program `wmux new` runs. Defaults to `pwsh.exe`, then `powershell.exe`. |
-| `WMUX_LOG` | Set to anything to log to `%LOCALAPPDATA%\wmux\wmux.log`. |
+| `WMUX_PREFIX` | Prefix key, e.g. `^A`. Defaults to `^B`. A file's `set -g prefix` wins. |
+| `WMUX_CONFIG` | The configuration file a server reads, as `-f` names it. |
+| `WMUX_SHELL` | Program `wmux new` runs. On Windows it defaults to `pwsh.exe`, then `powershell.exe`; tmux's `SHELL` is not read there, since it usually names bash. On macOS and Linux it defaults to `SHELL`, then `/bin/sh`, as tmux's does. |
+| `TMUX`, `TMUX_PANE`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` | Set *inside* a session, with tmux's names and formats. |
+| `WMUX_LOG` | Set to anything to log to `wmux.log` in `%LOCALAPPDATA%\wmux` (Windows), `~/Library/Logs/wmux` (macOS) or `$XDG_STATE_HOME/wmux` (Linux, else `~/.local/state/wmux`). |
 | `WMUX_SESSION` | Set *inside* a session to its name. |
 | `WMUX_SOCKET` | The server to use, as `-L` names it. Defaults to `default`. |
 

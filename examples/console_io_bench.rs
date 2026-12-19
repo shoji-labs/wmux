@@ -172,7 +172,105 @@ fn main() -> anyhow::Result<()> {
             let _ = run(step);
         }
     }
+    if only
+        .as_deref()
+        .is_none_or(|o| "wmux server".starts_with(o) || o.starts_with("wmux"))
+    {
+        match server_burst(&wmux, &me, burst) {
+            Ok(time) => println!(
+                "| wmux server, no client or terminal | | | | | {:.0} | {:.1} |",
+                time.as_secs_f64() * 1e3,
+                (burst * (BURST_LINE.len() + 2)) as f64 / time.as_secs_f64() / 1e6,
+            ),
+            Err(e) => println!("| wmux server, no client or terminal | failed: {e} |"),
+        }
+    }
     Ok(())
+}
+
+/// The burst as the server delivers it to an attached client, read off the
+/// session's pipe: the server's share of the time, with no client and no
+/// terminal after it.
+fn server_burst(
+    wmux: &std::path::Path,
+    me: &std::path::Path,
+    burst: usize,
+) -> anyhow::Result<Duration> {
+    use wmux::pipe::PipeConn;
+    use wmux::protocol::{ClientMsg, ServerMsg};
+
+    let wmux = wmux.display().to_string();
+    let _ = run(&[
+        wmux.clone(),
+        "-L".into(),
+        SERVER.into(),
+        "kill".into(),
+        SESSION.into(),
+    ]);
+    run(&[
+        wmux.clone(),
+        "-L".into(),
+        SERVER.into(),
+        "new".into(),
+        "-d".into(),
+        "-s".into(),
+        SESSION.into(),
+        "-x".into(),
+        COLS.to_string(),
+        "-y".into(),
+        (ROWS - 1).to_string(),
+        "--".into(),
+        me.display().to_string(),
+        "--echo".into(),
+        burst.to_string(),
+    ])?;
+    std::env::set_var(wmux::session::SOCKET_ENV, SERVER);
+    let conn = PipeConn::connect(&wmux::session::Server::from_environment().pipe_path(SESSION)?)?;
+    ClientMsg::Attach {
+        cols: COLS,
+        rows: ROWS,
+    }
+    .write_to(&mut &conn)?;
+    let mut seen = Vec::new();
+    // Waits for `needle`: the bytes and the messages it took.
+    let mut until = |needle: &[u8]| -> anyhow::Result<(usize, usize)> {
+        let (mut received, mut messages) = (0usize, 0usize);
+        loop {
+            if let Some(at) = find(&seen, needle) {
+                seen.drain(..at + needle.len());
+                return Ok((received, messages));
+            }
+            match ServerMsg::read_from(&mut &conn)? {
+                ServerMsg::Output(bytes) | ServerMsg::Repaint(bytes) => {
+                    // Only a tail that can hold a needle split across messages.
+                    received += bytes.len();
+                    messages += 1;
+                    let keep = seen.len().saturating_sub(needle.len());
+                    seen.drain(..keep);
+                    seen.extend_from_slice(&bytes);
+                }
+                ServerMsg::Exited(_) | ServerMsg::Detached | ServerMsg::Error(_) => {
+                    anyhow::bail!("the session ended")
+                }
+                _ => {}
+            }
+        }
+    };
+    until(b"<ready>")?;
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = Instant::now();
+    ClientMsg::Input(b"F".to_vec()).write_to(&mut &conn)?;
+    let (received, messages) = until(b"<done 1>")?;
+    let time = sent.elapsed();
+    eprintln!("server sent {received} bytes in {messages} messages for the burst");
+    let _ = run(&[
+        wmux,
+        "-L".into(),
+        SERVER.into(),
+        "kill".into(),
+        SESSION.into(),
+    ]);
+    Ok(time)
 }
 
 /// The Linux side's echo, for tmux hosting a Linux program: the same answers

@@ -4,6 +4,7 @@
 //!
 //! In a test binary of its own: the handoff reaches the server this process
 //! is pointed at, and that is set for the whole process.
+#![cfg(windows)]
 
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::CommandExt;
@@ -66,7 +67,10 @@ fn a_handed_off_console_becomes_a_session_of_the_server() {
             .expect("start the server"),
     );
     let listening = Instant::now() + Duration::from_secs(30);
-    while !session::server_running().expect("list the pipes") {
+    while !session::Server::from_environment()
+        .running()
+        .expect("list the pipes")
+    {
         assert!(Instant::now() < listening, "the server never listened");
         std::thread::sleep(Duration::from_millis(25));
     }

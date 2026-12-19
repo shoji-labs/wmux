@@ -24,14 +24,17 @@ use std::sync::{Arc, Mutex, Weak};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
+use crate::buffers::{self, Buffer, Buffers};
+use crate::commands::{self, CommandError, Handled, Handler as _};
+#[cfg(windows)]
 use crate::handoff::{self, Handoff};
 use crate::keys::Key;
 use crate::layout::{Direction, Layout, Preset, Rect, Shape, Split};
 use crate::legacy::{ConsoleStart, Legacy};
 use crate::pipe::{ListenerCloser, PipeConn, PipeListener};
 use crate::protocol::{
-    Adoption, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg, SplitWindow,
-    Tree, WindowFacts,
+    Adoption, BufferRequest, ClientMsg, Ids, NewSession, NewWindow, PaneFacts, PaneStep, ServerMsg,
+    SplitWindow, Tree, WaitStep, WindowFacts,
 };
 use crate::server_ui;
 use crate::session;
@@ -50,6 +53,7 @@ const OUTBOUND_QUEUE: usize = 1024;
 
 /// How long a handed-off session waits, after its program exits, for the
 /// console host to deliver the last of its output.
+#[cfg(windows)]
 const FINAL_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a server started for a session waits for the request to start
@@ -248,7 +252,8 @@ impl Pane {
     fn screens() -> Result<&'static server_ui::Ui> {
         server_ui::running().ok_or_else(|| {
             anyhow::anyhow!(
-                "the screen is kept by wmux-panes.dll, which is not running: {}",
+                "the screen is kept by {}, which is not running: {}",
+                crate::platform::library::PANES,
                 server_ui::failure().unwrap_or("it was not started")
             )
         })
@@ -706,53 +711,6 @@ enum WindowStep {
     Index(u32),
 }
 
-/// tmux's `resize-pane [-t %pane] -L|-R|-U|-D [adjustment]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ResizePane {
-    pane: u32,
-    direction: Direction,
-    cells: u16,
-}
-
-impl ResizePane {
-    /// tmux moves a border one cell unless told how far.
-    const ONE_CELL: u16 = 1;
-
-    /// The arguments after `resize-pane`; `current` when no `-t` names a pane.
-    fn parse(arguments: &[&str], current: u32) -> std::result::Result<ResizePane, String> {
-        let mut pane = current;
-        let mut direction = None;
-        let mut cells = Self::ONE_CELL;
-        let mut words = arguments.iter();
-        while let Some(&word) = words.next() {
-            match word {
-                "-t" => {
-                    let target = words.next().copied().unwrap_or_default();
-                    pane = target
-                        .strip_prefix('%')
-                        .and_then(|id| id.parse().ok())
-                        .ok_or_else(|| format!("can't find pane: {target}"))?;
-                }
-                "-L" => direction = Some(Direction::Left),
-                "-R" => direction = Some(Direction::Right),
-                "-U" => direction = Some(Direction::Up),
-                "-D" => direction = Some(Direction::Down),
-                amount => {
-                    cells = amount
-                        .parse()
-                        .map_err(|_| format!("adjustment {amount} is invalid"))?;
-                }
-            }
-        }
-        let direction = direction.ok_or("resize-pane needs -L, -R, -U or -D")?;
-        Ok(ResizePane {
-            pane,
-            direction,
-            cells,
-        })
-    }
-}
-
 /// A session's windows, in index order.
 #[derive(Default)]
 struct Windows {
@@ -841,8 +799,8 @@ impl Home {
     /// session.
     fn socket(&self, session_name: &str) -> Result<String> {
         match self {
-            Home::Process => session::pipe_path(session_name),
-            Home::Server { .. } => session::server_pipe_path(),
+            Home::Process => session::Server::from_environment().pipe_path(session_name),
+            Home::Server { .. } => session::Server::from_environment().server_pipe_path(),
         }
     }
 
@@ -1317,73 +1275,38 @@ impl Session {
         command: &str,
     ) -> std::result::Result<(), String> {
         let words = crate::tmux::split_command(command);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let split = |side_by_side| {
-            self.split_window(SplitWindow {
-                pane: pane.id,
-                side_by_side,
-                select: true,
-                ..Default::default()
-            })
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))
-        };
-        let step = |step| self.step_pane(pane.id, step);
-        match words.as_slice() {
-            ["new-window"] => self
-                .new_window(NewWindow {
-                    select: true,
-                    ..Default::default()
-                })
-                .map(|_| ())
-                .map_err(|e| format!("{e:#}")),
-            ["split-window", "-h"] => split(true),
-            ["split-window", "-v"] | ["split-window"] => split(false),
-            ["select-pane", "-L"] => step(PaneStep::Left),
-            ["select-pane", "-R"] => step(PaneStep::Right),
-            ["select-pane", "-U"] => step(PaneStep::Up),
-            ["select-pane", "-D"] => step(PaneStep::Down),
-            ["select-pane", "-t", ":.+"] => step(PaneStep::Next),
-            ["last-pane"] => step(PaneStep::Last),
-            ["resize-pane", "-Z"] => self.toggle_zoom(pane.id),
-            ["resize-pane", arguments @ ..] => ResizePane::parse(arguments, pane.id)
-                .and_then(|resize| self.resize_pane(resize.pane, resize.direction, resize.cells)),
-            // The UI's mouse drag, what tmux binds to `resize-pane -M`: a
-            // size, not a movement, so a drag reported twice or late still
-            // leaves the border where the mouse put it.
-            ["resize-cell", index, size] => match (index.parse(), size.parse()) {
-                (Ok(index), Ok(size)) => self.resize_cell(index, size),
-                _ => Err("resize-cell needs a cell and a size".to_string()),
-            },
-            ["select-pane", "-t", target] => match target.strip_prefix('%').map(str::parse) {
-                Some(Ok(id)) if self.select_pane(id) => Ok(()),
-                _ => Err(format!("can't find pane: {target}")),
-            },
-            ["next-window"] => self.step_window(WindowStep::Next),
-            ["previous-window"] => self.step_window(WindowStep::Previous),
-            ["last-window"] => self.step_window(WindowStep::Last),
-            ["select-window", "-t", target] => {
-                match target.strip_prefix(":=").map(str::parse::<u32>) {
-                    Some(Ok(index)) => self.step_window(WindowStep::Index(index)),
-                    _ => Err(format!("can't find window: {target}")),
-                }
+        // tmux's `;` between commands, as a binding of several has them.
+        if words.iter().any(|word| word == ";") {
+            for part in words
+                .split(|word| word == ";")
+                .filter(|part| !part.is_empty())
+            {
+                self.pane_command(pane, &crate::config::join(part))?;
             }
-            ["swap-pane", "-U"] => self.swap_pane(pane.id, true),
-            ["swap-pane", "-D"] => self.swap_pane(pane.id, false),
-            ["rotate-window"] | ["rotate-window", "-U"] => self.rotate_window(pane.id, true),
-            ["rotate-window", "-D"] => self.rotate_window(pane.id, false),
-            ["next-layout"] | ["select-layout", "-n"] => {
-                self.with_panes(pane.id, |panes| panes.arrange_next(true))
-            }
-            ["previous-layout"] | ["select-layout", "-p"] => {
-                self.with_panes(pane.id, |panes| panes.arrange_next(false))
-            }
-            ["select-layout", name] => match Preset::named(name) {
-                Some(preset) => self.with_panes(pane.id, |panes| panes.arrange(preset)),
-                None => Err(format!("unknown layout: {name}")),
-            },
-            _ => Err(format!("unknown command: {command}")),
+            return Ok(());
         }
+        // The UI's mouse drag, what tmux binds to `resize-pane -M`: a size,
+        // not a movement, so a drag reported twice or late still leaves the
+        // border where the mouse put it. wmux's own word, not tmux's.
+        if let [name, index, size] = words.as_slice() {
+            if name == "resize-cell" {
+                return match (index.parse(), size.parse()) {
+                    (Ok(index), Ok(size)) => self.resize_cell(index, size),
+                    _ => Err("resize-cell needs a cell and a size".to_string()),
+                };
+            }
+        }
+        let parsed = crate::commands::TmuxCommand::parse(&words)?;
+        // A configuration file's commands: the server's, not the pane's.
+        if let Some(done) = crate::config::run(&parsed) {
+            return done.map(|()| UiPeers::keys_changed());
+        }
+        Binding {
+            session: self,
+            pane,
+        }
+        .handle(parsed)
+        .map_err(|why| why.to_string())
     }
 
     /// Makes current the window a step from the current one leads to.
@@ -1613,6 +1536,49 @@ impl Session {
         self.clients.lock().unwrap().len() as u32
     }
 
+    /// A format expanded for one of the session's panes, as tmux expands a
+    /// command's formats for its target; as written when the pane is gone.
+    fn expand_for(&self, pane: u32, format: &str) -> String {
+        let tree = self.tree();
+        let found = tree.windows.iter().enumerate().find_map(|(window, facts)| {
+            let position = facts.panes.iter().position(|facts| facts.id == pane)?;
+            Some((window, position))
+        });
+        let Some((window, position)) = found else {
+            return format.to_string();
+        };
+        let place = crate::target::Place::at(self.name.clone(), tree, window, position);
+        crate::format::expand(format, &crate::tmux::variables(&place))
+    }
+
+    /// tmux's display-message: `text` on the status line of the session's
+    /// clients, for `milliseconds` (display-time when 0).
+    fn display(&self, text: &str, milliseconds: u32) -> std::result::Result<(), String> {
+        match server_ui::running() {
+            Some(ui) if self.client_count() > 0 => {
+                ui.message(self.id, text, milliseconds);
+                Ok(())
+            }
+            _ => Err("no client is attached to show the message".into()),
+        }
+    }
+
+    /// A status line's format expanded for the session's current window and
+    /// that window's active pane, as tmux expands status-left and status-right.
+    fn status_text(&self, format: &str) -> String {
+        let tree = self.tree();
+        let Some(window) = tree.windows.iter().position(|window| window.current) else {
+            return String::new();
+        };
+        let pane = tree.windows[window]
+            .panes
+            .iter()
+            .position(|pane| pane.active)
+            .unwrap_or(0);
+        let place = crate::target::Place::at(self.name.clone(), tree, window, pane);
+        crate::format::expand(format, &crate::tmux::variables(&place))
+    }
+
     fn tree(&self) -> Tree {
         let windows = self.windows.lock().unwrap();
         Tree {
@@ -1654,10 +1620,23 @@ static UI_PANES: Mutex<Vec<(u32, Weak<Pane>)>> = Mutex::new(Vec::new());
 
 impl UiPeers {
     /// Starts the server's UI, which draws every client of the process, with
-    /// the prefix key the server's environment names (`WMUX_PREFIX`).
+    /// the prefix key the server's environment names (`WMUX_PREFIX`), then
+    /// reads the configuration file, as tmux's server does when it starts.
     fn start() {
         if let Err(reason) = server_ui::start(UiPeers, crate::client::configured_prefix()) {
             log(&format!("the UI did not start: {reason}"));
+            return;
+        }
+        for problem in crate::config::load() {
+            log(&format!("configuration: {problem}"));
+        }
+        Self::keys_changed();
+    }
+
+    /// Tells the UI the key tables, after a file or a command changed them.
+    fn keys_changed() {
+        if let Some(ui) = server_ui::running() {
+            ui.keys_bound(&crate::config::described());
         }
     }
 
@@ -1739,6 +1718,473 @@ impl server_ui::Server for UiPeers {
         let command = command.to_string();
         std::thread::spawn(move || sess.key_command(&command));
     }
+
+    fn expand(&self, client: u32, format: &str) -> String {
+        match UiPeers::session_of(client) {
+            Some(sess) => sess.status_text(format),
+            None => format.to_string(),
+        }
+    }
+
+    fn copied(&self, _pane: u32, text: &str) {
+        let request = BufferRequest::Set {
+            name: None,
+            text: text.to_string(),
+            append: false,
+        };
+        // Off the UI thread, which the new list is posted back to.
+        std::thread::spawn(move || buffer_request(request));
+    }
+}
+
+/// tmux's paste buffers: the server's, the same from every session.
+static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers::new());
+
+/// Carries out a tmux buffer command; a change is shown to the UI, whose
+/// menu chooses among the buffers.
+fn buffer_request(request: BufferRequest) -> ServerMsg {
+    let listed = |buffer: &Buffer| (buffer.name.clone(), buffer.text.clone());
+    let changes = !matches!(request, BufferRequest::Show { .. } | BufferRequest::List);
+    let mut buffers = BUFFERS.lock().unwrap();
+    let reply = match request {
+        BufferRequest::Set { name, text, append } => buffers
+            .set(name.as_deref(), &text, append)
+            .map(|()| ServerMsg::Done),
+        BufferRequest::Show { name } => buffers
+            .get(name.as_deref())
+            .map(|buffer| ServerMsg::Buffers(vec![listed(buffer)]))
+            .ok_or_else(|| buffers::no_buffer(name.as_deref())),
+        BufferRequest::List => Ok(ServerMsg::Buffers(
+            buffers.list().iter().map(listed).collect(),
+        )),
+        BufferRequest::Delete { name } => buffers.delete(name.as_deref()).map(|()| ServerMsg::Done),
+        BufferRequest::Paste { pane, name, delete } => {
+            match buffers
+                .get(name.as_deref())
+                .map(|buffer| buffer.text.clone())
+            {
+                None => Err(buffers::no_buffer(name.as_deref())),
+                Some(text) => paste(pane, &text)
+                    .and_then(|()| match delete {
+                        true => buffers.delete(name.as_deref()),
+                        false => Ok(()),
+                    })
+                    .map(|()| ServerMsg::Done),
+            }
+        }
+    };
+    if changes {
+        if let Some(ui) = server_ui::running() {
+            ui.buffers(&buffers.list().iter().map(listed).collect::<Vec<_>>());
+        }
+    }
+    reply.unwrap_or_else(ServerMsg::Error)
+}
+
+/// A wait-for channel: who waits on it, whether it was signalled with no one
+/// waiting, how many times it was signalled, and whether its lock is held.
+#[derive(Debug, Default)]
+struct Channel {
+    waiters: usize,
+    woken: bool,
+    signals: u64,
+    locked: bool,
+}
+
+/// tmux's wait-for channels, the server's, and the change every waiter
+/// waits on.
+static CHANNELS: std::sync::LazyLock<(
+    Mutex<std::collections::HashMap<String, Channel>>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(Default::default);
+
+/// Carries out a wait-for, blocking the caller until it is done.
+fn wait_for(name: &str, step: WaitStep) -> ServerMsg {
+    let (lock, changed) = &*CHANNELS;
+    let mut channels = lock.lock().unwrap();
+    match step {
+        WaitStep::Signal => {
+            let channel = channels.entry(name.to_string()).or_default();
+            match channel.waiters {
+                0 => channel.woken = true,
+                _ => channel.signals += 1,
+            }
+            changed.notify_all();
+        }
+        WaitStep::Wait => {
+            let channel = channels.entry(name.to_string()).or_default();
+            if channel.woken {
+                channel.woken = false;
+                return ServerMsg::Done;
+            }
+            channel.waiters += 1;
+            let signals = channel.signals;
+            channels = changed
+                .wait_while(channels, |channels| {
+                    channels.get(name).is_some_and(|c| c.signals == signals)
+                })
+                .unwrap();
+            if let Some(channel) = channels.get_mut(name) {
+                channel.waiters -= 1;
+            }
+        }
+        WaitStep::Lock => {
+            channels = changed
+                .wait_while(channels, |channels| {
+                    channels.get(name).is_some_and(|c| c.locked)
+                })
+                .unwrap();
+            channels.entry(name.to_string()).or_default().locked = true;
+        }
+        WaitStep::Unlock => match channels.get_mut(name) {
+            Some(channel) if channel.locked => {
+                channel.locked = false;
+                changed.notify_all();
+            }
+            _ => return ServerMsg::Error(format!("channel {name} not locked")),
+        },
+    }
+    ServerMsg::Done
+}
+
+/// A shell command a binding runs (run-shell, if-shell's condition), with no
+/// console of its own: whether it succeeded, and what it wrote.
+fn run_shell(command: &str) -> std::result::Result<(bool, String), String> {
+    use std::process::Stdio;
+    let mut process = crate::launch::shell_command(command);
+    crate::platform::process::without_window(&mut process);
+    process
+        .stdin(Stdio::null())
+        .output()
+        .map(|output| {
+            let mut written = String::from_utf8_lossy(&output.stdout).into_owned();
+            written.push_str(&String::from_utf8_lossy(&output.stderr));
+            (output.status.success(), written)
+        })
+        .map_err(|e| format!("{e}"))
+}
+
+/// The last line a command wrote, the one a status line has room for.
+fn last_line(written: &str) -> Option<&str> {
+    written
+        .lines()
+        .map(str::trim_end)
+        .rfind(|line| !line.is_empty())
+}
+
+/// A tmux command run for a pane: a key binding's, for the active one, or
+/// one from the command line for the pane it names.
+struct Binding<'a> {
+    session: &'a Arc<Session>,
+    pane: &'a Arc<Pane>,
+}
+
+impl Binding<'_> {
+    /// The pane a binding's -t names: its own when none, else a pane id.
+    fn pane_named(&self, target: Option<&str>) -> std::result::Result<u32, String> {
+        match target {
+            None => Ok(self.pane.id),
+            Some(target) => target
+                .strip_prefix('%')
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| format!("can't find pane: {target}")),
+        }
+    }
+
+    /// A binding's window commands act on its own window; -t is not read.
+    fn own_window(target: Option<&str>) -> std::result::Result<(), String> {
+        match target {
+            None => Ok(()),
+            Some(target) => Err(format!("a key binding can't name a window yet: {target}")),
+        }
+    }
+
+    fn step(&self, step: PaneStep) -> Handled {
+        Ok(self.session.step_pane(self.pane.id, step)?)
+    }
+}
+
+impl crate::commands::Handler for Binding<'_> {
+    fn new_window(&self, command: commands::NewWindow) -> Handled {
+        let program = std::iter::once(command.shell_command)
+            .flatten()
+            .chain(command.argument);
+        self.session
+            .new_window(NewWindow {
+                name: command.window_name.unwrap_or_default(),
+                select: !command.detached,
+                directory: command.start_directory.unwrap_or_default(),
+                command: program.collect(),
+                ..Default::default()
+            })
+            .map(|_| ())
+            .map_err(|e| CommandError::Failed(format!("{e:#}")))
+    }
+
+    fn split_window(&self, command: commands::SplitWindow) -> Handled {
+        let size =
+            crate::layout::Size::parse(command.size.as_deref(), command.percentage.as_deref())?;
+        let program = std::iter::once(command.shell_command)
+            .flatten()
+            .chain(command.argument);
+        self.session
+            .split_window(SplitWindow {
+                pane: self.pane_named(command.target_pane.as_deref())?,
+                side_by_side: command.horizontal,
+                before: command.before,
+                select: !command.detached,
+                size,
+                directory: command.start_directory.unwrap_or_default(),
+                command: program.collect(),
+            })
+            .map(|_| ())
+            .map_err(|e| CommandError::Failed(format!("{e:#}")))
+    }
+
+    fn select_pane(&self, command: commands::SelectPane) -> Handled {
+        let steps = [
+            (command.left, PaneStep::Left),
+            (command.right, PaneStep::Right),
+            (command.up, PaneStep::Up),
+            (command.down, PaneStep::Down),
+            (command.last, PaneStep::Last),
+        ];
+        if let Some((_, step)) = steps.iter().find(|(asked, _)| *asked) {
+            return self.step(*step);
+        }
+        match command.target_pane.as_deref() {
+            Some(":.+") => self.step(PaneStep::Next),
+            target => {
+                let id = self.pane_named(target)?;
+                match self.session.select_pane(id) {
+                    true => Ok(()),
+                    false => Err(format!("can't find pane: %{id}").into()),
+                }
+            }
+        }
+    }
+
+    fn last_pane(&self, command: commands::LastPane) -> Handled {
+        Self::own_window(command.target_window.as_deref())?;
+        self.step(PaneStep::Last)
+    }
+
+    fn kill_pane(&self, command: commands::KillPane) -> Handled {
+        let id = self.pane_named(command.target_pane.as_deref())?;
+        match self.session.kill_pane(id) {
+            true => Ok(()),
+            false => Err(format!("can't find pane: %{id}").into()),
+        }
+    }
+
+    fn kill_window(&self, command: commands::KillWindow) -> Handled {
+        Self::own_window(command.target_window.as_deref())?;
+        match self.session.kill_window(self.pane.window) {
+            true => Ok(()),
+            false => Err(format!("can't find window: @{}", self.pane.window).into()),
+        }
+    }
+
+    fn resize_pane(&self, command: commands::ResizePane) -> Handled {
+        /// tmux moves a border one cell unless told how far.
+        const ONE_CELL: &str = "1";
+        let id = self.pane_named(command.target_pane.as_deref())?;
+        if command.zoom {
+            return Ok(self.session.toggle_zoom(id)?);
+        }
+        let ways = [
+            (command.left, Direction::Left),
+            (command.right, Direction::Right),
+            (command.up, Direction::Up),
+            (command.down, Direction::Down),
+        ];
+        let Some((given, direction)) = ways
+            .into_iter()
+            .find_map(|(way, direction)| way.map(|given| (given, direction)))
+        else {
+            return Err("resize-pane needs -L, -R, -U, -D or -Z".to_string().into());
+        };
+        let amount = given
+            .or(command.adjustment)
+            .unwrap_or_else(|| ONE_CELL.to_string());
+        let cells = amount
+            .parse()
+            .map_err(|_| format!("adjustment {amount} is invalid"))?;
+        Ok(self.session.resize_pane(id, direction, cells)?)
+    }
+
+    fn next_window(&self, _: commands::NextWindow) -> Handled {
+        Ok(self.session.step_window(WindowStep::Next)?)
+    }
+
+    fn previous_window(&self, _: commands::PreviousWindow) -> Handled {
+        Ok(self.session.step_window(WindowStep::Previous)?)
+    }
+
+    fn last_window(&self, _: commands::LastWindow) -> Handled {
+        Ok(self.session.step_window(WindowStep::Last)?)
+    }
+
+    fn select_window(&self, command: commands::SelectWindow) -> Handled {
+        let step = match (
+            command.last,
+            command.next,
+            command.previous,
+            command.target_window.as_deref(),
+        ) {
+            (true, ..) => WindowStep::Last,
+            (_, true, ..) => WindowStep::Next,
+            (_, _, true, _) => WindowStep::Previous,
+            (.., Some(target)) => match target.strip_prefix(":=").map(str::parse::<u32>) {
+                Some(Ok(index)) => WindowStep::Index(index),
+                _ => return Err(format!("can't find window: {target}").into()),
+            },
+            _ => return Ok(()),
+        };
+        Ok(self.session.step_window(step)?)
+    }
+
+    fn swap_pane(&self, command: commands::SwapPane) -> Handled {
+        match (command.up, command.down) {
+            (true, _) => Ok(self.session.swap_pane(self.pane.id, true)?),
+            (_, true) => Ok(self.session.swap_pane(self.pane.id, false)?),
+            _ => Err("swap-pane needs -U or -D".to_string().into()),
+        }
+    }
+
+    fn rotate_window(&self, command: commands::RotateWindow) -> Handled {
+        Ok(self.session.rotate_window(self.pane.id, !command.down)?)
+    }
+
+    fn next_layout(&self, _: commands::NextLayout) -> Handled {
+        Ok(self
+            .session
+            .with_panes(self.pane.id, |panes| panes.arrange_next(true))?)
+    }
+
+    fn previous_layout(&self, _: commands::PreviousLayout) -> Handled {
+        Ok(self
+            .session
+            .with_panes(self.pane.id, |panes| panes.arrange_next(false))?)
+    }
+
+    fn select_layout(&self, command: commands::SelectLayout) -> Handled {
+        match (command.next, command.previous, command.layout_name) {
+            (_, true, _) => self.previous_layout(Default::default()),
+            (false, _, Some(name)) => match Preset::named(&name) {
+                Some(preset) => Ok(self
+                    .session
+                    .with_panes(self.pane.id, |panes| panes.arrange(preset))?),
+                None => Err(format!("unknown layout: {name}").into()),
+            },
+            // tmux's select-layout with no preset lays out the last chosen again.
+            _ => self.next_layout(Default::default()),
+        }
+    }
+
+    fn display_message(&self, command: commands::DisplayMessage) -> Handled {
+        let milliseconds = match command.delay.as_deref() {
+            Some(delay) => delay
+                .parse()
+                .map_err(|_| format!("-d {delay}: not a time"))?,
+            None => 0,
+        };
+        let text = self
+            .session
+            .expand_for(self.pane.id, command.message.as_deref().unwrap_or("#S"));
+        match command.print {
+            true => Ok(()),
+            false => Ok(self.session.display(&text, milliseconds)?),
+        }
+    }
+
+    fn run_shell(&self, command: commands::RunShell) -> Handled {
+        let Some(program) = command.shell_command else {
+            return Err("run-shell needs a command".to_string().into());
+        };
+        let line = std::iter::once(program)
+            .chain(command.argument)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = self.session.expand_for(self.pane.id, &line);
+        let (sess, pane) = (self.session.clone(), self.pane.clone());
+        let tmux_command = command.tmux_command;
+        // tmux shows what the command wrote in the pane; wmux shows its
+        // last line on the status line, as a message.
+        let run = move || {
+            let result = match tmux_command {
+                true => sess.pane_command(&pane, &line),
+                false => run_shell(&line).and_then(|(succeeded, written)| {
+                    if let Some(last) = last_line(&written) {
+                        let _ = sess.display(last, 0);
+                    }
+                    match succeeded {
+                        true => Ok(()),
+                        false => Err("returned an error".into()),
+                    }
+                }),
+            };
+            if let Err(why) = result {
+                log(&format!("run-shell {line}: {why}"));
+            }
+        };
+        match command.background {
+            true => drop(std::thread::spawn(run)),
+            false => run(),
+        }
+        Ok(())
+    }
+
+    fn if_shell(&self, command: commands::IfShell) -> Handled {
+        let condition = self.session.expand_for(self.pane.id, &command.condition);
+        let holds = match command.format {
+            true => crate::format::is_true(&condition),
+            false => run_shell(&condition)?.0,
+        };
+        let chosen = match holds {
+            true => Some(&command.then),
+            false => command.otherwise.as_ref(),
+        };
+        match chosen {
+            Some(chosen) => Ok(self.session.pane_command(self.pane, chosen)?),
+            None => Ok(()),
+        }
+    }
+
+    fn wait_for(&self, command: commands::WaitFor) -> Handled {
+        let step = match (command.signal, command.lock, command.unlock) {
+            (true, _, _) => WaitStep::Signal,
+            (_, true, _) => WaitStep::Lock,
+            (_, _, true) => WaitStep::Unlock,
+            _ => WaitStep::Wait,
+        };
+        match wait_for(&command.name, step) {
+            ServerMsg::Error(why) => Err(why.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn paste_buffer(&self, command: commands::PasteBuffer) -> Handled {
+        match buffer_request(BufferRequest::Paste {
+            pane: self.pane.id,
+            name: command.buffer_name,
+            delete: command.delete,
+        }) {
+            ServerMsg::Error(why) => Err(why.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Text into a pane's program as a paste: by the UI, which brackets it when
+/// the program asked for that; typed, where there is no UI.
+fn paste(pane: u32, text: &str) -> std::result::Result<(), String> {
+    let found = UiPeers::pane(pane).ok_or_else(|| format!("can't find pane: %{pane}"))?;
+    match server_ui::running() {
+        Some(ui) if ui.paste(pane, text) => Ok(()),
+        Some(_) => Err("the UI did not take the paste".into()),
+        None => found.input(text.as_bytes()).map_err(|e| format!("{e:#}")),
+    }
 }
 
 /// The server: one process that holds every session started through it, as
@@ -1768,6 +2214,14 @@ impl Hub {
 
     /// Takes over a console Windows handed to another wmux process, and
     /// returns the name its session was given.
+    #[cfg(not(windows))]
+    fn adopt(self: &Arc<Self>, _adoption: Adoption) -> Result<String> {
+        anyhow::bail!("only Windows hands wmux a console to adopt")
+    }
+
+    /// Takes over a console Windows handed to another wmux process, and
+    /// returns the name its session was given.
+    #[cfg(windows)]
     fn adopt(self: &Arc<Self>, adoption: Adoption) -> Result<String> {
         // SAFETY: the sender duplicated these handles into this process for
         // it to own; nothing else here knows their values.
@@ -1874,6 +2328,9 @@ impl Hub {
                 self.exit_if_empty();
                 return;
             }
+            ClientMsg::Buffer(request) => buffer_request(request),
+            ClientMsg::WaitFor { channel, step } => wait_for(&channel, step),
+            ClientMsg::Version => ServerMsg::Version(crate::protocol::PROTOCOL),
             _ => ServerMsg::Error("that is asked of a session, not of the server".into()),
         };
         let _ = reply.write_to(&mut &conn);
@@ -1887,7 +2344,7 @@ impl Hub {
 /// process exits when its last session ends.
 pub fn run_hub() -> Result<()> {
     let sid = session::current_user_sid()?;
-    let path = session::server_pipe_path_for(&sid);
+    let path = session::Server::from_environment().server_pipe_path_for(&sid);
     let mut listener =
         PipeListener::bind(&path, &sid).context("a wmux server is already running")?;
     log(&format!("server listening on {path}"));
@@ -1919,9 +2376,7 @@ pub fn run_hub() -> Result<()> {
 /// and would keep that directory from being removed or renamed for as long
 /// as it runs. Each program is started in the directory its client names.
 fn leave_the_callers_directory() {
-    let home = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home = crate::platform::user::home().unwrap_or_else(std::env::temp_dir);
     if let Err(e) = std::env::set_current_dir(&home) {
         log(&format!("could not move to {}: {e}", home.display()));
     }
@@ -1987,6 +2442,7 @@ fn start_pane(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
 }
 
 /// A pseudoconsole somebody else created, handed to wmux to host.
+#[cfg(windows)]
 pub(crate) struct ForeignPty {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn std::io::Write + Send>,
@@ -1997,6 +2453,7 @@ pub(crate) struct ForeignPty {
 
 /// Hosts a pseudoconsole that was created elsewhere: the default-terminal
 /// handoff, where OpenConsole owns the console and wmux gets its pipes.
+#[cfg(windows)]
 pub(crate) fn run_foreign(
     listener: PipeListener,
     name: &str,
@@ -2015,6 +2472,7 @@ pub(crate) fn run_foreign(
 }
 
 /// Makes a pane of a pseudoconsole that was created elsewhere.
+#[cfg(windows)]
 fn foreign_pane(
     pty: ForeignPty,
     cols: u16,
@@ -2063,7 +2521,7 @@ fn foreign_pane(
 pub(crate) fn bind(name: &str) -> Result<PipeListener> {
     session::validate_name(name)?;
     let sid = session::current_user_sid()?;
-    let path = session::pipe_path_for(&sid, name);
+    let path = session::Server::from_environment().pipe_path_for(&sid, name);
     let listener = PipeListener::bind(&path, &sid)
         .with_context(|| format!("session {name:?} is already running"))?;
     log(&format!("listening on {}", listener.path()));
@@ -2406,6 +2864,13 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                     };
                     reply.write_to(&mut &*conn)?;
                 }
+                ClientMsg::Buffer(request) => buffer_request(request).write_to(&mut &*conn)?,
+                ClientMsg::WaitFor { channel, step } => {
+                    wait_for(&channel, step).write_to(&mut &*conn)?
+                }
+                ClientMsg::Version => {
+                    ServerMsg::Version(crate::protocol::PROTOCOL).write_to(&mut &*conn)?
+                }
                 ClientMsg::NewSession(_) | ClientMsg::AdoptSession(_) | ClientMsg::KillServer => {
                     ServerMsg::Error("that is asked of the server, not of a session".into())
                         .write_to(&mut &*conn)?;
@@ -2443,7 +2908,8 @@ fn done_if_pane(found: bool, pane: u32) -> ServerMsg {
     }
 }
 
-/// Appends a line to `%LOCALAPPDATA%\wmux\wmux.log` when `WMUX_LOG` is set.
+/// Appends a line to `wmux.log` in the system's log directory
+/// (`platform::process::log_directory`) when `WMUX_LOG` is set.
 ///
 /// A detached server has no console, so this is the only way to see what it
 /// is doing. Off by default to avoid writing to disk during normal use.
@@ -2451,10 +2917,9 @@ pub fn log(message: &str) {
     if std::env::var_os("WMUX_LOG").is_none() {
         return;
     }
-    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(dir) = crate::platform::process::log_directory() else {
         return;
     };
-    let dir = std::path::Path::new(&dir).join("wmux");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -2462,38 +2927,8 @@ pub fn log(message: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("wmux.log"))
+        .open(dir.join(crate::launch::LOG_FILE))
     {
         let _ = writeln!(f, "[{}] {}", std::process::id(), message);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resize_pane_takes_tmux_s_arguments() {
-        const CURRENT: u32 = 3;
-        const NAMED: u32 = 7;
-        const FIVE: u16 = 5;
-        assert_eq!(
-            ResizePane::parse(&["-L"], CURRENT),
-            Ok(ResizePane {
-                pane: CURRENT,
-                direction: Direction::Left,
-                cells: ResizePane::ONE_CELL,
-            })
-        );
-        assert_eq!(
-            ResizePane::parse(&["-t", "%7", "-D", "5"], CURRENT),
-            Ok(ResizePane {
-                pane: NAMED,
-                direction: Direction::Down,
-                cells: FIVE,
-            })
-        );
-        assert!(ResizePane::parse(&["5"], CURRENT).is_err(), "no direction");
-        assert!(ResizePane::parse(&["-R", "far"], CURRENT).is_err());
     }
 }
