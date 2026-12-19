@@ -132,9 +132,16 @@ impl Tree {
 
     /// Ends every process in the tree.
     pub fn kill(&self, child: &mut std::process::Child) {
+        // A packaged program (pwsh from the Microsoft Store) starts its own
+        // children outside the job, so they are also found by their parent,
+        // before anything ends.
+        let descendants = descendants(child.id());
         if let Some(job) = self.job {
             // SAFETY: `job` is a live job handle owned by `self`.
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job, 1) };
+        }
+        for process in descendants {
+            terminate(process);
         }
         let _ = child.kill();
     }
@@ -146,6 +153,86 @@ impl Drop for Tree {
             // SAFETY: closed once; without kill-on-close, what still runs in
             // the job (a program started in the background) runs on.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+        }
+    }
+}
+
+/// Every process started by `root`, by its children, and so on. A process
+/// counts only if it started after its parent: a parent's id can have been
+/// reused since.
+fn descendants(root: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut parents = Vec::new();
+    // SAFETY: a process snapshot walked with a correctly sized entry, closed
+    // after use.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            parents.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    let mut found = vec![root];
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next];
+        let parent_started = started(parent);
+        for &(process, of) in &parents {
+            let after_parent = matches!(
+                (started(process), parent_started),
+                (Some(child), Some(parent)) if child >= parent
+            );
+            if of == parent && process != 0 && !found.contains(&process) && after_parent {
+                found.push(process);
+            }
+        }
+        next += 1;
+    }
+    found.split_off(1)
+}
+
+/// When `process` started, in 100 ns ticks; None when it cannot be opened.
+fn started(process: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked, used for one query and closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if handle.is_null() {
+            return None;
+        }
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut times;
+        let queried = GetProcessTimes(handle, created, exited, kernel, user) != 0;
+        CloseHandle(handle);
+        queried
+            .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+}
+
+/// Ends `process`; one that has already ended is left.
+fn terminate(process: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: the handle is checked, used once and closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, process);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
         }
     }
 }

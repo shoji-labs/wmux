@@ -263,6 +263,14 @@ sends when the window closes never reaches it. `CREATE_BREAKAWAY_FROM_JOB` is
 also attempted so it escapes an SSH session's job object; when breakaway is
 refused we warn on stderr rather than silently downgrading.
 
+**A job object does not hold a packaged program's children.** pwsh from
+the Microsoft Store (the `WindowsApps` alias `pwsh.exe` resolves to) starts
+what it runs outside the job its parent put it in, so cancelling
+`run-shell` ended the job and the grandchild ran on. `process::Tree::kill`
+also ends the shell's descendants found by parent id (a snapshot taken
+before anything ends). CI's runners have no Store pwsh, so only a local run
+catches this.
+
 **ShojiTty's `ScreenModel` takes `(rows, columns)`, ConPTY's `PtySize` is a
 struct.** Easy to transpose. The wire protocol carries `(cols, rows)`.
 
