@@ -66,3 +66,26 @@ pub fn log_directory() -> Option<std::path::PathBuf> {
         .or_else(|| home.map(|home| home.join(".local/state")))
         .map(|state| state.join("wmux"))
 }
+
+/// A program and the processes it starts, which end together when
+/// [`Tree::kill`] is called: a process group of its own.
+pub struct Tree {
+    group: libc::pid_t,
+}
+
+impl Tree {
+    /// Starts `command` as the leader of a new process group, which what it
+    /// starts joins.
+    pub fn spawn(command: &mut Command) -> std::io::Result<(std::process::Child, Tree)> {
+        let child = command.process_group(0).spawn()?;
+        let group = child.id() as libc::pid_t;
+        Ok((child, Tree { group }))
+    }
+
+    /// Ends every process in the group.
+    pub fn kill(&self, child: &mut std::process::Child) {
+        // SAFETY: signals a process group this process created.
+        unsafe { libc::kill(-self.group, libc::SIGKILL) };
+        let _ = child.kill();
+    }
+}

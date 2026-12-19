@@ -192,8 +192,8 @@ impl Executor<'_> {
         }
     }
 
-    /// Runs `shell` to its end, and kills it if the command is cancelled
-    /// first.
+    /// Runs `shell` to its end, and kills it and everything it started if
+    /// the command is cancelled first.
     fn finish(
         &self,
         shell: &mut std::process::Command,
@@ -202,11 +202,12 @@ impl Executor<'_> {
         const POLL: std::time::Duration = std::time::Duration::from_millis(20);
         // What it prints is the command's output: inside another program the
         // console is not the caller's to write to.
-        let mut child = shell
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
+        let (mut child, tree) = crate::platform::process::Tree::spawn(
+            shell
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .map_err(|why| CommandError::Failed(format!("can't run {line:?}: {why}")))?;
         let printed = [
             child
                 .stdout
@@ -240,9 +241,10 @@ impl Executor<'_> {
                 return Ok(status);
             }
             if self.context.cancel.is_cancelled() {
-                let _ = child.kill();
+                // What the shell started too: it would run on, and hold the
+                // pipes the readers wait on.
+                tree.kill(&mut child);
                 let _ = child.wait();
-                // A grandchild can keep the pipes open: the readers are left.
                 return Err(CommandError::Cancelled);
             }
             std::thread::sleep(POLL);

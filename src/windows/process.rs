@@ -91,3 +91,92 @@ fn which(exe: &str) -> bool {
     };
     std::env::split_paths(&path).any(|dir| dir.join(exe).is_file())
 }
+
+/// A program and the processes it starts, which end together when
+/// [`Tree::kill`] is called: a job object the program joins before it runs.
+pub struct Tree {
+    /// None when the job could not be made or joined (a job that forbids
+    /// nesting): then only the program itself is killed.
+    job: Option<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+// SAFETY: a job handle may be used and closed from any thread.
+unsafe impl Send for Tree {}
+unsafe impl Sync for Tree {}
+
+impl Tree {
+    /// Starts `command` suspended, puts it in a job of its own, and lets it
+    /// run: nothing it starts can escape the job by starting first.
+    pub fn spawn(command: &mut Command) -> std::io::Result<(std::process::Child, Tree)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        let child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+        // SAFETY: a new unnamed job with default security; the child's handle
+        // is live for as long as `child` is.
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            match !job.is_null() && AssignProcessToJobObject(job, child.as_raw_handle()) != 0 {
+                true => Some(job),
+                false => {
+                    if !job.is_null() {
+                        windows_sys::Win32::Foundation::CloseHandle(job);
+                    }
+                    None
+                }
+            }
+        };
+        resume(child.id());
+        Ok((child, Tree { job }))
+    }
+
+    /// Ends every process in the tree.
+    pub fn kill(&self, child: &mut std::process::Child) {
+        if let Some(job) = self.job {
+            // SAFETY: `job` is a live job handle owned by `self`.
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job, 1) };
+        }
+        let _ = child.kill();
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            // SAFETY: closed once; without kill-on-close, what still runs in
+            // the job (a program started in the background) runs on.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+        }
+    }
+}
+
+/// Resumes every thread of a process started suspended.
+fn resume(process: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // SAFETY: a thread snapshot walked with a correctly sized entry; each
+    // thread handle is closed after use.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == process {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    ResumeThread(thread);
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+}

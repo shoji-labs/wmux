@@ -1325,6 +1325,44 @@ fn cancelling_stops_a_wait_and_a_shell_command() {
 }
 
 #[test]
+fn cancelling_a_shell_command_ends_the_programs_it_started() {
+    // The shell run-shell starts is not the only process to end: what that
+    // shell started would otherwise run on after a cmdlet's Ctrl-C.
+    const OUTLIVED: Duration = Duration::from_secs(5);
+    let marker = std::env::temp_dir().join(format!("wmux-cancel-tree-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    #[cfg(windows)]
+    let line = format!(
+        "cmd /c \"ping -n 3 127.0.0.1 >nul & echo outlived > {}\"",
+        marker.display()
+    );
+    #[cfg(not(windows))]
+    // `; true`: with one command, sh replaces itself with it, and there is
+    // no grandchild left to outlive the shell.
+    let line = format!(
+        "sh -c 'sleep 2; echo outlived > {}'; true",
+        marker.display()
+    );
+    let context = wmux::exec::Context {
+        socket: None,
+        session: None,
+        pane: None,
+        directory: std::env::temp_dir(),
+        program: wmux_exe(),
+        cancel: wmux::exec::Cancel::default(),
+    };
+
+    let (ran, _) = cancelled(context, &["run-shell", &line]);
+    assert_eq!(ran, Err(wmux::commands::CommandError::Cancelled));
+    std::thread::sleep(OUTLIVED);
+    assert!(
+        !marker.exists(),
+        "a program the cancelled shell started ran on and wrote {}",
+        marker.display()
+    );
+}
+
+#[test]
 fn a_command_run_in_process_leaves_the_process_alone() {
     // Inside PowerShell, the current directory and the environment are the
     // whole process's: the library takes what it needs from its context.
