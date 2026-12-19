@@ -1339,7 +1339,10 @@ fn cancelling_a_shell_command_ends_the_programs_it_started() {
     #[cfg(not(windows))]
     // `; true`: with one command, sh replaces itself with it, and there is
     // no grandchild left to outlive the shell.
-    let line = format!("sh -c 'sleep 2; echo outlived > {}'; true", marker.display());
+    let line = format!(
+        "sh -c 'sleep 2; echo outlived > {}'; true",
+        marker.display()
+    );
     let context = wmux::exec::Context {
         socket: None,
         session: None,
