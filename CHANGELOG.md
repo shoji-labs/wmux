@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.0](https://github.com/shoji-labs/wmux/compare/v1.1.0...v1.2.0) (2026-12-19)
+
+
+### Features
+
+* cancel commands run in process, and pass the server and session to requests explicitly ([#121](https://github.com/shoji-labs/wmux/issues/121)) ([e081254](https://github.com/shoji-labs/wmux/commit/e08125450edd5e1894a8f6e5c4bb2d55fb71eb75))
+* explain a failed request when the running server speaks another protocol ([#119](https://github.com/shoji-labs/wmux/issues/119)) ([f9bda5e](https://github.com/shoji-labs/wmux/commit/f9bda5efd6dd6a3046442a06c178c7d068453685))
+
+
+### Bug Fixes
+
+* cancelling a shell command ends the programs it started ([#122](https://github.com/shoji-labs/wmux/issues/122)) ([f58ee41](https://github.com/shoji-labs/wmux/commit/f58ee41b27e28a07ed1b06f0d0f025038cf90e17))
+
 ## [1.1.0](https://github.com/shoji-labs/wmux/compare/v1.0.0...v1.1.0) (2026-12-18)
 
 
