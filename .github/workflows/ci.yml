@@ -52,6 +52,14 @@ jobs:
           cargo clippy --manifest-path tmux/Cargo.toml --all-targets --target-dir target -- -D warnings
           cargo test --manifest-path tmux/Cargo.toml --target-dir target
 
+      # wmuxcore, the library a host runs commands in process with (ffi/).
+      - name: wmuxcore
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --manifest-path ffi/Cargo.toml -- --check
+          cargo clippy --manifest-path ffi/Cargo.toml --all-targets --target-dir target -- -D warnings
+          cargo test --manifest-path ffi/Cargo.toml --target-dir target
+
       - name: Unit tests
         run: cargo test --lib --bins
 
@@ -83,6 +91,9 @@ jobs:
 
       - name: Unit tests
         run: cargo test --lib --bins
+
+      - name: wmuxcore
+        run: cargo test --manifest-path ffi/Cargo.toml --target-dir target
 
       - name: End-to-end tests
         run: cargo test --test e2e --test adopt -- --test-threads=2
@@ -117,6 +128,11 @@ jobs:
 
       - name: Unit tests
         run: cargo test --lib --bins
+
+      - name: wmuxcore
+        run: |
+          cargo clippy --manifest-path ffi/Cargo.toml --all-targets --target-dir target -- -D warnings
+          cargo test --manifest-path ffi/Cargo.toml --target-dir target
 
       # Real servers, sessions, pwsh and attach.
       - name: End-to-end tests
