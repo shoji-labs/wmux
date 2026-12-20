@@ -2612,7 +2612,7 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
 
     let killer = child.clone_killer();
     #[cfg(unix)]
-    let program = child.process_id();
+    let program_id = child.process_id();
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = pair
         .master
@@ -2631,7 +2631,7 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
                 master: Some(pair.master),
                 killer,
                 #[cfg(unix)]
-                program,
+                program: program_id,
                 #[cfg(unix)]
                 exited: exited.clone(),
             })),
