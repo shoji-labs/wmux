@@ -144,8 +144,13 @@ and sends the keys. In C#, `WmuxAttachment` wraps it for a ShojiTty
 terminal control; the control lives in ShojiTty, so wmux's own client and
 VTree draw a session with the same code.
 
-Strings are UTF-8 with a length. `WmuxSink` holds the `text`, `row` (keys
-and values) and `error` callbacks. The result is 0 done, 1 failed,
+Strings are UTF-8 with a length. `WmuxContext` holds the socket, session,
+pane (negative: none), directory and wmux program; an empty string is not
+given. `WmuxSink` holds the `text`, `row` (the line its format makes, and
+the variables as names and values) and `error` callbacks, any of which may
+be null; `error` comes once, before a call that did not finish returns.
+`ffi/include/wmuxcore.h` declares it all for C, and `ffi/tests/abi.rs`
+calls the exports the way a host does. The result is 0 done, 1 failed,
 2 unsupported, 3 cancelled, 4 panicked. Every export runs under
 `catch_unwind`: a Rust panic must not take PowerShell down.
 

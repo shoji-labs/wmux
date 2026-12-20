@@ -1,0 +1,36 @@
+# wmuxcore: wmux's commands for a program that loads a library instead of
+# starting wmux (PowerShell, through the ShojiLabs.Wmux package). docs/in-process.md
+# describes the C ABI and why it stays narrow.
+#
+# Its own crate, not a workspace member, as tmux/ is: release-please versions
+# wmux alone, and build.rs takes wmux's version from ../Cargo.toml.
+[package]
+name = "wmuxcore"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "wmuxcore: wmux's commands behind a C ABI, for running them in process"
+license = "MIT"
+repository = "https://github.com/shoji-labs/wmux"
+publish = false
+
+[lib]
+name = "wmuxcore"
+path = "src/lib.rs"
+# rlib too: the tests call the exports as Rust functions, through the same
+# C types a host uses.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wmux = { path = ".." }
+
+[build-dependencies]
+winresource = "0.1"
+
+# As wmux's: normal optimisation and symbols kept, so the library does not
+# look packed to a heuristic scanner.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = false

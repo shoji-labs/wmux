@@ -158,6 +158,7 @@ Get-Process wmux -ErrorAction SilentlyContinue | Stop-Process -Force
 | `src/run.rs` | PowerShell command execution with structured results. |
 | `src/console.rs` | The console's size, getting a console, keeping std handles from children. No reading or writing it: that is the relay's. |
 | `src/exec.rs` | `execute`: runs a tmux command for a `Context` (socket, session, pane, directory, the wmux executable, `Cancel`) and sends its results to an `Output`. Shared by the executable and the in-process library (`docs/in-process.md`); it never prints, exits, changes the directory, sets an environment variable or reads stdin. |
+| `ffi/` | `wmuxcore`, its own crate (as `tmux/`): `exec::execute` behind a C ABI for a host that loads a library (`include/wmuxcore.h`). Every export under `catch_unwind`; a new command never changes the ABI. Checked with `--manifest-path ffi/Cargo.toml --target-dir target`. |
 | `src/main.rs` | CLI only: clap, and `Terminal`, the `Output` that prints and attaches. Keep logic in the library. |
 
 ### Adding a tmux command

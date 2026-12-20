@@ -1,0 +1,63 @@
+/* wmuxcore: wmux's commands behind a C ABI (docs/in-process.md).
+ * Kept by hand beside src/lib.rs, which documents each export. */
+#ifndef WMUXCORE_H
+#define WMUXCORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WMUX_ABI_VERSION 1
+
+enum {
+    WMUX_DONE = 0,
+    WMUX_FAILED = 1,
+    WMUX_UNSUPPORTED = 2,
+    WMUX_CANCELLED = 3,
+    WMUX_PANICKED = 4,
+};
+
+/* UTF-8 and its length in bytes, not terminated; ptr may be NULL when len is 0. */
+typedef struct WmuxString {
+    const uint8_t* ptr;
+    size_t len;
+} WmuxString;
+
+/* An empty string is not given. */
+typedef struct WmuxContext {
+    WmuxString socket;     /* the server (-L); empty: the build's default */
+    WmuxString session;    /* the session a command with no target acts on */
+    int64_t pane;          /* the pane the command runs in; negative: none */
+    WmuxString directory;  /* where new programs start; empty: the current directory */
+    WmuxString program;    /* the wmux executable; empty: wmux on the PATH */
+} WmuxContext;
+
+/* Strings passed to a callback are valid only during the call; a NULL
+ * callback drops what it would receive. */
+typedef struct WmuxSink {
+    void (*text)(void* state, WmuxString text);
+    void (*row)(void* state, WmuxString line, const WmuxString* names,
+                const WmuxString* values, size_t count);
+    void (*error)(void* state, WmuxString message);
+} WmuxSink;
+
+typedef struct WmuxCall WmuxCall;
+
+uint32_t    wmux_abi_version(void);
+const char* wmux_version(void);
+uint32_t    wmux_protocol_version(void);
+WmuxCall*   wmux_call_new(void);
+void        wmux_call_cancel(const WmuxCall* call); /* from any thread */
+void        wmux_call_free(WmuxCall* call);
+int32_t     wmux_execute(const WmuxCall* call, const WmuxContext* context,
+                         const WmuxString* words, size_t count,
+                         const WmuxSink* sink, void* state);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
