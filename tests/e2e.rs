@@ -1487,6 +1487,31 @@ fn a_host_attaches_without_a_terminal_and_detaches() {
     server.wait_until_gone(&name);
 }
 
+#[test]
+fn a_session_killed_as_its_program_starts_goes_away() {
+    // A shell that is still starting can miss the hangup kill-session sends.
+    const ATTEMPTS: usize = 5;
+    let server = TestServer::named("killed-starting");
+    let context = wmux::exec::Context {
+        socket: Some(server.socket.clone()),
+        session: None,
+        pane: None,
+        directory: std::env::temp_dir(),
+        program: wmux_exe(),
+        cancel: wmux::exec::Cancel::default(),
+    };
+    let run = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+        wmux::exec::execute(&words, &context, &mut Collected::default())
+    };
+    for attempt in 0..ATTEMPTS {
+        let name = format!("killed-starting-{attempt}-{}", std::process::id());
+        run(&["new-session", "-d", "-s", &name, IDLE]).expect("new-session");
+        run(&["kill-session", "-t", &name]).expect("kill-session");
+        server.wait_until_gone(&name);
+    }
+}
+
 /// The name tmux gives IDLE's window, its program's.
 #[cfg(windows)]
 const IDLE_WINDOW: &str = "cmd";
