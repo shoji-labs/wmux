@@ -105,7 +105,18 @@ struct OwnedPty {
     /// `None` once the pseudoconsole has been closed.
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    /// The program's process id, and whether it has exited (set once it is
+    /// reaped): what a kill it ignored is followed up with.
+    #[cfg(unix)]
+    program: Option<u32>,
+    #[cfg(unix)]
+    exited: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// How long a program has to end after the hangup `kill` sends it on macOS
+/// and Linux before it is killed outright.
+#[cfg(unix)]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl PtyControl for OwnedPty {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
@@ -122,7 +133,17 @@ impl PtyControl for OwnedPty {
     }
 
     fn kill(&mut self) {
+        // A hangup on macOS and Linux, which a shell still starting can miss:
+        // the program is killed outright if it is still running after it.
         let _ = self.killer.kill();
+        #[cfg(unix)]
+        if let Some(program) = self.program {
+            crate::platform::process::kill_unless_exited(
+                program,
+                self.exited.clone(),
+                HANGUP_GRACE,
+            );
+        }
     }
 
     /// Dropping the master closes the pseudoconsole, which ends the output
@@ -2590,6 +2611,9 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
     drop(pair.slave);
 
     let killer = child.clone_killer();
+    #[cfg(unix)]
+    let program = child.process_id();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = pair
         .master
         .try_clone_reader()
@@ -2606,6 +2630,10 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
             control: Mutex::new(Box::new(OwnedPty {
                 master: Some(pair.master),
                 killer,
+                #[cfg(unix)]
+                program,
+                #[cfg(unix)]
+                exited: exited.clone(),
             })),
             size: Mutex::new((cols, rows)),
         })),
@@ -2614,7 +2642,7 @@ fn start_pty(program: &Program, seat: Seat) -> Result<Arc<Pane>> {
     );
 
     spawn_pty_pump(pane.clone(), reader);
-    spawn_child_reaper(pane.clone(), child);
+    spawn_child_reaper(pane.clone(), child, exited);
     Ok(pane)
 }
 
@@ -2672,8 +2700,13 @@ fn spawn_pty_pump(
     })
 }
 
-/// Waits for the child and takes its pane down when it exits.
-fn spawn_child_reaper(pane: Arc<Pane>, mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+/// Waits for the child and takes its pane down when it exits; `exited` says
+/// it has been reaped.
+fn spawn_child_reaper(
+    pane: Arc<Pane>,
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    exited: Arc<std::sync::atomic::AtomicBool>,
+) {
     std::thread::spawn(move || {
         let code = match child.wait() {
             Ok(status) => status.exit_code() as i32,
@@ -2682,6 +2715,7 @@ fn spawn_child_reaper(pane: Arc<Pane>, mut child: Box<dyn portable_pty::Child + 
                 -1
             }
         };
+        exited.store(true, Ordering::SeqCst);
         if pane.keeps(code) {
             // ConPTY can still be rendering the program's last output; a kept
             // pane exists to show it. The pipe never reaches EOF here (the
@@ -2774,6 +2808,7 @@ fn serve_client(sess: Arc<Session>, conn: PipeConn) -> Result<()> {
                 },
                 ClientMsg::Detach => return Ok(()),
                 ClientMsg::Kill => {
+                    log(&format!("session {} killed on request", sess.name));
                     sess.kill();
                     return Ok(());
                 }
