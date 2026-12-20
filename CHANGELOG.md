@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/shoji-labs/wmux/compare/v1.2.1...v1.3.0) (2026-12-20)
+
+
+### Features
+
+* wmuxcore, a library that runs wmux's commands in process ([#125](https://github.com/shoji-labs/wmux/issues/125)) ([6e01b80](https://github.com/shoji-labs/wmux/commit/6e01b804a2afd7d91ec1eff6698dded10737fe15))
+
 ## [1.2.1](https://github.com/shoji-labs/wmux/compare/v1.2.0...v1.2.1) (2026-12-19)
 
 
