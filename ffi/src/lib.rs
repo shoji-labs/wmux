@@ -13,9 +13,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use wmux::client::{Attachment, Outcome, Shown};
 use wmux::commands::CommandError;
 use wmux::exec::{self, Cancel, Context, Output};
 use wmux::format::{self, Variables};
+use wmux::target;
 
 /// The version of this ABI, raised when a type or an export changes.
 pub const ABI_VERSION: u32 = 1;
@@ -290,6 +292,167 @@ pub unsafe extern "C" fn wmux_execute(
     };
     output.error(&message);
     result
+}
+
+/// How an attachment ended, as [`WmuxAttachSink`]'s `ended` reports it.
+pub const DETACHED: i32 = 0;
+/// The session's program exited, with the code given.
+pub const EXITED: i32 = 1;
+/// It could not attach, or the session refused it, for the reason given.
+pub const REFUSED: i32 = 2;
+
+/// What an attached session shows, passed to the host on a thread of the
+/// attachment's. `state` is the host's own; a null callback drops what it
+/// would receive. The bytes are valid only during the call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WmuxAttachSink {
+    /// Terminal output to draw: the whole screen first, then what changes.
+    pub output: Option<unsafe extern "C" fn(state: *mut c_void, bytes: *const u8, len: usize)>,
+    /// The end, once: [`DETACHED`], [`EXITED`] with `code`, or [`REFUSED`]
+    /// with `message`. Nothing is shown after it.
+    pub ended:
+        Option<unsafe extern "C" fn(state: *mut c_void, how: i32, code: i32, message: WmuxString)>,
+}
+
+/// The host's attach sink and state, taken to the attachment's thread.
+struct AttachHost {
+    sink: WmuxAttachSink,
+    state: *mut c_void,
+}
+
+// SAFETY: the host's contract (wmuxcore.h): its callbacks take their state
+// on the attachment's thread.
+unsafe impl Send for AttachHost {}
+
+impl AttachHost {
+    fn output(&self, bytes: &[u8]) {
+        if let Some(output) = self.sink.output {
+            // SAFETY: the host's callback, with the state it gave.
+            unsafe { output(self.state, bytes.as_ptr(), bytes.len()) };
+        }
+    }
+
+    fn ended(&self, how: i32, code: i32, message: &str) {
+        if let Some(ended) = self.sink.ended {
+            // SAFETY: the host's callback, with the state it gave.
+            unsafe { ended(self.state, how, code, WmuxString::of(message)) };
+        }
+    }
+
+    fn shown(&self, shown: Shown) {
+        match shown {
+            Shown::Output(bytes) => self.output(bytes),
+            Shown::Ended(Ok(Outcome::Detached)) => self.ended(DETACHED, 0, ""),
+            Shown::Ended(Ok(Outcome::Exited(code))) => self.ended(EXITED, code, ""),
+            Shown::Ended(Err(refused)) => self.ended(REFUSED, 0, &refused),
+        }
+    }
+}
+
+/// A session attached to, freed by [`wmux_attach_detach`].
+pub struct WmuxAttach {
+    attachment: Attachment,
+}
+
+/// Attaches to the session `target` names (empty: the context's session)
+/// at `cols` by `rows`, without a terminal: the host draws what `sink`
+/// receives and sends the keys with [`wmux_attach_input`]. Null when it
+/// cannot, after `ended` has said why with [`REFUSED`].
+///
+/// # Safety
+/// `context` and `target` are as [`wmux_execute`] needs; `sink`, if not
+/// null, is valid for the call, and its callbacks take `state` from another
+/// thread until [`wmux_attach_detach`] returns.
+#[no_mangle]
+pub unsafe extern "C" fn wmux_attach_open(
+    context: *const WmuxContext,
+    target: WmuxString,
+    cols: u16,
+    rows: u16,
+    sink: *const WmuxAttachSink,
+    state: *mut c_void,
+) -> *mut WmuxAttach {
+    let sink = sink.as_ref().copied().unwrap_or_default();
+    let open = AssertUnwindSafe(|| -> Result<WmuxAttach, String> {
+        let context = context.as_ref().ok_or("no context")?;
+        let context = context.context(Cancel::default())?;
+        let target = target.optional()?;
+        let client = context.client();
+        let name = exec::place(&client, target, target::Kind::Session)
+            .map_err(|why| why.to_string())?
+            .session;
+        let host = AttachHost { sink, state };
+        let attachment = client
+            .attach_without_terminal(&name, cols, rows, move |shown| host.shown(shown))
+            .map_err(|why| format!("{why:#}"))?;
+        Ok(WmuxAttach { attachment })
+    });
+    let refused = match catch_unwind(open) {
+        Ok(Ok(attach)) => return Box::into_raw(Box::new(attach)),
+        Ok(Err(refused)) => refused,
+        Err(panic) => panic_message(panic.as_ref()),
+    };
+    AttachHost { sink, state }.ended(REFUSED, 0, &refused);
+    std::ptr::null_mut()
+}
+
+/// Sends what the host's terminal sends (VT input: keys, mouse, answers);
+/// [`DONE`] or [`FAILED`].
+///
+/// # Safety
+/// `attach` is from [`wmux_attach_open`], not detached; `bytes` points at
+/// `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn wmux_attach_input(
+    attach: *const WmuxAttach,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(attach) = attach.as_ref() else {
+        return FAILED;
+    };
+    let bytes = match len {
+        0 => &[][..],
+        _ if bytes.is_null() => return FAILED,
+        _ => std::slice::from_raw_parts(bytes, len),
+    };
+    match catch_unwind(AssertUnwindSafe(|| attach.attachment.input(bytes))) {
+        Ok(Ok(())) => DONE,
+        _ => FAILED,
+    }
+}
+
+/// The host's terminal changed size; [`DONE`] or [`FAILED`].
+///
+/// # Safety
+/// `attach` is from [`wmux_attach_open`], not detached.
+#[no_mangle]
+pub unsafe extern "C" fn wmux_attach_resize(
+    attach: *const WmuxAttach,
+    cols: u16,
+    rows: u16,
+) -> i32 {
+    let Some(attach) = attach.as_ref() else {
+        return FAILED;
+    };
+    match catch_unwind(AssertUnwindSafe(|| attach.attachment.resize(cols, rows))) {
+        Ok(Ok(())) => DONE,
+        _ => FAILED,
+    }
+}
+
+/// Detaches, leaving the session running, and frees `attach`. Returns once
+/// no callback will come; so never from one. Also after the session ended.
+///
+/// # Safety
+/// `attach` is null or from [`wmux_attach_open`], detached once.
+#[no_mangle]
+pub unsafe extern "C" fn wmux_attach_detach(attach: *mut WmuxAttach) {
+    if !attach.is_null() {
+        let attach = Box::from_raw(attach);
+        let _ = catch_unwind(AssertUnwindSafe(|| attach.attachment.detach()));
+    }
 }
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {

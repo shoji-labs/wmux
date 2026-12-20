@@ -1412,6 +1412,81 @@ fn a_command_run_in_process_leaves_the_process_alone() {
         "the server is named in the context, not the environment"
     );
 }
+#[test]
+fn a_host_attaches_without_a_terminal_and_detaches() {
+    // What VTree and a cmdlet do: draw the session's bytes and send the keys.
+    const MARKER: &str = "attached-without-a-terminal";
+    const WIDER: u16 = COLS + 20;
+    let server = TestServer::named("attachment");
+    let name = format!("attachment-{}", std::process::id());
+    let context = wmux::exec::Context {
+        socket: Some(server.socket.clone()),
+        session: None,
+        pane: None,
+        directory: std::env::temp_dir(),
+        program: wmux_exe(),
+        cancel: wmux::exec::Cancel::default(),
+    };
+    let words: Vec<String> = ["new-session", "-d", "-s", &name, IDLE]
+        .iter()
+        .map(|word| word.to_string())
+        .collect();
+    wmux::exec::execute(&words, &context, &mut Collected::default()).expect("new-session");
+
+    type Event = std::result::Result<Vec<u8>, std::result::Result<wmux::client::Outcome, String>>;
+    let (sender, events) = std::sync::mpsc::channel::<Event>();
+    let client = wmux::client::Client::of(session::Server::named(Some(&server.socket)));
+    let attachment = client
+        .attach_without_terminal(&name, COLS, ROWS, move |shown| {
+            let _ = sender.send(match shown {
+                wmux::client::Shown::Output(bytes) => Ok(bytes.to_vec()),
+                wmux::client::Shown::Ended(how) => Err(how),
+            });
+        })
+        .expect("attach without a terminal");
+    let mut terminal = terminal_model();
+    let mut shows = |wanted: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + SHELL_TIMEOUT;
+        while !wanted(&terminal.screen().contents()) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left) {
+                Ok(Ok(bytes)) => terminal.process(&bytes),
+                other => panic!(
+                    "{other:?} before the screen showed it:\n{}",
+                    terminal.screen().contents()
+                ),
+            }
+        }
+    };
+    shows(&|screen| screen.contains(IDLE_PROMPT));
+    attachment
+        .input(format!("echo {MARKER}\r").as_bytes())
+        .expect("input");
+    shows(&|screen| screen.lines().any(|line| line.trim() == MARKER));
+    attachment.resize(WIDER, ROWS).expect("resize");
+
+    attachment.detach();
+    let ended = events
+        .iter()
+        .find_map(|event| event.err())
+        .expect("the attachment says it ended");
+    assert!(
+        matches!(ended, Ok(wmux::client::Outcome::Detached)),
+        "{ended:?}"
+    );
+    assert!(
+        server.has_session(&name),
+        "detaching leaves the session running"
+    );
+
+    let words: Vec<String> = ["kill-session", "-t", &name]
+        .iter()
+        .map(|word| word.to_string())
+        .collect();
+    wmux::exec::execute(&words, &context, &mut Collected::default()).expect("kill-session");
+    server.wait_until_gone(&name);
+}
+
 /// The name tmux gives IDLE's window, its program's.
 #[cfg(windows)]
 const IDLE_WINDOW: &str = "cmd";

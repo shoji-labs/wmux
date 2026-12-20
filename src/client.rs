@@ -589,6 +589,107 @@ impl client_ui::Peer for Attached {
     }
 }
 
+/// What an [`Attachment`] reports, on a thread of its own.
+#[derive(Debug)]
+pub enum Shown<'a> {
+    /// Terminal output to draw: the whole screen first, then what changes.
+    Output(&'a [u8]),
+    /// The attachment is over, and nothing more is shown: detached, the
+    /// session's program exited, or the session refused it.
+    Ended(std::result::Result<Outcome, String>),
+}
+
+/// A session attached to without a terminal, for a program that draws it
+/// itself (VTree, a cmdlet): the session's UI draws, the host shows the
+/// bytes and sends the keys, as `wmux attach` does for a console.
+pub struct Attachment {
+    conn: Arc<PipeConn>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Client {
+    /// Attaches to the session `name` at `cols` by `rows`. What it shows goes
+    /// to `shown` on a thread of the attachment's, until [`Shown::Ended`].
+    pub fn attach_without_terminal(
+        &self,
+        name: &str,
+        cols: u16,
+        rows: u16,
+        mut shown: impl FnMut(Shown) + Send + 'static,
+    ) -> Result<Attachment> {
+        let conn = self.open(PaneRef::from(name))?;
+        let size = console::Size { cols, rows }.sanitized();
+        ClientMsg::Attach {
+            cols: size.cols,
+            rows: size.rows,
+        }
+        .write_to(&mut &*conn)?;
+        let reading = Arc::clone(&conn);
+        let reader = std::thread::Builder::new()
+            .name("wmux attachment".into())
+            .spawn(move || {
+                let ended = loop {
+                    match ServerMsg::read_from(&mut &*reading) {
+                        Ok(ServerMsg::Repaint(bytes)) | Ok(ServerMsg::Output(bytes)) => {
+                            shown(Shown::Output(&bytes))
+                        }
+                        Ok(ServerMsg::Exited(code)) => break Ok(Outcome::Exited(code)),
+                        Ok(ServerMsg::Error(refused)) => break Err(refused),
+                        // Detached, or the connection ended: by
+                        // [`Attachment::detach`], or the session's going.
+                        Ok(ServerMsg::Detached) | Err(_) => break Ok(Outcome::Detached),
+                        Ok(_) => {}
+                    }
+                };
+                shown(Shown::Ended(ended));
+            })?;
+        Ok(Attachment {
+            conn,
+            reader: Some(reader),
+        })
+    }
+}
+
+impl Attachment {
+    /// What the host's terminal sends (VT input: keys, mouse, answers).
+    pub fn input(&self, bytes: &[u8]) -> Result<()> {
+        ClientMsg::Input(bytes.to_vec()).write_to(&mut &*self.conn)?;
+        Ok(())
+    }
+
+    /// The host's terminal changed size.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let size = console::Size { cols, rows }.sanitized();
+        ClientMsg::Resize {
+            cols: size.cols,
+            rows: size.rows,
+        }
+        .write_to(&mut &*self.conn)?;
+        Ok(())
+    }
+
+    /// Detaches, leaving the session running, and returns once nothing more
+    /// will be shown. Not from the thread that shows: it waits for it.
+    pub fn detach(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+        let _ = ClientMsg::Detach.write_to(&mut &*self.conn);
+        self.conn.hang_up();
+        let _ = reader.join();
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// The pane a request is for: a session, and one of its panes when that is
 /// not the one the session shows.
 #[derive(Debug, Clone, Copy)]

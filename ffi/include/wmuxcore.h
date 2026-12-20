@@ -44,7 +44,22 @@ typedef struct WmuxSink {
     void (*error)(void* state, WmuxString message);
 } WmuxSink;
 
+/* How an attachment ended. */
+enum {
+    WMUX_DETACHED = 0,
+    WMUX_EXITED = 1,   /* the session's program exited with code */
+    WMUX_REFUSED = 2,  /* it could not attach; message says why */
+};
+
+/* Called on a thread of the attachment's until wmux_attach_detach returns;
+ * the bytes are valid only during the call. */
+typedef struct WmuxAttachSink {
+    void (*output)(void* state, const uint8_t* bytes, size_t len);
+    void (*ended)(void* state, int32_t how, int32_t code, WmuxString message);
+} WmuxAttachSink;
+
 typedef struct WmuxCall WmuxCall;
+typedef struct WmuxAttach WmuxAttach;
 
 uint32_t    wmux_abi_version(void);
 const char* wmux_version(void);
@@ -55,6 +70,15 @@ void        wmux_call_free(WmuxCall* call);
 int32_t     wmux_execute(const WmuxCall* call, const WmuxContext* context,
                          const WmuxString* words, size_t count,
                          const WmuxSink* sink, void* state);
+
+/* NULL when it cannot attach, after ended has said why. */
+WmuxAttach* wmux_attach_open(const WmuxContext* context, WmuxString target,
+                             uint16_t cols, uint16_t rows,
+                             const WmuxAttachSink* sink, void* state);
+int32_t     wmux_attach_input(const WmuxAttach* attach, const uint8_t* bytes, size_t len);
+int32_t     wmux_attach_resize(const WmuxAttach* attach, uint16_t cols, uint16_t rows);
+/* Detaches and frees; returns once no callback will come, so never from one. */
+void        wmux_attach_detach(WmuxAttach* attach);
 
 #ifdef __cplusplus
 }
