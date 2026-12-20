@@ -137,6 +137,19 @@ jobs:
       # Real servers, sessions, pwsh and attach.
       - name: End-to-end tests
         run: cargo test --test e2e -- --test-threads=2
+        env:
+          WMUX_LOG: 1
+
+      # The servers' log, for a test that failed in one of them.
+      - name: Server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wmux-log-${{ matrix.os }}
+          path: |
+            ~/Library/Logs/wmux/
+            ~/.local/state/wmux/
+          if-no-files-found: ignore
 
       - name: Release build
         run: cargo build --release

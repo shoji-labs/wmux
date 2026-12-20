@@ -1195,10 +1195,58 @@ impl TestServer {
     fn wait_until_gone(&self, name: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.has_session(name) {
-            assert!(Instant::now() < deadline, "session {name} never went away");
+            assert!(
+                Instant::now() < deadline,
+                "session {name} never went away; wmux's processes:\n{}",
+                wmux_processes()
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// The wmux processes running, and what they started, as `ps` lists them:
+/// what a session that outlives its kill left running.
+#[cfg(unix)]
+fn wmux_processes() -> String {
+    let listed = std::process::Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid=,stat=,command="])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let rows: Vec<(&str, &str, &str)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?;
+            let ppid = fields.next()?;
+            Some((pid, ppid, line))
+        })
+        .collect();
+    let mut kept: Vec<&str> = rows
+        .iter()
+        .filter(|(_, _, line)| line.contains("wmux"))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    // Two generations down: a session's program and what it started.
+    for _ in 0..2 {
+        let children: Vec<&str> = rows
+            .iter()
+            .filter(|(pid, ppid, _)| kept.contains(ppid) && !kept.contains(pid))
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        kept.extend(children);
+    }
+    rows.iter()
+        .filter(|(pid, _, _)| kept.contains(pid))
+        .map(|(_, _, line)| *line)
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
+#[cfg(windows)]
+fn wmux_processes() -> String {
+    "(listed on macOS and Linux)".to_string()
 }
 
 impl Drop for TestServer {
@@ -1485,6 +1533,31 @@ fn a_host_attaches_without_a_terminal_and_detaches() {
         .collect();
     wmux::exec::execute(&words, &context, &mut Collected::default()).expect("kill-session");
     server.wait_until_gone(&name);
+}
+
+#[test]
+fn a_session_killed_as_its_program_starts_goes_away() {
+    // A shell that is still starting can miss the hangup kill-session sends.
+    const ATTEMPTS: usize = 5;
+    let server = TestServer::named("killed-starting");
+    let context = wmux::exec::Context {
+        socket: Some(server.socket.clone()),
+        session: None,
+        pane: None,
+        directory: std::env::temp_dir(),
+        program: wmux_exe(),
+        cancel: wmux::exec::Cancel::default(),
+    };
+    let run = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+        wmux::exec::execute(&words, &context, &mut Collected::default())
+    };
+    for attempt in 0..ATTEMPTS {
+        let name = format!("killed-starting-{attempt}-{}", std::process::id());
+        run(&["new-session", "-d", "-s", &name, IDLE]).expect("new-session");
+        run(&["kill-session", "-t", &name]).expect("kill-session");
+        server.wait_until_gone(&name);
+    }
 }
 
 /// The name tmux gives IDLE's window, its program's.

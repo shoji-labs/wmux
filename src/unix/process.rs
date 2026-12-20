@@ -89,3 +89,22 @@ impl Tree {
         let _ = child.kill();
     }
 }
+
+/// Kills the program `pid` outright unless it has exited within `grace`:
+/// for one that a hangup did not end, such as a shell still starting.
+/// `exited` is set once the program is reaped, so its id is never reused by
+/// then.
+pub fn kill_unless_exited(
+    pid: u32,
+    exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    grace: std::time::Duration,
+) {
+    std::thread::spawn(move || {
+        std::thread::sleep(grace);
+        if !exited.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::server::log(&format!("program {pid} outlived its hangup; killing it"));
+            // SAFETY: signals a process this server started and has not reaped.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    });
+}
