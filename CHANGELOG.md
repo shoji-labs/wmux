@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.0](https://github.com/shoji-labs/wmux/compare/v1.3.0...v1.4.0) (2026-12-20)
+
+
+### Features
+
+* attach to a session without a terminal, from the library ([#127](https://github.com/shoji-labs/wmux/issues/127)) ([7c7a0be](https://github.com/shoji-labs/wmux/commit/7c7a0beaecf8affc4108f97f8a4046f1d1bfe305))
+
+
+### Bug Fixes
+
+* kill-session ends a session whose shell is still starting ([#129](https://github.com/shoji-labs/wmux/issues/129)) ([7b432c3](https://github.com/shoji-labs/wmux/commit/7b432c3726403dd3a86287188de79446217ee139))
+
 ## [1.3.0](https://github.com/shoji-labs/wmux/compare/v1.2.1...v1.3.0) (2026-12-20)
 
 
