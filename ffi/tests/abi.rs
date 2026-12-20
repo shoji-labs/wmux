@@ -194,3 +194,68 @@ fn cancelling_from_another_thread_ends_a_running_command() {
     assert_eq!(result, CANCELLED, "{received:?}");
     assert!(took < PROMPTLY, "took {took:?}");
 }
+
+#[derive(Debug, Default)]
+struct Ended {
+    how: Option<i32>,
+    message: String,
+}
+
+unsafe extern "C" fn attachment_ended(
+    state: *mut c_void,
+    how: i32,
+    _code: i32,
+    message: WmuxString,
+) {
+    let ended = &mut *(state as *mut Ended);
+    ended.how = Some(how);
+    ended.message = owned(message);
+}
+
+#[test]
+fn attaching_to_no_session_says_why_and_gives_nothing_to_free() {
+    // A server of its own, which no test starts: no session can be there.
+    let socket = format!("wmuxcore-no-sessions-{}", std::process::id());
+    let missing = "no-such-session";
+    let context = WmuxContext {
+        socket: WmuxString::of(&socket),
+        ..NOWHERE
+    };
+    let sink = WmuxAttachSink {
+        output: None,
+        ended: Some(attachment_ended),
+    };
+    let mut ended = Ended::default();
+    const COLS: u16 = 80;
+    const ROWS: u16 = 24;
+    // SAFETY: every pointer is live for the call.
+    let attach = unsafe {
+        wmux_attach_open(
+            &context,
+            WmuxString::of(missing),
+            COLS,
+            ROWS,
+            &sink,
+            &mut ended as *mut Ended as *mut c_void,
+        )
+    };
+    assert!(attach.is_null());
+    assert_eq!(ended.how, Some(REFUSED), "{ended:?}");
+    assert!(!ended.message.is_empty(), "{ended:?}");
+}
+
+#[test]
+fn a_null_attachment_is_refused_not_used() {
+    const KEY: &[u8] = b"x";
+    const COLS: u16 = 80;
+    const ROWS: u16 = 24;
+    // SAFETY: null is refused by each.
+    unsafe {
+        assert_eq!(
+            wmux_attach_input(std::ptr::null(), KEY.as_ptr(), KEY.len()),
+            FAILED
+        );
+        assert_eq!(wmux_attach_resize(std::ptr::null(), COLS, ROWS), FAILED);
+        wmux_attach_detach(std::ptr::null_mut());
+    }
+}

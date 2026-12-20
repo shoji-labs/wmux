@@ -131,18 +131,25 @@ int32_t     wmux_execute(WmuxCall*, const WmuxContext*,
 ### Attaching in process
 
 ```c
-WmuxAttach* wmux_attach_open(const WmuxContext*, const WmuxString* target,
+WmuxAttach* wmux_attach_open(const WmuxContext*, WmuxString target,
                              uint16_t cols, uint16_t rows,
-                             const WmuxAttachSink* sink, void* state); // output bytes, exit
-int32_t     wmux_attach_input(WmuxAttach*, const uint8_t*, size_t);
-int32_t     wmux_attach_resize(WmuxAttach*, uint16_t cols, uint16_t rows);
+                             const WmuxAttachSink* sink, void* state);
+int32_t     wmux_attach_input(const WmuxAttach*, const uint8_t*, size_t);
+int32_t     wmux_attach_resize(const WmuxAttach*, uint16_t cols, uint16_t rows);
 void        wmux_attach_detach(WmuxAttach*);   // the session keeps running
 ```
 
-The client's attach protocol without the terminal: the host draws the bytes
-and sends the keys. In C#, `WmuxAttachment` wraps it for a ShojiTty
-terminal control; the control lives in ShojiTty, so wmux's own client and
-VTree draw a session with the same code.
+The client's attach protocol without the terminal (`client::Attachment`):
+the session's UI draws, the host shows the bytes and sends the keys.
+`WmuxAttachSink` has two callbacks, called on a thread of the attachment's:
+`output` (the whole screen first, then what changes) and `ended`, once:
+detached, exited with a code, or refused with a reason. `wmux_attach_open`
+returns null when it cannot attach, after `ended` has said why.
+`wmux_attach_detach` frees the attachment and returns once no callback will
+come, so a host never calls it from one, and calls it after a session ended
+too. In C#, `WmuxAttachment` wraps it for a ShojiTty terminal control; the
+control lives in ShojiTty, so wmux's own client and VTree draw a session
+with the same code.
 
 Strings are UTF-8 with a length. `WmuxContext` holds the socket, session,
 pane (negative: none), directory and wmux program; an empty string is not
